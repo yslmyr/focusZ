@@ -8,6 +8,7 @@ const std = @import("std");
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
+const paint_mod = @import("paint.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
@@ -193,11 +194,11 @@ pub const Notify = struct {
         const row_h = lh + 8.0 * scale;
         const pad = 8.0 * scale;
 
-        self.renderer.fillRoundRectArgb(0, 0, @floatFromInt(wpx), @floatFromInt(hpx), 8.0 * scale, self.renderer.theme_bg);
+        paint_mod.drawRoundedRect(&self.renderer, 0, 0, @floatFromInt(wpx), @floatFromInt(hpx), 8.0 * scale, self.renderer.theme_bg);
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
             const y = 5.0 * scale + @as(f32, @floatFromInt(i)) * row_h;
-            self.renderer.drawText(self.texts[i][0..self.lens[i]], pad, y, self.renderer.white_brush);
+            paint_mod.drawText(&self.renderer, self.texts[i][0..self.lens[i]], pad, y, self.renderer.white_brush);
         }
         self.renderer.releaseGraphics();
         // Premultiplied ARGB + the fade's constant alpha (same pass as the

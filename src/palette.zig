@@ -13,6 +13,7 @@ const std = @import("std");
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
+const paint_mod = @import("paint.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const app_mod = @import("app.zig");
@@ -824,19 +825,12 @@ pub const Palette = struct {
             const t = @as(f32, @floatFromInt(band + 1)) / @as(f32, @floatFromInt(shadow_steps));
             const spread = inset * (1.0 - t);
             const alpha: u32 = @intFromFloat(@as(f32, @floatFromInt(shadow_peak_alpha)) * t * t);
-            self.renderer.fillRoundRectArgb(
-                inset - spread,
-                inset - spread,
-                cw + 2.0 * spread,
-                ch + 2.0 * spread,
-                content_radius * scale + spread,
-                alpha << 24, // black
-            );
+            paint_mod.drawRoundedRect(&self.renderer, inset - spread, inset - spread, cw + 2.0 * spread, ch + 2.0 * spread, content_radius * scale + spread, alpha << 24); // black
         }
 
         // Follow the active theme: live preview of a light theme must not leave
         // dark text on a hard-coded dark palette background.
-        self.renderer.fillRoundRectArgb(inset, inset, cw, ch, content_radius * scale, self.renderer.theme_bg);
+        paint_mod.drawRoundedRect(&self.renderer, inset, inset, cw, ch, content_radius * scale, self.renderer.theme_bg);
 
         // Everything below draws in CONTENT coordinates.
         self.renderer.pushTranslate(inset, inset);
@@ -850,14 +844,9 @@ pub const Palette = struct {
             .themes => "Theme: ",
             .languages => "Language: ",
         };
-        self.renderer.drawText(prompt, pad, pad + ty, self.renderer.line_no_brush);
-        const pw = self.renderer.measureText(prompt);
-        if (self.text_len > 0) {
-            self.renderer.drawText(self.text_buf[0..self.text_len], pad + pw, pad + ty, self.renderer.white_brush);
-        }
-        const tw = if (self.text_len > 0) self.renderer.measureText(self.text_buf[0..self.text_len]) else 0.0;
-        // caret flush with the text origin, full line height
-        self.renderer.fillRect(pad + pw + tw, pad + ty, 2.0 * self.renderer.dpi_scale, lh, self.renderer.cursor_brush);
+        // Input row: prompt + text + block caret via the shared primitive
+        // (same geometry: caret flush with the text origin, full line height).
+        paint_mod.drawTextInput(&self.renderer, pad, pad + ty, prompt, self.renderer.line_no_brush, self.text_buf[0..self.text_len], self.renderer.white_brush, 2.0 * self.renderer.dpi_scale, self.renderer.cursor_brush);
 
         // list
         const list_y = pad + row_h + 4.0 * self.renderer.dpi_scale;
@@ -869,14 +858,14 @@ pub const Palette = struct {
                 const i = self.scroll + drawn;
                 const y = list_y + @as(f32, @floatFromInt(drawn)) * row_h;
                 if (i == self.select_idx) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.selection_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.selection_brush);
                 } else if (self.hover_idx == i) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.list_hover_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
                 }
-                self.renderer.drawText(list[i].name, pad * 2, y + ty, self.renderer.white_brush);
+                paint_mod.drawText(&self.renderer, list[i].name, pad * 2, y + ty, self.renderer.white_brush);
                 const hk = list[i].hotkey;
                 const hw = self.renderer.measureText(hk);
-                self.renderer.drawText(hk, cw - hw - pad, y + ty, self.renderer.line_no_brush);
+                paint_mod.drawText(&self.renderer, hk, cw - hw - pad, y + ty, self.renderer.line_no_brush);
             }
         } else if (self.mode == .themes or self.mode == .languages) {
             const is_theme = self.mode == .themes;
@@ -891,11 +880,11 @@ pub const Palette = struct {
                 const shown = if (is_theme) pathTail(e) else e;
                 const y = list_y + @as(f32, @floatFromInt(drawn)) * row_h;
                 if (i == self.select_idx) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.selection_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.selection_brush);
                 } else if (self.hover_idx == i) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.list_hover_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
                 }
-                self.renderer.drawText(shown, pad * 2, y + ty, self.renderer.white_brush);
+                paint_mod.drawText(&self.renderer, shown, pad * 2, y + ty, self.renderer.white_brush);
             }
         } else if (self.mode == .files) {
             var list: [max_results][]const u8 = undefined;
@@ -905,11 +894,11 @@ pub const Palette = struct {
                 const i = self.scroll + drawn;
                 const y = list_y + @as(f32, @floatFromInt(drawn)) * row_h;
                 if (i == self.select_idx) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.selection_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.selection_brush);
                 } else if (self.hover_idx == i) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.list_hover_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
                 }
-                self.renderer.drawText(pathTail(list[i]), pad * 2, y + ty, self.renderer.white_brush);
+                paint_mod.drawText(&self.renderer, pathTail(list[i]), pad * 2, y + ty, self.renderer.white_brush);
             }
         } else if (self.mode == .projects) {
             var i: usize = self.scroll;
@@ -920,11 +909,11 @@ pub const Palette = struct {
             }) {
                 const y = list_y + @as(f32, @floatFromInt(drawn)) * row_h;
                 if (i == self.select_idx) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.selection_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.selection_brush);
                 } else if (self.hover_idx == i) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.list_hover_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
                 }
-                self.renderer.drawText(pathTail(self.project_list[i]), pad * 2, y + ty, self.renderer.white_brush);
+                paint_mod.drawText(&self.renderer, pathTail(self.project_list[i]), pad * 2, y + ty, self.renderer.white_brush);
             }
         } else {
             // search self.results with a scrolling window
@@ -933,14 +922,14 @@ pub const Palette = struct {
                 const idx = self.scroll + i;
                 const y = list_y + @as(f32, @floatFromInt(i)) * row_h;
                 if (idx == self.select_idx) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.selection_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.selection_brush);
                 } else if (self.hover_idx == idx) {
-                    self.renderer.fillRect(0, y, cw, row_h, self.renderer.list_hover_brush);
+                    paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
                 }
                 var num: [96]u8 = undefined;
                 const r = self.results[idx];
                 const label = std.fmt.bufPrint(&num, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch continue;
-                self.renderer.drawText(label, pad * 2, y + ty, self.renderer.white_brush);
+                paint_mod.drawText(&self.renderer, label, pad * 2, y + ty, self.renderer.white_brush);
             }
             // options footer (focus-style toggle indicators)
             const foot_y = list_y + @as(f32, @floatFromInt(list_cap)) * row_h + 2.0 * self.renderer.dpi_scale;
@@ -952,7 +941,7 @@ pub const Palette = struct {
             const more: []const u8 = if (self.total_matches > self.result_count) "+" else "";
             const cnt = std.fmt.bufPrint(&count_txt, "{d} self.results{s}", .{ self.result_count, more }) catch "";
             const foot = std.fmt.bufPrint(&fbuf, "{s}  {s}  {s}  {s}  (Alt-C/W/R · Enter jump · Esc close)", .{ cnt, case_txt, word_txt, re_txt }) catch "";
-            self.renderer.drawText(foot, pad, foot_y, self.renderer.line_no_brush);
+            paint_mod.drawText(&self.renderer, foot, pad, foot_y, self.renderer.line_no_brush);
         }
 
         self.renderer.popTranslate();

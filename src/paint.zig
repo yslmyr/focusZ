@@ -7,7 +7,6 @@ const Editor = @import("editor.zig").Editor;
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
-const palette = @import("palette.zig");
 const build = @import("build.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
@@ -43,6 +42,88 @@ const scrollbarWidth = @import("viewport.zig").scrollbarWidth;
 const statusBarHeight = @import("viewport.zig").statusBarHeight;
 const textOriginX = @import("viewport.zig").textOriginX;
 const wrapCharsPerRow = @import("viewport.zig").wrapCharsPerRow;
+
+// ---- shared widget primitives (P4 finishing) ----
+// focus draw.jai vocabulary (draw_rect / draw_rounded_rect / draw_button /
+// draw_text_input / draw_scrollbar): thin forwards onto the backend-agnostic
+// Renderer entry points, so widget code names the shape instead of the backend
+// call. Every primitive is exactly the fillRect / fillRoundRectArgb / drawText
+// sequence it replaces, so switching a call site over is pixel-identical by
+// construction (verified by the pixel suite + A6 controlled comparison).
+
+/// Text run at (x, y) in the caller brush (names, list rows, status text).
+pub fn drawText(r: *render.Renderer, s: []const u8, x: f32, y: f32, brush: ?render.Brush) void {
+    r.drawText(s, x, y, brush);
+}
+
+/// Filled rectangle (list rows, carets, separators, panel bands).
+pub fn drawRect(r: *render.Renderer, x: f32, y: f32, width: f32, height: f32, brush: ?render.Brush) void {
+    r.fillRect(x, y, width, height, brush);
+}
+
+/// Filled rounded rectangle with a per-call ARGB color: overlay panels, the
+/// palette soft shadow bands and the scrollbar (whose alpha animates per frame).
+pub fn drawRoundedRect(r: *render.Renderer, x: f32, y: f32, width: f32, height: f32, radius: f32, argb: u32) void {
+    r.fillRoundRectArgb(x, y, width, height, radius, argb);
+}
+
+/// Frame of `thickness` px around the rect: four filled edges in the caller
+/// brush (focus draw_rect with a line width; corners stay square like focus).
+pub fn drawBorder(r: *render.Renderer, x: f32, y: f32, width: f32, height: f32, thickness: f32, brush: ?render.Brush) void {
+    drawRect(r, x, y, width, thickness, brush); // top
+    drawRect(r, x, y + height - thickness, width, thickness, brush); // bottom
+    if (height > 2.0 * thickness) {
+        drawRect(r, x, y + thickness, thickness, height - 2.0 * thickness, brush); // left
+        drawRect(r, x + width - thickness, y + thickness, thickness, height - 2.0 * thickness, brush); // right
+    }
+}
+
+/// Button: rounded background + a label inset by `pad` and vertically centered
+/// (focus draw_button). Ready for the widget layer; the confirm dialog still
+/// paints its buttons as an overlay prompt string.
+pub fn drawButton(
+    r: *render.Renderer,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    bg_argb: u32,
+    label: []const u8,
+    label_brush: ?render.Brush,
+    pad: f32,
+) void {
+    drawRoundedRect(r, x, y, width, height, radius, bg_argb);
+    drawText(r, label, x + pad, y + (height - r.line_height) * 0.5, label_brush);
+}
+
+/// Input row: prompt + text + block caret (focus draw_text_input). The caret
+/// sits flush with the text origin at the full line height; `caret_w` is the
+/// caller cursor width so the overlay and the palette keep their own metrics.
+pub fn drawTextInput(
+    r: *render.Renderer,
+    x: f32,
+    y: f32,
+    prompt: []const u8,
+    prompt_brush: ?render.Brush,
+    text: []const u8,
+    text_brush: ?render.Brush,
+    caret_w: f32,
+    caret_brush: ?render.Brush,
+) void {
+    drawText(r, prompt, x, y, prompt_brush);
+    const pw = r.measureText(prompt);
+    drawText(r, text, x + pw, y, text_brush);
+    const tw = if (text.len > 0) r.measureText(text) else 0.0;
+    drawRect(r, x + pw + tw, y, caret_w, r.line_height, caret_brush);
+}
+
+/// Scrollbar part - track or thumb (focus draw_scrollbar): a rounded rect whose
+/// alpha the caller animates with hover proximity / fade-out.
+pub fn drawScrollbar(r: *render.Renderer, x: f32, y: f32, width: f32, height: f32, radius: f32, argb: u32) void {
+    drawRoundedRect(r, x, y, width, height, radius, argb);
+}
+
 /// Multiply the theme color's baked alpha by the fade opacity (0..1).
 /// focus: color_vec4.w *= opacity. ARGB: alpha is the top byte.
 pub fn mulAlpha(argb: u32, opacity: f32) u32 {
@@ -772,12 +853,12 @@ pub fn drawPaneScrollbar(a: *App, active: bool) void {
         ) else 1.0;
         if (op > 0.01) {
             const radius = @max(a.viewport.char_advance / 3.0, 1.0); // focus rounding_radius_small
-            a.renderer.fillRoundRectArgb(tx, a.layout.draw_y0, sbw, a.layout.draw_h, radius, mulAlpha(a.theme.scrollbar_track, op));
+            drawScrollbar(&a.renderer, tx, a.layout.draw_y0, sbw, a.layout.draw_h, radius, mulAlpha(a.theme.scrollbar_track, op));
             const px = if (active) a.workspace.editor.viewport.scroll_px else @as(f32, @floatFromInt(a.workspace.editor.viewport.scroll_line)) * lineHeight(
                 a,
             );
             const sc = sbThumbGeom(a, a.layout.draw_y0, a.layout.draw_h, px);
-            a.renderer.fillRoundRectArgb(tx + 1.0, sc.ty + 1.0, sbw - 2.0, sc.th, radius, mulAlpha(a.theme.scrollbar_hover, op));
+            drawScrollbar(&a.renderer, tx + 1.0, sc.ty + 1.0, sbw - 2.0, sc.th, radius, mulAlpha(a.theme.scrollbar_hover, op));
         }
     } else {
         _ = sbOpacity(
@@ -1105,22 +1186,10 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
         }
     }
 
-    a.renderer.drawText(prompt, px, bar_y + 2.0 * padTop(
+    // Find row: prompt + text + caret through the shared input primitive.
+    drawTextInput(&a.renderer, px, bar_y + 2.0 * padTop(
         a,
-    ), a.renderer.line_no_brush);
-    const prompt_w = a.renderer.measureText(prompt);
-
-    if (a.overlay.len > 0) {
-        a.renderer.drawText(a.overlay.text[0..a.overlay.len], px + prompt_w, bar_y + 2.0 * padTop(
-            a,
-        ), a.renderer.white_brush);
-    }
-
-    // Input caret.
-    const text_w = if (a.overlay.len > 0) a.renderer.measureText(a.overlay.text[0..a.overlay.len]) else 0.0;
-    a.renderer.fillRect(px + prompt_w + text_w, bar_y + 2.0 * padTop(
+    ), prompt, a.renderer.line_no_brush, a.overlay.text[0..a.overlay.len], a.renderer.white_brush, cursorWidth(
         a,
-    ), cursorWidth(
-        a,
-    ), lh, a.renderer.cursor_brush);
+    ), a.renderer.cursor_brush);
 }
