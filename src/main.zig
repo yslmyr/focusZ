@@ -2,6 +2,7 @@
 // editing core: cursor, selection, undo/redo, file load/save.
 const std = @import("std");
 const win32 = @import("win32.zig");
+const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
@@ -287,16 +288,21 @@ const VK_OEM_COMMA: u32 = 0xBC;
 
 // ---- window proc ----
 
+/// Platform window handle with no extra state (what the timer/paint helpers take).
+fn winOf(h: w.HWND) platform.Window {
+    return .{ .handle = h };
+}
+
 fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(.winapi) w.LRESULT {
     if (msg == w.WM_NCCREATE) {
         // Store the App pointer (CreateWindowExW lpParam) so every later
         // message can recover it — there is no global instance.
         const cs: *const w.CREATESTRUCTW = @ptrFromInt(@as(usize, @intCast(lparam)));
-        _ = w.SetWindowLongPtrW(hwnd, w.GWLP_USERDATA, @intCast(@intFromPtr(cs.lpCreateParams)));
+        platform.setUserPointer(hwnd, cs.lpCreateParams);
     }
-    const raw = w.GetWindowLongPtrW(hwnd, w.GWLP_USERDATA);
-    if (raw == 0) return w.DefWindowProcW(hwnd, msg, wparam, lparam);
-    const a: *App = @ptrFromInt(@as(usize, @intCast(raw)));
+    const app_ptr = platform.userPointer(hwnd) orelse
+        return platform.defaultProc(hwnd, msg, wparam, lparam);
+    const a: *App = @ptrCast(@alignCast(app_ptr));
     switch (msg) {
         w.WM_DESTROY => {
             a.frames.dump(qpcFreqCached(a)); // P0b: 帧耗时分位数（未启用时空操作）
@@ -310,7 +316,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             cleanupGlobals(
                 a,
             );
-            w.PostQuitMessage(0);
+            platform.quit();
             return 0;
         },
         w.WM_APP + 1 => {
@@ -346,9 +352,9 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                     } else {
                         invalidateScrollbar(a, hwnd); // just the fade walking
                     }
-                    _ = w.UpdateWindow(hwnd);
+                    platform.updateWindow(winOf(hwnd));
                 } else {
-                    _ = w.KillTimer(hwnd, 2);
+                    platform.killTimer(winOf(hwnd), .frame_pump);
                 }
             }
             return 0;
@@ -358,11 +364,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // registered (RT_ICON #1). WM_GETICON with an explicit answer keeps
             // the taskbar button deterministic instead of relying on the
             // shell's class-icon fallback.
-            const ic = if (wparam == @as(w.WPARAM, @intCast(w.ICON_SMALL)))
-                w.GetClassLongPtrW(hwnd, w.GCLP_HICONSM)
-            else
-                w.GetClassLongPtrW(hwnd, w.GCLP_HICON);
-            return @intCast(ic);
+            return @intCast(platform.classIcon(hwnd, wparam == @as(w.WPARAM, @intCast(w.ICON_SMALL))));
         },
         // No WM_NCACTIVATE / WM_NCCALCSIZE / WM_NCHITTEST overrides: focus
         // keeps the standard frame, so DefWindowProc supplies caption drag,
@@ -375,13 +377,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             );
             a.painter.need_full = true; // buffer will be recreated; no incremental
             a.painter.invalidated = true;
-            _ = w.InvalidateRect(hwnd, null, 1);
+            platform.invalidate(winOf(hwnd));
             return 0;
         },
         w.WM_GETMINMAXINFO => {
             const mmi: *w.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lparam)));
-            mmi.ptMinTrackSize.x = @intFromFloat(400.0 * a.renderer.dpi_scale);
-            mmi.ptMinTrackSize.y = @intFromFloat(300.0 * a.renderer.dpi_scale);
+            platform.setMinTrackSize(mmi, 400.0 * a.renderer.dpi_scale, 300.0 * a.renderer.dpi_scale);
             return 0;
         },
         w.WM_ERASEBKGND => {
@@ -995,95 +996,19 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         w.WM_PAINT => {
-            var ps: w.PAINTSTRUCT = undefined;
-            const hdc = w.BeginPaint(hwnd, &ps);
-            defer _ = w.EndPaint(hwnd, &ps);
-            paint(a, hdc);
+            const session = platform.paintBegin(winOf(hwnd));
+            defer platform.paintEnd(session);
+            paint(a, session.ps.hdc);
             return 0;
         },
         else => {},
     }
-    return w.DefWindowProcW(hwnd, msg, wparam, lparam);
+    return platform.defaultProc(hwnd, msg, wparam, lparam);
 }
 
 // ---- file ops ----
 
 // ---- init ----
-
-fn createWindow(a: *App, win: *win32.Window) !void {
-    const hinstance = w.GetModuleHandleW(null);
-    var class_name_buf: [64:0]u16 = @splat(0);
-    const cn_len = try std.unicode.utf8ToUtf16Le(class_name_buf[0..], "FocusedEditorZig");
-    class_name_buf[cn_len] = 0;
-    const class_name: [*:0]const u16 = @ptrCast(&class_name_buf);
-    // App icon (RT_ICON resource #2 from icon.rc — same id focus uses): big
-    // for taskbar/Alt-Tab, small for the native caption's top-left corner.
-    // MAKEINTRESOURCE(2): address 2 is u16-aligned so Zig accepts the cast.
-    // Debug-only dodge: LoadImageW's shared icon handles are not always
-    // 8-aligned, and Zig's safe-mode pointer casts assert alignment (the
-    // value is a real HICON at C level, so ReleaseFast is fine without).
-    const dbg = @import("builtin").mode == .Debug;
-    const icon_big = w.LoadImageW(hinstance, @ptrFromInt(2), w.IMAGE_ICON, 0, 0, w.LR_DEFAULTSIZE);
-    const sm_w = w.GetSystemMetrics(w.SM_CXSMICON);
-    const sm_h = w.GetSystemMetrics(w.SM_CYSMICON);
-    const icon_small = w.LoadImageW(hinstance, @ptrFromInt(2), w.IMAGE_ICON, sm_w, sm_h, w.LR_SHARED);
-    const wc = w.WNDCLASSEXW{
-        .cbSize = @sizeOf(w.WNDCLASSEXW),
-        .style = w.CS_HREDRAW | w.CS_VREDRAW | w.CS_OWNDC | w.CS_DBLCLKS,
-        .lpfnWndProc = wndProc,
-        .hInstance = hinstance,
-        .hCursor = w.LoadCursorW(null, @ptrFromInt(32512)),
-        .lpszClassName = class_name,
-        .hbrBackground = null,
-        .hIcon = if (dbg) null else @ptrCast(@alignCast(icon_big)),
-        .hIconSm = if (dbg) null else @ptrCast(@alignCast(icon_small)),
-        .cbClsExtra = 0,
-        .cbWndExtra = 0,
-        .lpszMenuName = null,
-    };
-
-    if (w.RegisterClassExW(&wc) == 0) {
-        const err = w.GetLastError();
-        if (err != 1410) return error.Win32Failed;
-    }
-
-    // focus uses a standard overlapped frame (WINDOWED_STYLE :: WS_OVERLAPPEDWINDOW
-    // in modules/Window_Creation/windows.jai): Windows draws the caption strip —
-    // icon, title, min/max/close buttons — natively, and
-    // platform_set_border_color recolors it to blend with the theme.
-    const style: u32 = w.WS_OVERLAPPEDWINDOW;
-    const client_w: i32 = @intFromFloat(1000.0 * a.renderer.dpi_scale);
-    const client_h: i32 = @intFromFloat(700.0 * a.renderer.dpi_scale);
-    var rect = w.RECT{ .left = 0, .top = 0, .right = client_w, .bottom = client_h };
-    _ = w.AdjustWindowRect(&rect, @intCast(style), 0);
-
-    var title_buf: [64:0]u16 = @splat(0);
-    const t_len = try std.unicode.utf8ToUtf16Le(title_buf[0..], "Focused (Zig + GDI+)");
-    title_buf[t_len] = 0;
-    const title: [*:0]const u16 = @ptrCast(&title_buf);
-
-    win.hwnd = w.CreateWindowExW(
-        0,
-        class_name,
-        title,
-        style,
-        w.CW_USEDEFAULT,
-        w.CW_USEDEFAULT,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-        null,
-        null,
-        hinstance,
-        a, // lpParam: wndProc stores it as GWLP_USERDATA
-    ) orelse return error.Win32Failed;
-    win.width = client_w;
-    win.height = client_h;
-    win.hinstance = hinstance;
-
-    // focus platform_set_border_color: recolor the native caption to the
-    // theme background and pick dark glyphs (see applyDwmCaptionColor).
-    applyDwmCaptionColor(a, win.hwnd);
-}
 
 // ---- benchmark (--bench): measures Buffer performance on a 100K-line file ----
 
@@ -1231,7 +1156,7 @@ pub fn main() !void {
     // Declare DPI awareness BEFORE any window/DC is created: without this,
     // Windows bitmap-stretches our 96-dpi output on high-DPI displays and
     // text looks blurry (one reason focus looks sharper).
-    _ = w.SetProcessDPIAware();
+    platform.setup();
     _ = timeBeginPeriod(1);
 
     const allocator = a.allocator;
@@ -1355,14 +1280,24 @@ pub fn main() !void {
     font_name[font_len] = 0;
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
 
-    // Window
-    var win = win32.Window{};
-    try createWindow(a, &win);
-    a.window.hwnd = win.hwnd;
+    // Window (platform layer owns class registration + creation)
+    const win: platform.Window = try platform.createWindow(.{
+        .class_name = std.unicode.utf8ToUtf16LeStringLiteral("FocusedEditorZig"),
+        .title = std.unicode.utf8ToUtf16LeStringLiteral("Focused (Zig + GDI+)"),
+        .client_w = @intFromFloat(1000.0 * a.renderer.dpi_scale),
+        .client_h = @intFromFloat(700.0 * a.renderer.dpi_scale),
+        .proc = wndProc,
+        .user = a,
+    });
+    a.window.hwnd = win.handle;
+    // focus platform_set_border_color: recolor the native caption to the theme
+    // background (moved out of createWindow when the platform layer took over
+    // window creation — behaviour must stay byte-identical, A6 pins it).
+    applyDwmCaptionColor(a, win.handle);
     // GPU presentation binds to the window (flip-model swapchain); before
     // this the D2D renderer was window-less, so it must come after
     // createWindow and before the first paint.
-    a.renderer.attachHwnd(win.hwnd);
+    a.renderer.attachHwnd(win.handle);
 
     // Floating command palette window (focus-style separate window).
     // The palette's context-free callbacks reach the App through this
@@ -1377,16 +1312,16 @@ pub fn main() !void {
     a.palette.on_search_pick = onSearchPick;
     a.palette.on_close = freeSearchCache;
     a.palette.on_project = onProjectPick;
-    try a.palette.create(a, win.hwnd);
-    try a.notify.create(a, win.hwnd);
+    try a.palette.create(a, win.handle);
+    try a.notify.create(a, win.handle);
     // Long-lived measure context on the stable window DC (CS_OWNDC).
     // MUST be ready before win.show(): the first WM_PAINT measures line
     // numbers, and a missing context would misplace them (click repaint
     // then shifts them left).
-    const win_dc = w.GetDC(win.hwnd);
+    const win_dc = w.GetDC(win.handle);
     if (win_dc != null) {
         a.renderer.createMeasureContext(win_dc) catch {};
-        _ = w.ReleaseDC(win.hwnd, win_dc);
+        _ = w.ReleaseDC(win.handle, win_dc);
     }
     // focus's char_size (font advance): sizes the scrollbar (floor(1.5 * char))
     a.viewport.char_advance = a.renderer.measureText("0");
@@ -1406,7 +1341,7 @@ pub fn main() !void {
             var dropped_placeholder = false;
             if (a.workspace.buffers.items.len > 1 and a.workspace.file_paths.items[0] == null and !a.workspace.editors.items[0].dirty) {
                 a.workspace.active = 0;
-                closeBuffer(a, win.hwnd);
+                closeBuffer(a, win.handle);
                 dropped_placeholder = true;
             }
             if (a.workspace.buffers.items.len > 0) {
@@ -1419,16 +1354,13 @@ pub fn main() !void {
         }
     }
 
-    win.show();
-    _ = w.SetTimer(win.hwnd, 1, 1000, null); // disk-modification poll
-    updateTitle(a, win.hwnd);
+    platform.showWindow(win);
+    platform.setTimer(win, .disk_poll, 1000); // disk-modification poll
+    updateTitle(a, win.handle);
 
-    // Message loop
-    var msg: w.MSG = undefined;
-    while (w.GetMessageW(&msg, null, 0, 0) != 0) {
-        _ = w.TranslateMessage(&msg);
-        _ = w.DispatchMessageW(&msg);
-    }
+    // Message loop: the platform layer pumps one message and dispatches it into
+    // wndProc (P2 replaces this with waitMessage + an event table).
+    while (platform.pumpMessage()) {}
 }
 
 test "scroll frames match a clean repaint at fractional positions in both directions" {

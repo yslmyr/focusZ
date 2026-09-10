@@ -51,34 +51,23 @@
 
 ## 4. 分层指标基线（`tools/check_layers.ps1 -Baseline`）
 
-硬判据 1（raw Win32 `w.`/`gdip.` 前缀只允许在 `src/c.zig`/`src/platform/**`/白名单）：
+判据（P1a 精化，v2）：只统计**函数调用** —— `w.<fn>(` / `gdip.<fn>(`；常量与类型引用（`w.WM_PAINT`、
+`w.RECT`、`w.WPARAM`…）豁免（它们是数据/布局，不是行为）；`gdip.*` 图形调用允许留在 `src/render*.zig`
+（GDI+/D2D/DWrite 绑定就是渲染后端的实现细节，计划 §4.4）。
 
-- 白名单：`src/palette.zig`=109、`src/notify.zig`=73（P4 结束时清零）
-- 违规：**15 个文件 / 1021 处命中**（P1 结束时目标：仅剩白名单；P4 结束：0）
-  —— 数字含 P0b 帧耗时埋点带来的 app.zig +11（FrameStats 直接调 Win32）
+| 里程碑 | hard-A（Win32 调用） | hard-B（图形调用外溢） | hard-C（上向 import） | main.zig |
+|---|---|---|---|---|
+| P0b（旧判据 v1：前缀计数） | 15 文件 / 1021 命中 | — | none | 2478 |
+| **P1a** | **12 文件 / 223 调用** | 1 文件 / 2 调用（main.zig 测试里的 GdipFlush） | none | **2412** |
 
-| 文件 | 命中 |
-|---|---|
-| src/render.zig | 412 |
-| src/main.zig | 204 |
-| src/keymap.zig | 99 |
-| src/build.zig | 76 |
-| src/editor_manager.zig | 52 |
-| src/file_io.zig | 43 |
-| src/win32.zig | 34 |
-| src/config.zig | 32 |
-| src/search.zig | 14 |
-| src/paint.zig | 13 |
-| src/theme_manager.zig | 11 |
-| src/viewport.zig | 8 |
-| src/build_panel.zig | 7 |
-| src/app.zig | 14 |
-| src/overlay.zig | 2 |
+P1a 明细（hard-A 调用数）：`main.zig`=68、`build.zig`=36、`file_io.zig`=26、`editor_manager.zig`=25、
+`keymap.zig`=22、`win32.zig`=13（待删）、`search.zig`=10、`paint.zig`=7、`theme_manager.zig`=6、
+`viewport.zig`=5、`app.zig`=4、`overlay.zig`=1；白名单 `palette.zig`=46、`notify.zig`=30；允许
+`src/platform/windows.zig`=35、`src/c.zig`。
 
-硬判据 2（上向 import）：**none**
-
-指标（不设阈值，仅记录曲线）：27 个文件 / 15 360 行；`main.zig`=2478、`render.zig`=2042、`editor.zig`=1344、`paint.zig`=1060、`keymap.zig`=1022、`palette.zig`=893、`editor_manager.zig`=709、`build.zig`=518。
-（P0b 埋点后复测；曲线后续阶段用 `tools/check_layers.ps1 -Baseline` 的 [metrics] 段对照。）
+指标（不设阈值，仅记录曲线）：P1a 后 29 个文件 / 15 544 行；`main.zig`=2412、`render.zig`=2042、
+`editor.zig`=1344、`paint.zig`=1060、`keymap.zig`=1022、`palette.zig`=893、`editor_manager.zig`=709、`build.zig`=518。
+（后续阶段用 `tools/check_layers.ps1 -Baseline` 的 [metrics] 段对照同一条曲线。）
 
 ## 5. A6 受控对比协议
 
@@ -106,6 +95,17 @@
 
 > 对照：早期用 `tools/_reg.ps1`（窗口位置/尺寸随机、截图含屏幕外区域）跑同一场景，两遍差异达 **21.7 万像素**（占满全窗）。
 > 结论：**A6 必须用受控驱动**；`_reg.ps1` 保留给人工/交互回归（A5）。
+
+**P1a 复验**（平台层搬迁后，同驱动重采 smoke/wheel/overlay）：
+
+| 场景 | 基线 a vs P1a | 判定 |
+|---|---|---|
+| wheel down | IDENTICAL | 通过 |
+| overlay | IDENTICAL | 通过 |
+| smoke | 1210 px，bbox (133,62)-(154,116) = **caret 区** | `-Ignore 125,55,40,70` → PASS(ignored=1210) |
+
+> 搬迁途中一度漏掉 `applyDwmCaptionColor`（标题栏配色），A6 立刻报出 **78 550 px** 结构性差异 ——
+> 这正是受控对比要抓的"看起来没变"的回归。
 > caret 说明：块状光标闪烁周期 5s，理论上两次运行相位可能不同（实测差异形态是一块 21x54 的 caret 区域）。受控驱动固定时序下实测为 IDENTICAL；若将来出现闪烁相位差，用 `-Ignore` 框住 caret 列即可（不要放宽到整行）。
 
 ## 6. 基线截图清单（`tools/baseline/`）
