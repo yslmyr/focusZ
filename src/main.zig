@@ -725,13 +725,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                     } else a.workspace.editor.moveDown(shift);
                 },
                 w.VK_F5 => runBuild(a, hwnd),
-                w.VK_F8 => {
-                    a.build.visible = !a.build.visible;
-                    clampScroll(
-                        a,
-                    );
-                    invalidate(a, hwnd);
-                },
+                // NOTE: there used to be a VK_F8 branch here toggling the build
+                // panel. It was dead code: keymap.zig maps F8 to
+                // go_to_next_build_error and consumes the key first, so this
+                // branch was unreachable (proved by tools/_f8_probe.ps1: pressing
+                // F8 never hides the panel). focus's default config binds
+                // Ctrl-B = toggle_build_panel, F8 = next error, Shift-F8 = prev,
+                // which is what the keymap already implements - so the branch is
+                // deleted rather than kept as a second, contradictory binding.
                 w.VK_F4 => gotoBuildError(a, hwnd, !shift),
                 'Z' => {
                     if (ctrl) a.workspace.editor.undo() catch {} else handled = false;

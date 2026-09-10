@@ -31,6 +31,16 @@
   `(Ctrl+B hide)`、完成态 `(F4 next / Shift-F4 prev / Ctrl+B hide)`；`F4 / Shift-F4` 是**可达且真实**的行为
   （`main.zig:733` 的 `!shift` 参数），保持不动。`F5`（`main.zig:725`）同样可达。
 
+## 2b. 受控驱动的 build 场景没有真正打开面板（P2b-1 发现，驱动待修）
+
+- 三次采集（P0a/P1b/P1c 的 `ctl_build_*`）与最新一次（文案修正后）**全部 IDENTICAL**，
+  说明 `tools/_regctl.ps1` 的 build 场景里 `Ctrl+B` 没有生效（面板从未出现），因此该场景
+  既没有覆盖面板绘制，也无法用作文案变更的判据。
+- 文本修正本身由代码审查 + `zig build` 确认；"面板标题文案"的像素级验证需要修好驱动
+  （例如按键后断言面板高度变化，或用 `_reg.ps1` 的 build 场景做人工确认）。
+- 同类风险：任何"按键后应有状态变化"的场景都应在截图前断言该变化（RECT/状态栏/面板高度），
+  否则 A6 只证明了"两次都一样"，而不是"两次都对"。
+
 ## 3. 通知窗口从不显示（观察；P4 迁移 notify 前需定性）
 
 - `notifywin` 场景的 `DumpWindows`：`FocusedNotify|FocusedNotify|vis=False|100,100,300x80` —— 窗口类已注册、

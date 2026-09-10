@@ -929,7 +929,7 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
 
     var tbuf: [128]u8 = undefined;
     const title = if (a.build.running)
-        std.fmt.bufPrint(&tbuf, "[{s}]  running…  (F8 hide)", .{a.build.name}) catch ""
+        std.fmt.bufPrint(&tbuf, "[{s}]  running…  (Ctrl+B hide)", .{a.build.name}) catch ""
     else
         std.fmt.bufPrint(&tbuf, "[{s}]  errors: {d}  (F4 next / Shift-F4 prev / F8 hide)", .{ a.build.name, a.build.error_count }) catch "";
     a.renderer.drawText(title, padLeft(

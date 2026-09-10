@@ -1,5 +1,24 @@
 # focusZ (Zig + GDI+)
 
+## F8 死分支删除 + 构建面板文案修正（2026-09-10，P2b-1）
+
+**F8 是死代码 + 文案自相矛盾**：`main.zig` 的 legacy 键分支里有一个 `VK_F8 → 切换构建面板`，
+但 `keymap.zig:327` 先把 F8 映射为 `go_to_next_build_error` 并消费按键——该分支**不可达**；
+面板文案却写着 "(F8 hide)"，应用宣称的与实际相反。
+
+权威语义取 focus 默认配置（`focus/config/default.focus-config:341,407-410`）：
+`Ctrl-B = toggle_build_panel`、`F8 = go_to_next_build_error`、`Shift-F8 = go_to_previous_build_error`。
+实机探针（`tools/_f8_probe.ps1`）证实：Ctrl+B 后面板出现（718 410 px 变化），按 F8 后
+**面板不变**（差异仅 484 px，落在右侧滚动条列）——即 F8 从不隐藏面板。
+
+处理：删除不可达分支（不构成行为变化），面板文案改为
+`(Ctrl+B hide)` / `(F4 next / Shift-F4 prev / Ctrl+B hide)`——**只修错误的那一段**，
+`F4 / Shift-F4` 是可达的真实行为（`main.zig` 的 `gotoBuildError(a, hwnd, !shift)`），保持不动。
+验证：`zig build`、`zig build test` 55/55、`zig fmt --check src` 干净；F8 探针复跑
+`f8_1_panel_open` vs `f8_2_after_f8` **IDENTICAL**（删除后按 F8 仍无可见效果，行为不变）；
+A6 受控对比 overlay **IDENTICAL**。
+
+
 focusZ 是对 **focus 编辑器**（`D:\code\awesome-editor\focus`，Jai 实现）的 Zig 0.16.0 + GDI+ 复刻。本文中及代码注释里的 "focus" 均指该项目，其完整源码（`src/`、`modules/`、`config/`、`langs/`）可直接对照参考。
 
 ## Ctrl+C 视口跳动 + 整行复制不可达（2026-09-10，c15-copy-no-scroll）
