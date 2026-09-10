@@ -13,6 +13,9 @@ test {
     _ = @import("file_io.zig");
     _ = @import("build.zig");
     _ = @import("config.zig");
+    _ = @import("input/event.zig");
+    _ = @import("input/windows.zig");
+    _ = @import("input/input.zig");
 }
 
 test "language detection" {

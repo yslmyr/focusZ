@@ -14,6 +14,7 @@ const wchar = @import("wchar.zig");
 const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
 const config_mod = @import("config.zig");
+const input_mod = @import("input/input.zig");
 
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
@@ -316,6 +317,8 @@ pub const App = struct {
     /// key_binding entries attached to build commands.
     build_bindings: []build.BuildKeyBinding = &.{},
     painter: Painter = .{},
+    /// P2a: event table (shadow mode - collected by wndProc, dispatched in P2b).
+    input: input_mod.Input = .{},
     frames: FrameStats = .{},
     themes: Themes = .{},
     loader: AsyncLoader = .{},

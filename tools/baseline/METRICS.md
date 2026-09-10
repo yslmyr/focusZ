@@ -10,7 +10,8 @@
 
 | 命令 | 结果 |
 |---|---|
-| `zig build test` | **46/46** |
+| `zig build test`（P2a 后） | **55/55**（新增 9 个事件层单测） |
+| `zig build test`（P0 基线） | **46/46** |
 | `zig build test-render`（D2D 默认） | **49/49** |
 | `FOCUSZ_BACKEND=gdip zig build test-render` | **47 pass + 2 skip**（两个 D2D 专属用例按设计跳过） |
 | `zig fmt --check src` | 干净 |
@@ -60,6 +61,7 @@
 | P0b（旧判据 v1：前缀计数） | 15 文件 / 1021 命中 | — | none | 2478 |
 | **P1a** | **12 文件 / 223 调用** | 1 文件 / 2 调用（main.zig 测试里的 GdipFlush） | none | **2412** |
 | **P1b** | **6 文件 / 109 调用** | 1 文件 / 2 调用（同左，留 P3） | none | 2412 |
+| **P2a**（事件层骨架，影子模式） | 1 文件 / 47 调用（不改调用点） | 1 文件 / 2 调用 | none（新增 `input/*` 均无 raw 调用） | 2415 |
 | **P1c** | **1 文件 / 47 调用**（仅 `main.zig`：输入调用属 P2 事件层、像素测试脚手架属 P5） | 1 文件 / 2 调用（main 测试） | none | 2415 |
 
 P1c 的手段：platform 追加 29 个**同形薄封装**（`createFileW/closeHandle/readFile/writeHandle/findFirstFile/
