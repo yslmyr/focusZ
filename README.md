@@ -2,6 +2,15 @@
 
 focusZ 是对 **focus 编辑器**（`D:\code\awesome-editor\focus`，Jai 实现）的 Zig 0.16.0 + GDI+ 复刻。本文中及代码注释里的 "focus" 均指该项目，其完整源码（`src/`、`modules/`、`config/`、`langs/`）可直接对照参考。
 
+## Ctrl+C 视口跳动 + 整行复制不可达（2026-09-10，c15-copy-no-scroll）
+
+用户报告：**滚动到编辑器最下面只显示半行时按 Ctrl+C，屏幕跳动到下方显示完整行**。根因：Ctrl+C 由 keymap 的 `.copy` 接管，选中复制后落到 `executeFocusCommand` 尾部统一的 `afterEdit`——其中的 `ensureCursorVisible`（光标跟随）把半可见的光标行推到完整可见。复制不改变任何状态，本就不该走 afterEdit（focus 从不为 copy 滚动视口）。
+
+排查还暴露**第二个真 bug**：`.copy` 无选区时直接 return——而 focus 语义是"无选区复制整行"（主 switch 的 `doCopy` 实现了但永远不可达，因为 keymap 先消费了按键）——**无选区 Ctrl+C 实际上什么都没复制**。
+
+修复：`.copy` 无选区改走 `doCopy`（恢复整行复制），无论哪种情况都提前 return 跳过统一 afterEdit；主 switch 后备路径的 `'C'` 分支同时置 `handled=false`（该标志只控制 afterEdit，消息仍被消费；剪切/粘贴保持 afterEdit——它们是真实编辑）。回归测试：光标行置于窗底半可见行（`scroll_line = caret - rows + 1`，floor 行数下天然存在）断言 copy 后 `scroll_line/scroll_px/px_target` 不变 + 整行复制恢复；实机 `tools/_copy_jump_check.ps1`：Ctrl+End→上滚一格（光标行出窗）→Ctrl+C，前后整窗截图**逐字节一致**，剪贴板 = `row 80\n`（整行含换行，focus 语义）。
+
+
 ## 弹出窗体粘贴修复（2026-09-10，c14-popup-paste）
 
 用户报告 **Ctrl+F / Ctrl+Shift+F 弹出的窗体不能粘贴**。排查结论：**所有**弹窗的

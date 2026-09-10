@@ -546,9 +546,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                     if (ctrl) a.workspace.editor.selectAll() else handled = false;
                 },
                 'C' => {
+                    // Copy mutates nothing: leave handled=false so the
+                    // shared afterEdit (ensureCursorVisible) never runs —
+                    // otherwise a copy on a half-visible last line snaps
+                    // the viewport down to reveal it fully. Cut keeps
+                    // afterEdit: it is a real edit.
                     if (ctrl) doCopy(
                         a,
-                    ) else handled = false;
+                    );
+                    handled = false;
                 },
                 'D' => {
                     if (ctrl and shift) {
@@ -1887,6 +1893,78 @@ test "overlay and palette input fields accept clipboard paste" {
     p.mode = .commands;
     p.paste();
     try std.testing.expectEqualStrings("Y", p.text_buf[0..p.text_len]);
+}
+
+test "copy never scrolls the viewport (half-visible caret line)" {
+    // User report: scrolled to the bottom with the last line half-visible,
+    // Ctrl+C jumped the view down to reveal the line fully. Copy mutates
+    // nothing and must never run the cursor-follow. Also locks in focus
+    // semantics: no selection copies the WHOLE line — which used to be
+    // unreachable (the keymap consumed Ctrl+C and did nothing without a
+    // selection).
+    const alloc = std.testing.allocator;
+    const keymap = @import("keymap.zig");
+    const em = @import("editor_manager.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n" ** 100);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+
+    // Caret on the last text row; the viewport shows it as the partial
+    // bottom row (rows = floor means the row after the last full one is
+    // always cut mid-height). Line-aligned scroll, the state clampScroll
+    // keeps — only the cursor-follow would move it.
+    const caret_line = buffer.lineCount() - 2; // "hello" row; -1 is the empty trailing row
+    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    editor.anchor = editor.cursor;
+    const rows = visibleRows(a);
+    const sl: usize = caret_line - rows + 1;
+    a.workspace.editor.viewport.scroll_line = sl;
+    clampScroll(a);
+    const settled_px = a.workspace.editor.viewport.scroll_px;
+    const settled_target = a.workspace.editor.viewport.scroll_px_target;
+    try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line); // setup: clamp keeps it
+
+    // no selection: whole-line copy, viewport must not move
+    keymap.executeFocusCommand(a, null, .copy);
+    try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line);
+    try std.testing.expectEqual(settled_px, a.workspace.editor.viewport.scroll_px);
+    try std.testing.expectEqual(settled_target, a.workspace.editor.viewport.scroll_px_target);
+
+    // selection ending on the partial caret row: selection copied,
+    // viewport must not move
+    editor.anchor = buffer.lineColToByte(caret_line - 1, 0);
+    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    a.workspace.editor.viewport.scroll_line = sl;
+    clampScroll(a);
+    keymap.executeFocusCommand(a, null, .copy);
+    try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line);
+    try std.testing.expectEqual(settled_px, a.workspace.editor.viewport.scroll_px);
+    try std.testing.expectEqual(settled_target, a.workspace.editor.viewport.scroll_px_target);
+    const sel = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
+    defer alloc.free(sel);
+    try std.testing.expect(std.mem.indexOf(u8, sel, "hello") != null);
+
+    // no selection on a text line copies the whole line (focus semantics)
+    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    editor.anchor = editor.cursor;
+    keymap.executeFocusCommand(a, null, .copy);
+    const line = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
+    defer alloc.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, "hello") != null);
 }
 
 test "arrow-key cursor follow starts a tween that survives afterEdit" {

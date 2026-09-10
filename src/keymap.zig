@@ -38,6 +38,7 @@ const closeOverlay = @import("overlay.zig").closeOverlay;
 const configFilePath = @import("theme_manager.zig").configFilePath;
 const convertIndentation = @import("editor_manager.zig").convertIndentation;
 const cursorHistoryPush = @import("editor_manager.zig").cursorHistoryPush;
+const doCopy = @import("editor_manager.zig").doCopy;
 const doCut = @import("editor_manager.zig").doCut;
 const doPaste = @import("editor_manager.zig").doPaste;
 const freeSearchCache = @import("search.zig").freeSearchCache;
@@ -510,11 +511,22 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
 
         // ---- clipboard / basic edits ----
         .copy => {
-            if (!a.workspace.editor.hasSelection()) return;
-            const text = a.allocator.alloc(u8, a.workspace.editor.selection().end - a.workspace.editor.selection().start) catch return;
-            defer a.allocator.free(text);
-            const copied = a.workspace.buffer.copyRange(a.workspace.editor.selection().start, a.workspace.editor.selection().end, text);
-            clipboardCopy(a, copied);
+            // focus semantics: no selection copies the WHOLE LINE. The old
+            // early-return made plain Ctrl+C a no-op — the legacy switch's
+            // doCopy was unreachable because this keymap consumes the key
+            // first. Copy mutates nothing either way, so return before the
+            // shared afterEdit below: its ensureCursorVisible would snap the
+            // viewport to fully reveal the caret line, jumping the view on a
+            // mere copy when the last line sits half-visible.
+            if (a.workspace.editor.hasSelection()) {
+                const text = a.allocator.alloc(u8, a.workspace.editor.selection().end - a.workspace.editor.selection().start) catch return;
+                defer a.allocator.free(text);
+                const copied = a.workspace.buffer.copyRange(a.workspace.editor.selection().start, a.workspace.editor.selection().end, text);
+                clipboardCopy(a, copied);
+            } else {
+                doCopy(a);
+            }
+            return;
         },
         .cut => doCut(a, hwnd),
         .paste => doPaste(a, hwnd),
