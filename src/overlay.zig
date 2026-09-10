@@ -1,0 +1,316 @@
+// command-bar overlay widgets (go-to-line / find / confirm).
+const std = @import("std");
+const win32 = @import("win32.zig");
+const render = @import("render.zig");
+const file_io = @import("file_io.zig");
+const commands = @import("commands.zig");
+const wchar = @import("wchar.zig");
+const palette = @import("palette.zig");
+const build = @import("build.zig");
+const regex = @import("regex.zig");
+const theme = @import("theme.zig");
+const highlight = @import("highlight.zig");
+const langs_data = @import("langs_data.zig");
+const app_mod = @import("app.zig");
+
+const App = app_mod.App;
+const OverlayKind = app_mod.OverlayKind;
+const w = win32.w;
+
+const viewport = @import("viewport.zig");
+const PaneRect = viewport.PaneRect;
+
+const afterEdit = @import("editor_manager.zig").afterEdit;
+const clampScroll = @import("viewport.zig").clampScroll;
+const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
+const executeCommand = @import("keymap.zig").executeCommand;
+const invalidate = @import("paint.zig").invalidate;
+const lineContentBig = @import("paint.zig").lineContentBig;
+const openFile = @import("editor_manager.zig").openFile;
+const visibleRows = @import("viewport.zig").visibleRows;
+pub fn openOverlay(a: *App, kind: OverlayKind) void {
+    a.overlay.kind = kind;
+    a.overlay.len = 0;
+    a.overlay.select = 0;
+    a.overlay.field = 0;
+    a.overlay.replace_len = 0;
+    a.window.last_input_tick = w.GetTickCount64();
+}
+
+pub fn closeOverlay(a: *App) void {
+    a.overlay.kind = .none;
+    a.overlay.len = 0;
+}
+
+/// Collect commands matching the current overlay text into out; returns count.
+pub fn filteredCommands(a: *App, out: []commands.Command) usize {
+    const pattern = a.overlay.text[0..a.overlay.len];
+    var n: usize = 0;
+    for (commands.all_commands) |cmd| {
+        if (n >= out.len) break;
+        if (commands.fuzzyMatch(pattern, cmd.name)) {
+            out[n] = cmd;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// Files matching the overlay pattern; returns count. Display strips the root.
+pub fn filteredFiles(a: *App, out: [][]const u8) usize {
+    const pattern = a.overlay.text[0..a.overlay.len];
+    var n: usize = 0;
+    for (a.search.file_list) |f| {
+        if (n >= out.len) break;
+        if (commands.fuzzyMatch(pattern, f)) {
+            out[n] = f;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+pub fn overlayBackspace(a: *App) void {
+    if (a.overlay.kind == .replace and a.overlay.field == 1) {
+        if (a.overlay.replace_len == 0) return;
+        var p = a.overlay.replace_len - 1;
+        while (p > 0 and (a.overlay.replace_text[p] & 0xC0) == 0x80) p -= 1;
+        a.overlay.replace_len = p;
+        return;
+    }
+    if (a.overlay.len == 0) return;
+    // step back one UTF-8 char
+    var p = a.overlay.len - 1;
+    while (p > 0 and (a.overlay.text[p] & 0xC0) == 0x80) p -= 1;
+    a.overlay.len = p;
+    a.overlay.select = 0;
+}
+
+/// Paste the clipboard into the active overlay input field (find/replace/
+/// go-to-line; the Y/N confirm prompt has no field, so it ignores paste).
+/// These are single-line fields: CR/LF become spaces so a multi-line copy
+/// doesn't wedge the pattern with bytes the input path never produces.
+pub fn overlayPaste(a: *App) void {
+    switch (a.overlay.kind) {
+        .none, .confirm => return,
+        else => {},
+    }
+    const text = @import("editor_manager.zig").clipboardReadText(null, a.allocator) orelse return;
+    defer a.allocator.free(text);
+    const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
+    const buf = if (into_replace) &a.overlay.replace_text else &a.overlay.text;
+    const len = if (into_replace) &a.overlay.replace_len else &a.overlay.len;
+    for (text) |ch| {
+        if (ch == '\r') continue; // CRLF collapses into the LF's space
+        const c: u8 = if (ch == '\n') ' ' else ch;
+        if (len.* + 1 >= buf.len) break;
+        buf[len.*] = c;
+        len.* += 1;
+    }
+    a.overlay.select = 0;
+}
+
+/// Find the next occurrence of app.overlay.find_text after the cursor; wraps around.
+pub fn findNextMatch(a: *App) void {
+    if (a.overlay.find_len == 0) return;
+    const needle = a.overlay.find_text[0..a.overlay.find_len];
+    var line_buf: [8192]u8 = undefined;
+
+    // Search after the current selection (so F3 advances past the hit).
+    const search_origin = @max(a.workspace.editor.cursor, a.workspace.editor.anchor);
+    const start_line = a.workspace.buffer.byteToLineCol(search_origin).line;
+    var pass: usize = 0;
+    while (pass < 2) : (pass += 1) {
+        var line_i = if (pass == 0) start_line else 0;
+        const end_line = if (pass == 0) a.workspace.buffer.lineCount() else start_line;
+        while (line_i < end_line) : (line_i += 1) {
+            var content_heap: ?[]u8 = null;
+            defer if (content_heap) |h| a.allocator.free(h);
+            const content = lineContentBig(a, line_i, &line_buf, &content_heap);
+            const from = if (pass == 0 and line_i == start_line)
+                a.workspace.buffer.byteToLineCol(search_origin).col
+            else
+                0;
+            if (from > content.len) continue;
+            if (std.mem.indexOf(u8, content[from..], needle)) |idx| {
+                const line_start = a.workspace.buffer.lineColToByte(line_i, 0);
+                a.workspace.editor.clearExtraCursors();
+                a.workspace.editor.cursor = line_start + from + idx;
+                a.workspace.editor.anchor = a.workspace.editor.cursor + needle.len;
+                ensureCursorVisible(
+                    a,
+                );
+                clampScroll(
+                    a,
+                );
+                return;
+            }
+        }
+    }
+}
+
+pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
+    switch (a.overlay.kind) {
+        .commands => {
+            var list: [16]commands.Command = undefined;
+            const n = filteredCommands(a, &list);
+            if (n == 0) {
+                closeOverlay(
+                    a,
+                );
+                invalidate(a, hwnd);
+                return;
+            }
+            const idx = @min(a.overlay.select, n - 1);
+            const cmd = list[idx];
+            closeOverlay(
+                a,
+            );
+            executeCommand(a, hwnd, cmd);
+        },
+        .confirm => {
+            // Enter defaults to the SAFE choice: cancel the close.
+            a.overlay.kind = .none;
+            a.overlay.pending_close = false;
+            invalidate(a, hwnd);
+        },
+        .files => {
+            var list: [128][]const u8 = undefined;
+            const n = filteredFiles(a, &list);
+            closeOverlay(
+                a,
+            );
+            if (n > 0) {
+                const idx = @min(a.overlay.select, n - 1);
+                openFile(a, list[idx]) catch {};
+                afterEdit(a, hwnd);
+            }
+            invalidate(a, hwnd);
+        },
+        .find => {
+            const text = a.overlay.text[0..a.overlay.len];
+            closeOverlay(
+                a,
+            );
+            if (text.len > 0) {
+                @memcpy(a.overlay.find_text[0..text.len], text);
+                a.overlay.find_len = text.len;
+                findNextMatch(
+                    a,
+                );
+            }
+            invalidate(a, hwnd);
+        },
+        .replace => {
+            // Enter: replace the current match (if selected), then jump to
+            // the next one. The overlay stays open for repeated replaces;
+            // Esc closes it.
+            commitFindText(a);
+            replaceNext(a);
+            invalidate(a, hwnd);
+        },
+        .go_to_line => {
+            const text = a.overlay.text[0..a.overlay.len];
+            closeOverlay(
+                a,
+            );
+            const line_no = std.fmt.parseUnsigned(usize, text, 10) catch 0;
+            if (line_no > 0) {
+                const line = @min(line_no - 1, a.workspace.buffer.lineCount() - 1);
+                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, 0);
+                a.workspace.editor.anchor = a.workspace.editor.cursor;
+                const rows = visibleRows(
+                    a,
+                );
+                a.workspace.editor.viewport.scroll_line = line -| (rows / 2);
+                clampScroll(
+                    a,
+                );
+                invalidate(a, hwnd);
+            }
+        },
+        .none => {},
+    }
+}
+
+/// Copy the overlay's find field into the committed find text (drives both
+/// the match highlight and F3).
+pub fn commitFindText(a: *App) void {
+    const text = a.overlay.text[0..a.overlay.len];
+    if (text.len > 0 and text.len <= a.overlay.find_text.len) {
+        @memcpy(a.overlay.find_text[0..text.len], text);
+        a.overlay.find_len = text.len;
+    }
+}
+
+/// Replace the currently selected match (if it equals the needle) and jump
+/// to the next occurrence.
+pub fn replaceNext(a: *App) void {
+    if (a.overlay.find_len == 0) return;
+    const needle = a.overlay.find_text[0..a.overlay.find_len];
+    const repl = a.overlay.replace_text[0..a.overlay.replace_len];
+    const cur = a.workspace.editor.cursor;
+    const anch = a.workspace.editor.anchor;
+    const sel_start = @min(cur, anch);
+    const sel_len = cur ^ anch ^ sel_start; // |cur - anch|
+    if (sel_len == needle.len) {
+        const buf = a.workspace.buffer;
+        var probe: [256]u8 = undefined;
+        const n = @min(sel_len, probe.len);
+        _ = buf.copyRange(sel_start, sel_start + n, &probe);
+        if (std.mem.eql(u8, probe[0..n], needle)) {
+            a.workspace.editor.cursor = sel_start;
+            a.workspace.editor.anchor = sel_start + sel_len;
+            a.workspace.editor.beginUndoGroup();
+            a.workspace.editor.insertText(repl) catch {};
+            a.workspace.editor.endUndoGroup();
+        }
+    }
+    findNextMatch(
+        a,
+    );
+}
+
+/// Replace every occurrence in the buffer. Matches are collected first and
+/// applied bottom-up so earlier offsets stay valid; each replacement is its
+/// own undo step (undo steps through them one by one).
+pub fn replaceAll(a: *App) void {
+    if (a.overlay.find_len == 0) return;
+    const needle = a.overlay.find_text[0..a.overlay.find_len];
+    const buf = a.workspace.buffer;
+
+    var starts: [1024]usize = undefined;
+    var count: usize = 0;
+    var line_buf: [8192]u8 = undefined;
+    var line_i: usize = 0;
+    outer: while (line_i < buf.lineCount()) : (line_i += 1) {
+        var content_heap: ?[]u8 = null;
+        defer if (content_heap) |h| a.allocator.free(h);
+        const content = lineContentBig(a, line_i, &line_buf, &content_heap);
+        var from: usize = 0;
+        while (std.mem.indexOf(u8, content[from..], needle)) |idx| {
+            if (count >= starts.len) break :outer;
+            const abs = buf.lineColToByte(line_i, 0) + from + idx;
+            starts[count] = abs;
+            count += 1;
+            from += idx + needle.len;
+        }
+    }
+
+    // bottom-up: replacing later matches first keeps earlier offsets valid.
+    // One undo group for the whole batch: a single Ctrl+Z reverts the
+    // replace-all (focus groups multi-edits the same way).
+    a.workspace.editor.beginUndoGroup();
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        a.workspace.editor.cursor = starts[i];
+        a.workspace.editor.anchor = starts[i] + needle.len;
+        a.workspace.editor.insertText(a.overlay.replace_text[0..a.overlay.replace_len]) catch break;
+    }
+    a.workspace.editor.endUndoGroup();
+    if (count > 0) {
+        a.workspace.editor.cursor = 0;
+        a.workspace.editor.anchor = 0;
+    }
+}

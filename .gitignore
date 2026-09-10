@@ -1,0 +1,14 @@
+# Zig — official template (github/gitignore)
+.zig-cache/
+zig-out/
+*.o
+
+# project build & run artifacts
+*.pdb
+focusZ.exe
+focused.session
+_t.txt
+
+# regression tooling output (tools/_reg.ps1 & friends)
+tools/r_*.png
+tools/trace.txt

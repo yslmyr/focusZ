@@ -1,0 +1,565 @@
+// Build system (focus's build_system.jai model, c8):
+// - [[build commands]] config sections are parsed by config.zig into
+// BuildCommandCfg lists owned by App (focus: parse_build_line).
+// - Commands run on a dedicated thread (focus: Thread_Group, 1 thread).
+// Each phase spawns via CreateProcessW with stdout+stderr merged into ONE
+// overlapped named pipe (focus: create_process_with_single_output_pipe),
+// assigned to a Job Object with KILL_ON_JOB_CLOSE so children never
+// outlive the editor; the kill path is TerminateJobObject (focus:
+// build_kill_running_command -> kill_process).
+// - The thread buffers output in `pending` under `mutex`; the UI thread
+// drains it on WM_APP_BUILD_OUTPUT and finalizes on WM_APP_BUILD_DONE
+// (focus: build_mutex + stdout String_Builder + build_system_update).
+// - `parseErrors` extracts file:line[:col] references for jump navigation.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const w = @import("c.zig").w;
+
+/// Posted by the build thread when output is pending (WM_APP+1 is taken by
+/// the async file loader).
+pub const WM_APP_BUILD_OUTPUT = w.WM_APP + 2;
+pub const WM_APP_BUILD_DONE = w.WM_APP + 3;
+
+pub const KeyCombo = struct {
+    vk: u32,
+    ctrl: bool = false,
+    shift: bool = false,
+    alt: bool = false,
+};
+
+/// One [[build commands]] entry (focus: Build_Command). Empty strings mean
+/// unset. A command with no build_command and no run_command is skipped by
+/// the config loader.
+pub const BuildCommandCfg = struct {
+    name: []const u8 = "Build",
+    build_command: []const u8 = "",
+    run_command: []const u8 = "",
+    build_working_dir: []const u8 = "",
+    run_working_dir: []const u8 = "",
+    /// 0 = no timeout (focus converts 0 to -1 = wait forever). Applies to
+    /// the build phase only, like focus.
+    timeout_in_seconds: i64 = 0,
+};
+
+/// A key binding attached to a build command via `key_binding:` inside its
+/// [[build commands]] sub-section (focus: add_keymap_for_build_command).
+/// `index` refers to App.build_commands; 0 is also used for the synthesized
+/// defaults-only command when no named sections exist.
+pub const BuildKeyBinding = struct {
+    combo: KeyCombo,
+    index: usize,
+};
+
+/// Shared between the UI thread and the build thread. The thread owns the
+/// process handles and appends output; the UI thread reads `pending` (under
+/// `mutex`), requests kills via `kill_requested`/TerminateJobObject, and
+/// frees the whole struct on WM_APP_BUILD_DONE after joining the thread.
+pub const ThreadWork = struct {
+    alloc: Allocator,
+    hwnd: w.HWND, // PostMessage target (both directions)
+    name: []u8,
+    build_command: []u8,
+    build_working_dir: []u8,
+    run_command: []u8, // empty = no run phase
+    run_working_dir: []u8,
+    timeout_ms: i64, // build phase only; < 0 = none
+
+    mutex: w.SRWLOCK = std.mem.zeroes(w.SRWLOCK), // zeroed SRWLOCK is initialized
+    pending: std.ArrayList(u8) = .empty,
+    hproc: w.HANDLE = null, // current child (guarded by mutex)
+    hjob: w.HANDLE = null,
+    kill_requested: bool = false,
+    // build-thread-only: trailing partial UTF-8 sequence from the last chunk
+    carry: [4]u8 = undefined,
+    carry_len: u8 = 0,
+
+    // completion summary — written by the thread before the DONE post,
+    // read by the UI thread after joining it.
+    killed: bool = false,
+    timed_out: bool = false,
+    launch_failed: bool = false,
+    build_exit_code: u32 = 0,
+    run_exit_code: u32 = 0,
+    elapsed_ms: u64 = 0,
+
+    pub fn lock(self: *ThreadWork) void {
+        w.AcquireSRWLockExclusive(&self.mutex);
+    }
+
+    pub fn unlock(self: *ThreadWork) void {
+        w.ReleaseSRWLockExclusive(&self.mutex);
+    }
+};
+
+pub fn freeWork(alloc: Allocator, work: *ThreadWork) void {
+    work.pending.deinit(alloc);
+    alloc.free(work.name);
+    alloc.free(work.build_command);
+    alloc.free(work.build_working_dir);
+    if (work.run_command.len > 0) alloc.free(work.run_command);
+    if (work.run_working_dir.len > 0) alloc.free(work.run_working_dir);
+    alloc.destroy(work);
+}
+
+fn emit(work: *ThreadWork, s: []const u8) void {
+    if (s.len == 0) return;
+    work.lock();
+    defer work.unlock();
+    work.pending.appendSlice(work.alloc, s) catch {};
+}
+
+/// Append one output chunk, CR-stripped and UTF-8-sanitized: children on
+/// Chinese Windows emit GBK console output, and the renderer's UTF-8 walker
+/// panics on invalid sequences. Invalid bytes become U+FFFD; a sequence
+/// truncated at the chunk edge is carried into `carry` for the next chunk
+/// (a codepoint can straddle pipe reads).
+fn emitChunk(work: *ThreadWork, chunk: []const u8) void {
+    var combined: [8200]u8 = undefined;
+    var total: usize = work.carry_len;
+    if (work.carry_len > 0) @memcpy(combined[0..work.carry_len], work.carry[0..work.carry_len]);
+    work.carry_len = 0;
+    const cl = @min(chunk.len, combined.len - total);
+    @memcpy(combined[total .. total + cl], chunk[0..cl]);
+    total += cl;
+
+    // worst case: every byte becomes a 3-byte replacement char
+    var out: [24608]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < total) {
+        const b = combined[i];
+        if (b == '\r') {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            out[n] = b;
+            n += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            out[n] = 0xEF;
+            out[n + 1] = 0xBF;
+            out[n + 2] = 0xBD;
+            n += 3;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > total) {
+            // partial sequence at the edge: carry it (verified UTF-8 chunks
+            // only hit this when a codepoint splits across reads)
+            @memcpy(work.carry[0 .. total - i], combined[i..total]);
+            work.carry_len = @intCast(total - i);
+            break;
+        }
+        if (std.unicode.utf8Decode(combined[i .. i + seq_len])) |_| {
+            @memcpy(out[n .. n + seq_len], combined[i .. i + seq_len]);
+            n += seq_len;
+            i += seq_len;
+        } else |_| {
+            out[n] = 0xEF;
+            out[n + 1] = 0xBF;
+            out[n + 2] = 0xBD;
+            n += 3;
+            i += 1; // skip the lead byte; continuation bytes get re-examined
+        }
+    }
+    if (n > 0) emit(work, out[0..n]);
+}
+
+/// A phase ended with an unterminated sequence in the carry: emit one
+/// replacement char so it can't bleed into the summary line.
+fn flushCarry(work: *ThreadWork) void {
+    if (work.carry_len == 0) return;
+    work.carry_len = 0;
+    emit(work, "\u{FFFD}");
+}
+
+/// UI thread: request termination of the running command (focus:
+/// build_kill_running_command locks the mutex and kills running_process).
+pub fn requestKill(work: *ThreadWork) void {
+    work.lock();
+    defer work.unlock();
+    work.kill_requested = true;
+    if (work.hjob != null) {
+        _ = w.TerminateJobObject(work.hjob, 1);
+    } else if (work.hproc != null) {
+        _ = w.TerminateProcess(work.hproc, 1);
+    }
+}
+
+var pipe_serial = std.atomic.Value(u64).init(0);
+
+fn utf8ToUtf16Z(comptime N: usize, buf: *[N:0]u16, s: []const u8) ?usize {
+    const n = std.unicode.utf8ToUtf16Le(buf[0..], s) catch return null;
+    if (n >= N) return null;
+    buf[n] = 0;
+    return n;
+}
+
+const PipePair = struct {
+    ours: w.HANDLE, // stays in this process
+    child: w.HANDLE, // becomes the child's stdio handle (inheritable)
+};
+
+/// Named-pipe pair via CreateNamedPipeW + CreateFileW so OUR end can be
+/// opened FILE_FLAG_OVERLAPPED (anonymous CreatePipe handles cannot).
+/// `inbound` = data flows child -> us (stdout); otherwise us -> child
+/// (stdin; we never write, we just close our end so the child sees EOF).
+fn createPipePair(inbound: bool, inherit_client: bool) !PipePair {
+    const serial = pipe_serial.fetchAdd(1, .monotonic);
+    var name8: [96]u8 = undefined;
+    const name = std.fmt.bufPrint(
+        &name8,
+        "\\\\.\\pipe\\focusZ_build_{d}_{d}",
+        .{ w.GetCurrentProcessId(), serial },
+    ) catch return error.BadName;
+    var name_buf: [96:0]u16 = undefined;
+    if (utf8ToUtf16Z(96, &name_buf, name) == null) return error.BadName;
+    var sa = w.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(w.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = 1,
+    };
+    const open_mode: u32 = if (inbound) w.PIPE_ACCESS_INBOUND | w.FILE_FLAG_OVERLAPPED else w.PIPE_ACCESS_OUTBOUND;
+    const server = w.CreateNamedPipeW(
+        @ptrCast(name_buf[0..].ptr),
+        open_mode,
+        w.PIPE_TYPE_BYTE | w.PIPE_READMODE_BYTE | w.PIPE_WAIT,
+        1,
+        8192,
+        8192,
+        0,
+        if (inbound) null else &sa,
+    );
+    if (server == w.INVALID_HANDLE_VALUE) return error.PipeCreateFailed;
+    errdefer _ = w.CloseHandle(server);
+    const client_access: u32 = if (inbound) w.GENERIC_WRITE else w.GENERIC_READ;
+    const client = w.CreateFileW(
+        @ptrCast(name_buf[0..].ptr),
+        client_access,
+        0,
+        if (inbound and inherit_client) &sa else null,
+        w.OPEN_EXISTING,
+        0,
+        null,
+    );
+    if (client == w.INVALID_HANDLE_VALUE) return error.PipeConnectFailed;
+    return .{ .ours = server, .child = client };
+}
+
+const PhaseResult = enum { exited, launch_failed, killed, timed_out };
+
+const Spawned = struct {
+    hproc: w.HANDLE,
+    hthread: w.HANDLE,
+    hjob: w.HANDLE,
+    out_read: w.HANDLE, // our overlapped read end
+};
+
+/// CreateProcessW with merged stdio pipes + job object (focus:
+/// create_process_with_single_output_pipe). Our copies of the child-side
+/// handles are closed on return so EOF works.
+fn spawnChild(work: *ThreadWork, command: []const u8, working_dir: []const u8) !Spawned {
+    var cl_buf: [4096:0]u16 = undefined;
+    if (utf8ToUtf16Z(4096, &cl_buf, command) == null) return error.TooLong;
+    var dir_buf: [1024:0]u16 = undefined;
+    var dir_ptr: ?[*:0]const u16 = null;
+    if (working_dir.len > 0) {
+        if (utf8ToUtf16Z(1024, &dir_buf, working_dir) == null) return error.BadDir;
+        dir_ptr = @ptrCast(&dir_buf);
+    }
+
+    const out = try createPipePair(true, true);
+    const stdin = try createPipePair(false, true);
+
+    var si = w.STARTUPINFOW{
+        .cb = @sizeOf(w.STARTUPINFOW),
+        .dwFlags = w.STARTF_USESTDHANDLES,
+        .hStdInput = stdin.child,
+        .hStdOutput = out.child,
+        .hStdError = out.child,
+    };
+    var pi = w.PROCESS_INFORMATION{ .hProcess = null, .hThread = null, .dwProcessId = 0, .dwThreadId = 0 };
+
+    // Kill the whole tree if the editor dies (focus: kill_process_if_parent_exits).
+    const job = w.CreateJobObjectW(null, null);
+    if (job == w.INVALID_HANDLE_VALUE or job == null) return error.JobFailed;
+    var ji = std.mem.zeroes(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    ji.BasicLimitInformation.LimitFlags = w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (w.SetInformationJobObject(
+        job,
+        w.JobObjectExtendedLimitInformation,
+        &ji,
+        @sizeOf(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    ) == 0) {
+        _ = w.CloseHandle(job);
+        return error.JobFailed;
+    }
+
+    if (w.CreateProcessW(null, @ptrCast(&cl_buf), null, null, 1, w.CREATE_NO_WINDOW, null, dir_ptr, &si, &pi) == 0) {
+        _ = w.CloseHandle(job);
+        return error.SpawnFailed;
+    }
+    if (w.AssignProcessToJobObject(job, pi.hProcess) == 0) {
+        // The child may have exited before we could assign it (focus has the
+        // same race); keep going so we still reap the exit code.
+    }
+    // Close our copies of the child-side ends: EOF arrives when the child
+    // (and anything it spawned, once the job is dead) closes them.
+    _ = w.CloseHandle(out.child);
+    _ = w.CloseHandle(stdin.child);
+    _ = w.CloseHandle(stdin.ours);
+
+    work.lock();
+    work.hproc = pi.hProcess;
+    work.hjob = job;
+    const kill_now = work.kill_requested;
+    work.unlock();
+    if (kill_now) requestKill(work);
+
+    return .{ .hproc = pi.hProcess, .hthread = pi.hThread, .hjob = job, .out_read = out.ours };
+}
+
+/// Overlapped read loop with 100ms wakeups so kill/timeout stay responsive
+/// (focus: run_command_while_monitoring_output). On return the child has
+/// exited and been reaped.
+fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8, timeout_ms: i64, exit_code: *u32) PhaseResult {
+    const spawned = spawnChild(work, command, working_dir) catch {
+        work.launch_failed = true;
+        return .launch_failed;
+    };
+    defer _ = w.CloseHandle(spawned.hproc);
+    defer _ = w.CloseHandle(spawned.hthread);
+    defer {
+        work.lock();
+        work.hproc = null;
+        work.hjob = null;
+        work.unlock();
+        _ = w.CloseHandle(spawned.hjob); // KILL_ON_JOB_CLOSE: nothing survives us
+    }
+
+    const start = w.GetTickCount64();
+    const deadline: u64 = if (timeout_ms > 0) start + @as(u64, @intCast(timeout_ms)) else 0;
+    const ev = w.CreateEventW(null, 0, 0, null);
+    defer _ = w.CloseHandle(ev);
+
+    var result: PhaseResult = .exited;
+    read_loop: while (true) {
+        var ovl = std.mem.zeroes(w.OVERLAPPED);
+        ovl.hEvent = ev;
+        var buf: [8192]u8 = undefined;
+        var got: u32 = 0;
+        var completed = false;
+
+        const rok = w.ReadFile(spawned.out_read, &buf, @intCast(buf.len), &got, &ovl);
+        if (rok != 0) {
+            completed = true; // synchronous completion (data already buffered)
+        } else if (w.GetLastError() != w.ERROR_IO_PENDING) {
+            break; // ERROR_BROKEN_PIPE / ERROR_NO_DATA: child end is gone
+        } else {
+            while (true) {
+                const rc = w.WaitForSingleObject(ev, 100);
+                if (rc == w.WAIT_OBJECT_0) {
+                    if (w.GetOverlappedResult(spawned.out_read, &ovl, &got, 0) == 0) break :read_loop;
+                    completed = true;
+                    break;
+                }
+                if (rc != w.WAIT_TIMEOUT) break :read_loop;
+                work.lock();
+                const kill = work.kill_requested;
+                work.unlock();
+                if (kill) {
+                    requestKill(work);
+                    continue; // wait for the EOF this kill produces
+                }
+                if (deadline != 0 and w.GetTickCount64() >= deadline) {
+                    requestKill(work);
+                    result = .timed_out;
+                    continue; // EOF will arrive once the tree is dead
+                }
+            }
+        }
+
+        if (completed) {
+            if (got == 0) break; // EOF
+            emitChunk(work, buf[0..got]);
+            _ = w.PostMessageW(work.hwnd, WM_APP_BUILD_OUTPUT, 0, 0);
+        }
+    }
+
+    if (result != .timed_out) {
+        work.lock();
+        const was_killed = work.kill_requested;
+        work.unlock();
+        if (was_killed) result = .killed;
+    }
+    flushCarry(work);
+    _ = w.WaitForSingleObject(spawned.hproc, 0xFFFFFFFF);
+    _ = w.GetExitCodeProcess(spawned.hproc, exit_code);
+    return result;
+}
+
+/// Build thread entry (focus: build_threadproc). Runs the build phase, then
+/// (only on success) the run phase. Posts WM_APP_BUILD_DONE as its LAST act —
+/// the UI thread joins and frees `work` on receipt.
+pub fn threadMain(work: *ThreadWork) void {
+    const t0 = w.GetTickCount64();
+
+    if (work.build_command.len > 0) {
+        var hdr: [4200]u8 = undefined;
+        const h = std.fmt.bufPrint(&hdr, "> {s}\n", .{work.build_command}) catch "> build\n";
+        emit(work, h);
+        const res = runMonitored(work, work.build_command, work.build_working_dir, work.timeout_ms, &work.build_exit_code);
+        if (res != .exited or work.build_exit_code != 0) {
+            work.elapsed_ms = w.GetTickCount64() - t0;
+            _ = w.PostMessageW(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
+            return;
+        }
+    }
+    if (work.run_command.len > 0) {
+        var hdr: [4200]u8 = undefined;
+        const h = std.fmt.bufPrint(&hdr, "\n> {s}\n", .{work.run_command}) catch "\n> run\n";
+        emit(work, h);
+        _ = runMonitored(work, work.run_command, work.run_working_dir, -1, &work.run_exit_code);
+    }
+    work.elapsed_ms = w.GetTickCount64() - t0;
+    _ = w.PostMessageW(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
+}
+
+pub const BuildError = struct {
+    file: []const u8, // slice into the output text
+    line: usize,
+};
+
+/// Extract file:line[:col] references from compiler output
+/// (gcc/clang/zag style "path:line:col: message"; MSVC "path(line,col): msg").
+/// "> command" header lines are skipped (focus parses only the command's
+/// output range, not the echoed command line).
+pub fn parseErrors(output: []const u8, out: []BuildError) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |line0| {
+        if (n >= out.len) break;
+        const line = std.mem.trimStart(u8, line0, " \t");
+        if (line.len > 0 and line[0] == '>') continue;
+        if (findFileLineRef(line)) |ref| {
+            out[n] = .{ .file = line[0..ref.file_end], .line = ref.line_no };
+            n += 1;
+        }
+    }
+    return n;
+}
+
+const FileLineRef = struct { file_end: usize, line_no: usize };
+
+fn findFileLineRef(line: []const u8) ?FileLineRef {
+    // MSVC form first: "path(line,col)" / "path(line)" (previously
+    // promised by the comment above but never actually parsed).
+    if (findMsvcRef(line)) |ref| return ref;
+    // find "path:LINE:COL" — path contains no colon before the drive... keep simple:
+    // scan for ':' followed by digits
+    var i: usize = 0;
+    // skip windows drive colon at position 1 (e.g. D:)
+    while (i < line.len) : (i += 1) {
+        if (line[i] != ':') continue;
+        if (i == 1) continue; // drive colon
+        // parse digits after colon
+        var j = i + 1;
+        var num: usize = 0;
+        var digits: usize = 0;
+        while (j < line.len and line[j] >= '0' and line[j] <= '9') {
+            num = num * 10 + (line[j] - '0');
+            digits += 1;
+            j += 1;
+        }
+        if (digits == 0 or digits > 6) continue;
+        // require some path before the colon
+        if (i < 3) continue;
+        return .{ .file_end = i, .line_no = num };
+    }
+    return null;
+}
+
+fn findMsvcRef(line: []const u8) ?FileLineRef {
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] != '(') continue;
+        if (i < 3) continue; // need some path before the paren
+        var j = i + 1;
+        var num: usize = 0;
+        var digits: usize = 0;
+        while (j < line.len and line[j] >= '0' and line[j] <= '9') {
+            num = num * 10 + (line[j] - '0');
+            digits += 1;
+            j += 1;
+        }
+        if (digits == 0 or digits > 6) continue;
+        if (j < line.len and (line[j] == ',' or line[j] == ')')) {
+            return .{ .file_end = i, .line_no = num };
+        }
+    }
+    return null;
+}
+
+test "N4: MSVC path(line,col) references parse" {
+    var out: [8]BuildError = undefined;
+    const n1 = parseErrors("src/main.cpp(42): error C2065: undeclared identifier", &out);
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expectEqual(@as(usize, 42), out[0].line);
+    try std.testing.expectEqualStrings("src/main.cpp", out[0].file);
+
+    const n2 = parseErrors("src/a.cpp(7,15): warning C4244", &out);
+    try std.testing.expectEqual(@as(usize, 1), n2);
+    try std.testing.expectEqual(@as(usize, 7), out[0].line);
+}
+
+test "N4: gcc path:line form still parses" {
+    var out: [8]BuildError = undefined;
+    const n = parseErrors("src/main.zig:12:9: error: bad", &out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(@as(usize, 12), out[0].line);
+}
+
+test "c8: GBK chunk sanitizes to replacement chars without panicking" {
+    // Chinese Windows ping output is GBK: 0xD7 0xB4 etc. are invalid UTF-8
+    const alloc = std.testing.allocator;
+    var work = ThreadWork{
+        .alloc = alloc,
+        .hwnd = null,
+        .name = &.{},
+        .build_command = &.{},
+        .build_working_dir = &.{},
+        .run_command = &.{},
+        .run_working_dir = &.{},
+        .timeout_ms = -1,
+    };
+    defer work.pending.deinit(alloc);
+    emitChunk(&work, "ok \xD7\xB4 \xE4( \xFF \r\nascii\r\n");
+    flushCarry(&work);
+    const got = work.pending.items;
+    // D7 B4 happens to be a VALID 2-byte sequence (U+05F4) and passes
+    // through; E4 followed by '(' and the lone FF are invalid -> U+FFFD
+    try std.testing.expectEqualStrings("ok \u{5F4} \u{FFFD}( \u{FFFD} \nascii\n", got);
+}
+
+test "c8: UTF-8 codepoint split across chunks is reassembled" {
+    const alloc = std.testing.allocator;
+    var work = ThreadWork{
+        .alloc = alloc,
+        .hwnd = null,
+        .name = &.{},
+        .build_command = &.{},
+        .build_working_dir = &.{},
+        .run_command = &.{},
+        .run_working_dir = &.{},
+        .timeout_ms = -1,
+    };
+    defer work.pending.deinit(alloc);
+    const euro = "\u{20AC}"; // E2 82 AC
+    emitChunk(&work, "a"[0..1] ++ euro[0..1]); // 'a' + first byte only
+    emitChunk(&work, euro[1..]); // remaining two bytes
+    flushCarry(&work);
+    try std.testing.expectEqualStrings("a\u{20AC}", work.pending.items);
+}

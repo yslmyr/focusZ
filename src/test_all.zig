@@ -1,0 +1,34 @@
+// Aggregates all unit tests (build root for `zig build test`).
+const std = @import("std");
+const langs_data = @import("langs_data.zig");
+
+test {
+    _ = @import("buffer.zig");
+    _ = @import("theme.zig");
+    _ = @import("commands.zig");
+    _ = @import("highlight.zig");
+    _ = @import("wchar.zig");
+    _ = @import("regex.zig");
+    _ = @import("editor.zig");
+    _ = @import("file_io.zig");
+    _ = @import("build.zig");
+    _ = @import("config.zig");
+}
+
+test "language detection" {
+    const rust = langs_data.detect("src/main.rs").?;
+    try std.testing.expectEqualStrings("rust", rust.name);
+    var found_fn = false;
+    for (rust.keywords) |kw| {
+        if (std.mem.eql(u8, kw, "fn")) found_fn = true;
+    }
+    try std.testing.expect(found_fn);
+
+    const py = langs_data.detect("script.py").?;
+    try std.testing.expectEqualStrings("#", py.line_comment);
+
+    const zig_l = langs_data.detect("a.zig").?;
+    try std.testing.expectEqualStrings("zig", zig_l.name);
+
+    try std.testing.expect(langs_data.detect("file.xyzunknown") == null);
+}

@@ -1,0 +1,285 @@
+// App state root — focus organizes its editor state into layered structs
+// (Editor_Manager, Workspace, Window, Viewport...); this is the Zig
+// equivalent. main.zig owns ONE App instance and passes it down, replacing
+// the former ~102 scattered `g_*` globals. Each sub-struct keeps its
+// cluster's invariants in one place (see the per-cluster comments).
+const std = @import("std");
+const win32 = @import("win32.zig");
+const render = @import("render.zig");
+const theme_mod = @import("theme.zig");
+const Buffer = @import("buffer.zig").Buffer;
+const Editor = @import("editor.zig").Editor;
+const build = @import("build.zig");
+const wchar = @import("wchar.zig");
+const palette_mod = @import("palette.zig");
+const notify_mod = @import("notify.zig");
+const config_mod = @import("config.zig");
+
+const w = win32.w;
+
+/// Bumped on every delivery so the title bar always answers "which build?".
+pub const build_stamp = "c9-render-abstraction";
+
+/// Posted by the async file loader when its content is ready.
+pub const WM_APP_LOAD_DONE = w.WM_APP + 1;
+
+/// One layout slot: which editor it shows plus its own scroll, so panes
+/// restore their view when re-activated (focus's Window/Pane split).
+pub const Pane = struct {
+    editor_idx: usize,
+    scroll_line: usize,
+    scroll_x: f32,
+};
+
+/// Overlay kinds (command bar / go-to-line / find / file list / confirm).
+pub const OverlayKind = enum { none, commands, go_to_line, find, files, confirm, replace };
+
+/// Pending incremental repaint kind (see Painter).
+/// Incremental repaint kind requested since the last paint:
+/// .full: redraw everything (any state change);
+/// .scroll: only the vertical scroll position changed — redraw the active
+/// pane from cached text strips on a clean background;
+/// .scrollbar_only: only scrollbar opacity/position changed (fade-out).
+/// The pending flags keep "an invalidation is outstanding" and "the default
+/// next paint is full" distinct — conflating them silently dropped every
+/// pump-driven scroll repaint.
+pub const IncKind = enum { none, scroll, scrollbar_only };
+
+/// One workspace-search snapshot entry (path borrowed from the file list).
+pub const SearchFile = struct {
+    path: []const u8,
+    content: []const u8, // owned
+};
+
+/// Focus's multi-editor manager: parallel lists keyed by buffer index. The
+/// active slot's entries are mirrored into `buffer`/`editor` so hot paths
+/// avoid double indirection; switch via activate() keeps them in sync.
+pub const Workspace = struct {
+    buffers: std.ArrayList(*Buffer) = .empty, // heap-pinned: `buffer` stays valid across realloc/remove
+    editors: std.ArrayList(*Editor) = .empty,
+    file_paths: std.ArrayList(?[]u8) = .empty, // owned UTF-8 paths, null = untitled
+    scroll_lines: std.ArrayList(usize) = .empty, // per-buffer scroll restore
+    // Per-buffer: the file on disk used CRLF endings. Buffers are always
+    // normalized to LF internally ; the flag restores the style on save.
+    had_crlf: std.ArrayList(bool) = .empty,
+    file_mtimes: std.ArrayList(?u64) = .empty, // last-known mtime per buffer
+    disk_modified: bool = false, // active file changed on disk
+    active: usize = 0,
+    buffer: *Buffer = undefined, // points at active buffer
+    editor: *Editor = undefined, // points at active editor
+
+    // cursor position history (cursor_go_back / cursor_go_forward)
+    cursor_hist: [cursor_history]usize = @splat(0),
+    cursor_hist_len: usize = 0,
+    cursor_hist_pos: usize = 0,
+
+    // closed editor stack (reopen_closed_editor)
+    closed_paths: [closed_max][]u8 = @splat(&.{}),
+    closed_len: usize = 0,
+    closed_next: usize = 0,
+
+    async_had_crlf: bool = false, // CRLF detected by the async loader
+};
+
+/// The active pane's viewport + scrollbar state machines. focus scrolls a
+/// pixel viewport: the wheel retargets `scroll_px_target` and a 0.1s lerp
+/// tween moves `scroll_px` toward it, deriving `scroll_line` (the integer
+/// first visible row that all logic uses) each frame. The scrollbar fades
+/// in by pointer proximity and out after a 1s post-scroll hold.
+/// Scrollbar/overlay state for the ACTIVE pane plus font metrics. The
+/// scroll position itself lives on each Editor (EditorViewport) — focus
+/// keeps the viewport on the editor, so pane switches transfer nothing.
+pub const Viewport = struct {
+    char_advance: f32 = 0, // font advance cache (focus char_size)
+
+    sb_dragging: bool = false, // thumb drag in progress
+    sb_hot: bool = false, // mouse over the scrollbar (thumb uses hover color)
+    sb_grab_off: f32 = 0, // focus scrollbar_grab_point: mouse.y - thumb top while dragging
+    sb_hold_until: u64 = 0, // qpc until which the scrollbar stays fully visible
+    sb_fade_start: u64 = 0, // qpc when the post-hold fade-out began
+    sb_fade_active: bool = false,
+    sb_needs_repaint: bool = false, // keep invalidating while the fade animates
+    sb_prox_prev: f32 = 0, // last painted proximity opacity (mouse-move repaint driver)
+};
+
+/// Pane grid + per-paint draw origin. `draw_*` is transient state set during
+/// paint for the pane currently being drawn.
+pub const PaneLayout = struct {
+    panes: std.ArrayList(Pane) = .empty,
+    active_pane: usize = 0,
+    two_vertical: bool = false, // 2-pane layout: true = stacked rows
+    line_wrap: bool = false, // soft line wrap (Alt-Z toggles)
+    project_root: ?[]u8 = null, // explicit workspace root (project switch)
+    draw_x0: f32 = 0,
+    draw_y0: f32 = 0,
+    draw_w: f32 = 0,
+    draw_h: f32 = 0,
+};
+
+/// Native window + chrome state.
+pub const WindowChrome = struct {
+    hwnd: w.HWND = null,
+    client_w: i32 = 1000,
+    client_h: i32 = 700,
+    mouse_dragging: bool = false,
+    tracking_mouse: bool = false, // TrackMouseEvent active (for WM_MOUSELEAVE)
+    surrogate_combiner: wchar.SurrogateCombiner = .{},
+    last_input_tick: u64 = 0, // force cursor visible shortly after input
+
+    fullscreen: bool = false,
+    // focus Saved_Window_Info: pre-toggle rect + styles for toggle_fullscreen.
+    fs_saved_style: i32 = 0,
+    fs_saved_ex_style: i32 = 0,
+    fs_saved_rect: w.RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    font_size_pt: f32 = 14.0, // focus default; +/- via Ctrl+Plus/Minus/0
+
+    show_status_bar: bool = true,
+    show_line_numbers: bool = true,
+    show_indent_guides: bool = false,
+    // indent-guide scan state: focus carries current_level across the visible
+    // range so blank lines inherit the previous non-blank line's level.
+    indent_current: ?usize = null,
+};
+
+/// Command-bar overlay + find state (focus's overlay widgets).
+pub const Overlay = struct {
+    kind: OverlayKind = .none,
+    text: [256]u8 = undefined,
+    len: usize = 0,
+    select: usize = 0, // selected index in the filtered command list
+    find_text: [256]u8 = undefined, // last committed find text
+    find_len: usize = 0,
+    // replace overlay: the replacement text + which of the two fields is
+    // active (0 = find, 1 = replace; Tab toggles).
+    replace_text: [256]u8 = undefined,
+    replace_len: usize = 0,
+    field: u8 = 0,
+    pending_close: bool = false, // waiting for Y/N on close-anyway
+    chord: enum { none, close_pane, move_editor, split, duplicate } = .none,
+};
+
+/// Workspace search snapshot (Ctrl+Shift+F): the workspace is preloaded into
+/// memory once and the finder searches those buffers live (per keystroke)
+/// instead of re-reading files.
+pub const Search = struct {
+    arena: [128 * 1024]u8 = undefined,
+    arena_len: usize = 0,
+    cache: []SearchFile = &.{},
+    truncated: bool = false, // regex budget ran out: results incomplete
+
+    // finder (Ctrl+P) file list cache
+    file_list: [][]u8 = &.{},
+    file_list_root: []u8 = &.{}, // cwd prefix to strip for display
+};
+
+/// Build panel state (focus's build panel equivalent). `out` owns the bytes;
+/// `text` is a refreshed view of `out.items` so painting/error parsing keep
+/// a stable slice to read.
+pub const BuildPanel = struct {
+    out: std.ArrayList(u8) = .empty,
+    text: []const u8 = &.{},
+    errors: [256]build.BuildError = undefined,
+    error_count: usize = 0,
+    visible: bool = false,
+    error_idx: usize = 0,
+    name: []const u8 = "Build", // literal until the first build, heap after
+    name_owned: bool = false, // `name` must be freed on replace
+    running: bool = false, // a command is executing on the build thread
+};
+
+/// Clip band for the scroll fast path (client-space rect).
+pub const Band = struct { x: f32 = 0, y: f32 = 0, w: f32 = 0, h: f32 = 0 };
+
+/// Incremental repaint bookkeeping. The frame surface itself is owned by
+/// Renderer (render.zig); Painter tracks what the pipeline owes the next
+/// paint.
+pub const Painter = struct {
+    need_full: bool = true, // next paint must render everything
+    invalidated: bool = false, // an InvalidateRect is outstanding
+    inc_pending: IncKind = .none, // incremental kind of the outstanding invalidate
+    last_painted_px: f32 = -1, // scroll px baked into the back buffer
+
+    /// Layout salt for strip keys: bumped when the wrap mode changes so
+    /// no-wrap and wrap strips never share a key for the same bytes.
+    strip_salt: u64 = 0,
+    /// focus default tab size (config: settings tab_size).
+    tab_size: usize = 4,
+    /// Buffer.edit_serial as of the last strip invalidation: cursor-only
+    /// movement (arrow keys) does NOT drop the strip cache (focus keeps its
+    /// render caches across cursor moves); real text edits do.
+    last_edit_serial: u64 = 0,
+
+    /// Scroll fast path: when set, drawPaneBody clips to this band instead
+    /// of the full pane rect (row positions still come from layout.draw_*).
+    band_clip: ?Band = null,
+    /// True when the back buffer holds the CURRENT state (only the scroll
+    /// position may have moved since) — the precondition for shifting it
+    /// instead of recomposing. Any full invalidation clears it.
+    scroll_frame_clean: bool = false,
+};
+
+/// Theme list + live-preview bookkeeping (choose_theme palette).
+pub const Themes = struct {
+    list: [][]u8 = &.{}, // full .focus-theme paths
+    previewing: bool = false,
+    before_preview: theme_mod.Theme = undefined,
+};
+
+/// Async large-file loader: the thread fills `content` (page_allocator) and
+/// posts WM_APP_LOAD_DONE; the UI thread swaps it into the manager.
+pub const AsyncLoader = struct {
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    path: [1024:0]u16 = @splat(0),
+    content: ?[]u8 = null, // allocated with page_allocator in the thread
+};
+
+pub const cursor_history = 256;
+pub const closed_max = 16;
+
+pub const App = struct {
+    /// The process-wide allocator (main's GPA). Subsystems (search cache,
+    /// theme list, build output, heap line buffers) allocate through the
+    /// App, not through the active Editor, so their lifetime is decoupled
+    /// from buffer switches.
+    allocator: std.mem.Allocator = undefined,
+    renderer: render.Renderer = .{},
+    theme: theme_mod.Theme = theme_mod.Theme.default(),
+
+    workspace: Workspace = .{},
+    viewport: Viewport = .{},
+    layout: PaneLayout = .{},
+    window: WindowChrome = .{},
+    overlay: Overlay = .{},
+    search: Search = .{},
+    build: BuildPanel = .{},
+    /// Live build thread + its shared work struct (focus: Thread_Group(1) +
+    /// running_process). Valid only while a command runs.
+    build_work: ?*build.ThreadWork = null,
+    build_thread: ?std.Thread = null,
+    /// [[build commands]] from focus-config, owned (strings freed on exit).
+    build_commands: []build.BuildCommandCfg = &.{},
+    /// key_binding entries attached to build commands.
+    build_bindings: []build.BuildKeyBinding = &.{},
+    painter: Painter = .{},
+    themes: Themes = .{},
+    loader: AsyncLoader = .{},
+    palette: palette_mod.Palette = .{},
+    notify: notify_mod.Notify = .{},
+
+    /// User keymap from focus-config ([[keymap]] section); consulted BEFORE
+    /// the hard-coded focus defaults (focus: first matching combination wins).
+    key_bindings: []config_mod.KeyBinding = &.{},
+
+    qpc_freq: u64 = 0,
+
+    pub fn tab_size_spaces(self: *const App) []const u8 {
+        return switch (self.painter.tab_size) {
+            1 => " ",
+            2 => "  ",
+            3 => "   ",
+            8 => "        ",
+            else => "    ",
+        };
+    } // QPC frequency is constant; cache it (avoids a syscall per frame)
+};

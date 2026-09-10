@@ -1,0 +1,547 @@
+// finder / workspace search (focus's finder model).
+const std = @import("std");
+const win32 = @import("win32.zig");
+const render = @import("render.zig");
+const file_io = @import("file_io.zig");
+const commands = @import("commands.zig");
+const wchar = @import("wchar.zig");
+const palette = @import("palette.zig");
+const build = @import("build.zig");
+const regex = @import("regex.zig");
+const theme = @import("theme.zig");
+const highlight = @import("highlight.zig");
+const langs_data = @import("langs_data.zig");
+const app_mod = @import("app.zig");
+
+const App = app_mod.App;
+const SearchFile = app_mod.SearchFile;
+const w = win32.w;
+
+const viewport = @import("viewport.zig");
+const PaneRect = viewport.PaneRect;
+
+const afterEdit = @import("editor_manager.zig").afterEdit;
+const clampScroll = @import("viewport.zig").clampScroll;
+const fileSize = @import("editor_manager.zig").fileSize;
+const openFile = @import("editor_manager.zig").openFile;
+const visibleRows = @import("viewport.zig").visibleRows;
+pub fn isBinaryExt(path: []const u8) bool {
+    const exts = [_][]const u8{ ".exe", ".dll", ".obj", ".lib", ".pdb", ".png", ".jpg", ".ttf", ".otf", ".ico", ".zip", ".pdf", ".bin", ".res", ".exp", ".rels", ".psd", ".so", ".dylib" };
+    for (exts) |e| {
+        if (std.ascii.endsWithIgnoreCase(path, e)) return true;
+    }
+    return false;
+}
+
+pub fn looksBinary(content: []const u8) bool {
+    const n = @min(content.len, 8192);
+    for (content[0..n]) |b| {
+        if (b == 0) return true;
+    }
+    return false;
+}
+
+/// Load the search snapshot once per session. OPEN BUFFERS contribute their
+/// IN-MEMORY content (focus's model: search runs over open buffers, so
+/// unsaved edits are visible and line numbers match what you see); files
+/// not open are read from disk.
+pub fn buildSearchCache(a: *App) void {
+    freeSearchCache(a);
+    const alloc = a.allocator;
+    var list = std.ArrayList(SearchFile).empty;
+    var wbuf: [1024:0]u16 = @splat(0);
+    var total: usize = 0;
+
+    // 1) open buffers: live in-memory content wins
+    for (a.workspace.file_paths.items, 0..) |fp, i| {
+        const path = fp orelse continue; // untitled has no jump target
+        if (isBinaryExt(path)) continue;
+        const buf = a.workspace.buffers.items[i];
+        if (buf.len == 0) continue;
+        const content = alloc.alloc(u8, buf.len) catch continue;
+        _ = buf.copyRange(0, buf.len, content);
+        total += content.len;
+        list.append(alloc, .{ .path = path, .content = content }) catch {
+            alloc.free(content);
+            break;
+        };
+    }
+
+    // 2) remaining workspace files from disk
+    outer: for (a.search.file_list) |path| {
+        // skip files already covered by an open buffer above
+        var already = false;
+        for (a.workspace.file_paths.items) |fp| {
+            if (fp) |op| {
+                if (std.mem.eql(u8, op, path)) {
+                    already = true;
+                    break;
+                }
+            }
+        }
+        if (already) continue;
+        if (isBinaryExt(path)) continue;
+        const n16 = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch continue;
+        wbuf[n16] = 0;
+        if (fileSize(@ptrCast(&wbuf)) > 512 * 1024) continue; // skip huge files
+        const content = file_io.loadFile(alloc, @ptrCast(&wbuf)) catch continue;
+        if (looksBinary(content)) {
+            alloc.free(content);
+            continue;
+        }
+        total += content.len;
+        list.append(alloc, .{ .path = path, .content = content }) catch {
+            alloc.free(content);
+            break :outer;
+        };
+        if (total > 64 * 1024 * 1024) break :outer; // 64MB safety cap
+    }
+    a.search.cache = list.toOwnedSlice(alloc) catch &.{};
+}
+
+pub fn freeSearchCache(a: *App) void {
+    for (a.search.cache) |sf| a.allocator.free(sf.content);
+    if (a.search.cache.len > 0) a.allocator.free(a.search.cache);
+    a.search.cache = &.{};
+    a.search.arena_len = 0;
+}
+
+pub fn arenaPut(a: *App, s: []const u8) ?[]const u8 {
+    const cap = 160;
+    const n = @min(s.len, cap);
+    if (a.search.arena_len + n > a.search.arena.len) return null;
+    const start_at = a.search.arena_len;
+    @memcpy(a.search.arena[start_at..][0..n], s[0..n]);
+    a.search.arena_len += n;
+    return a.search.arena[start_at..][0..n];
+}
+
+pub fn lowerAscii(dst: []u8, src: []const u8) usize {
+    const n = @min(dst.len, src.len);
+    for (src[0..n], 0..) |ch, i| dst[i] = std.ascii.toLower(ch);
+    return n;
+}
+
+pub fn isWordChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+/// Whole-word check: the bytes around the match must not be word chars.
+pub fn isWholeWord(line: []const u8, pos: usize, needle_len: usize) bool {
+    if (pos > 0 and isWordChar(line[pos - 1])) return false;
+    const after = pos + needle_len;
+    if (after < line.len and isWordChar(line[after])) return false;
+    return true;
+}
+
+/// Live workspace search over the in-memory cache. Fills up to
+/// out.len result rows (one per matching line); total_matches counts
+/// every occurrence (focus lists lines, counts hits).
+pub fn runSearch(
+    a: *App,
+    query: []const u8,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+    out: *[palette.max_results]palette.SearchResult,
+    total_matches: *usize,
+) usize {
+    a.search.arena_len = 0;
+    a.search.truncated = false;
+    total_matches.* = 0;
+    if (query.len == 0) return 0;
+
+    // Needle sized to the query (the old [128] buffer silently
+    // truncated longer search terms).
+    var needle_stack: [256]u8 = undefined;
+    var needle_heap: ?[]u8 = null;
+    defer if (needle_heap) |h| a.allocator.free(h);
+    const needle_l: []const u8 = blk: {
+        if (query.len <= needle_stack.len) {
+            if (case_sensitive) break :blk query;
+            const n = lowerAscii(&needle_stack, query);
+            break :blk needle_stack[0..n];
+        }
+        const h = a.allocator.alloc(u8, query.len) catch return 0;
+        needle_heap = h;
+        if (case_sensitive) {
+            @memcpy(h, query);
+            break :blk h;
+        }
+        break :blk h[0..lowerAscii(h, query)];
+    };
+    if (needle_l.len == 0) return 0;
+
+    var count: usize = 0;
+    var low_buf: [8192]u8 = undefined;
+
+    // regex mode: compile once (smart-case fold), scan with the engine
+    if (use_regex) {
+        var re = regex.compile(a.allocator, query, !case_sensitive) catch return 0;
+        defer re.deinit();
+        outer_re: for (a.search.cache) |sf| {
+            var it = std.mem.splitScalar(u8, sf.content, '\n');
+            var line_no: usize = 0;
+            while (it.next()) |line| {
+                line_no += 1;
+                var from: usize = 0;
+                var line_matched = false;
+                while (from <= line.len) {
+                    const m = re.find(line, from) orelse break;
+                    if (m.end == m.start) break; // empty match guard
+                    if (!whole_word or isWholeWord(line, m.start, m.end - m.start)) {
+                        total_matches.* += 1;
+                        if (!line_matched) {
+                            line_matched = true;
+                            if (count < out.len) {
+                                var s: usize = 0;
+                                while (s < line.len and (line[s] == ' ' or line[s] == '\t')) s += 1;
+                                const text = arenaPut(a, line[s..]) orelse break :outer_re;
+                                out[count] = .{ .file = sf.path, .line = line_no, .text = text };
+                                count += 1;
+                            }
+                        }
+                    }
+                    from = m.end;
+                }
+                if (re.last_exhausted) a.search.truncated = true; // H6c: no silent misses
+            }
+        }
+        return count;
+    }
+
+    outer: for (a.search.cache) |sf| {
+        var it = std.mem.splitScalar(u8, sf.content, '\n');
+        var line_no: usize = 0;
+        while (it.next()) |line| {
+            line_no += 1;
+            // Lower the whole line once (the old [8192] suffix buffer
+            // missed matches past 8KB on long lines).
+            var low_heap: ?[]u8 = null;
+            defer if (low_heap) |h| a.allocator.free(h);
+            var low: []const u8 = line; // case-sensitive reads the raw line
+            if (!case_sensitive) {
+                if (line.len <= low_buf.len) {
+                    low = low_buf[0..lowerAscii(&low_buf, line)];
+                } else if (a.allocator.alloc(u8, line.len)) |h| {
+                    low_heap = h;
+                    low = h[0..lowerAscii(h, line)];
+                } else |_| {
+                    a.search.truncated = true; // OOM: report rather than miss silently
+                    continue;
+                }
+            }
+            // find every occurrence in this line (count all, list once)
+            var pos: usize = 0;
+            var line_matched = false;
+            while (pos <= line.len) {
+                const hay = low[pos..];
+                const idx = std.mem.indexOf(u8, hay, needle_l) orelse break;
+                const at = pos + idx;
+                if (!whole_word or isWholeWord(line, at, needle_l.len)) {
+                    total_matches.* += 1;
+                    if (!line_matched) {
+                        line_matched = true;
+                        if (count < out.len) {
+                            var s: usize = 0;
+                            while (s < line.len and (line[s] == ' ' or line[s] == '\t')) s += 1;
+                            const text = arenaPut(a, line[s..]) orelse break :outer;
+                            out[count] = .{ .file = sf.path, .line = line_no, .text = text };
+                            count += 1;
+                        }
+                    }
+                }
+                pos = at + needle_l.len;
+                if (needle_l.len == 0) break;
+            }
+        }
+    }
+    return count;
+}
+
+/// focus-style: snapshot the workspace into memory, then open the live search.
+pub fn openSearchPalette(a: *App) void {
+    refreshFileList(
+        a,
+    ) catch {};
+    buildSearchCache(
+        a,
+    );
+    a.palette.open(.search);
+}
+
+pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
+    openFile(a, res.file) catch {};
+    // belt & braces: re-assert activation AND focus on the editor
+    if (a.window.hwnd != null) {
+        _ = w.SetForegroundWindow(a.window.hwnd);
+        _ = w.SetFocus(a.window.hwnd);
+    }
+    const line = @min(res.line -| 1, a.workspace.buffer.lineCount() -| 1);
+    a.workspace.editor.clearExtraCursors();
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, 0);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    const rows = visibleRows(
+        a,
+    );
+    a.workspace.editor.viewport.scroll_line = line -| (rows / 2);
+    a.workspace.editor.viewport.scroll_x = 0;
+    clampScroll(
+        a,
+    );
+    if (a.window.hwnd != null) {
+        _ = w.SetFocus(a.window.hwnd);
+        afterEdit(a, a.window.hwnd); // updates title + repaints
+    }
+}
+
+pub fn displayPath(a: *App, full: []const u8) []const u8 {
+    if (a.search.file_list_root.len > 0 and std.mem.startsWith(u8, full, a.search.file_list_root)) {
+        return full[a.search.file_list_root.len..];
+    }
+    return full;
+}
+
+/// Enumerate workspace files for the finder/search. Root selection:
+/// 1. directory of the current buffer's file (project-local, focus-style)
+/// 2. otherwise the cwd
+/// 3. if the root yields (almost) no text files — e.g. the exe was run
+/// directly from zig-out\bin — walk up parent directories to find
+/// the actual project root.
+pub fn refreshFileList(a: *App) !void {
+    const alloc = a.allocator;
+    for (a.search.file_list) |f| alloc.free(f);
+    if (a.search.file_list.len > 0) alloc.free(a.search.file_list);
+    if (a.search.file_list_root.len > 0) alloc.free(a.search.file_list_root);
+    a.search.file_list = &.{};
+    a.search.file_list_root = &.{};
+
+    var root_w: [1024]u16 = @splat(0);
+    var root_len: usize = 0;
+
+    // 0) explicit project root (switch_to_project) wins outright
+    if (a.layout.project_root) |pr| {
+        root_len = std.unicode.utf8ToUtf16Le(root_w[0..], pr) catch return error.BadProjectRoot;
+    }
+    if (root_len == 0) {
+        // 1) current file's directory when available
+        if (a.workspace.file_paths.items.len > 0) {
+            if (a.workspace.file_paths.items[a.workspace.active]) |fp| {
+                root_len = dirOfPath(fp, &root_w);
+            }
+        }
+        // 2) cwd fallback
+        if (root_len == 0) {
+            const n = w.GetCurrentDirectoryW(1024, @ptrCast(&root_w));
+            if (n == 0) return error.GetCwdFailed;
+            root_len = n;
+        }
+    }
+    root_w[root_len] = 0;
+
+    // 3) walk up to the nearest PROJECT ROOT (a directory with a marker
+    // like .git / build.zig / focus-config); fall back to the original
+    // root when no marker exists up to the drive root.
+    const orig_len = root_len;
+    if (a.layout.project_root == null and !hasProjectMarker(&root_w, root_len)) {
+        while (parentDir(&root_w, &root_len)) {
+            root_w[root_len] = 0;
+            if (hasProjectMarker(&root_w, root_len)) break;
+        }
+        if (root_len <= 2) {
+            root_len = orig_len; // no marker anywhere: keep the original root
+            root_w[root_len] = 0;
+        }
+    }
+    // recursive finder depth — 4 skipped common nesting (src/a/b/c/d);
+    // 8 covers realistic repos without walking vendor trees to the bottom.
+    const finder_max_depth = 8;
+    a.search.file_list = file_io.listFilesRecursive(alloc, @ptrCast(&root_w), finder_max_depth) catch {
+        a.search.file_list = &.{};
+        return;
+    };
+
+    // display root: UTF-8 of the final root with a trailing separator.
+    // MUST be an exact-length allocation: a sub-slice would fail the
+    // DebugAllocator canary on the next refresh's free.
+    const tmp = alloc.alloc(u8, root_len * 3 + 2) catch return;
+    var m: usize = 0;
+    for (root_w[0..root_len]) |cp| {
+        m += wchar.encodeOrFffd(cp, tmp[m..]);
+    }
+    tmp[m] = '\\';
+    m += 1;
+    const exact = alloc.dupe(u8, tmp[0..m]) catch {
+        alloc.free(tmp);
+        return;
+    };
+    alloc.free(tmp);
+    a.search.file_list_root = exact;
+}
+
+/// Resolve the directory part of a path into wbuf (UTF-16, absolute).
+/// Returns the length written; 0 on failure. Relative paths resolve
+/// against the cwd.
+pub fn dirOfPath(path: []const u8, wbuf: *[1024]u16) usize {
+    const is_abs = path.len >= 3 and path[1] == ':' or (path.len >= 1 and (path[0] == '\\' or path[0] == '/'));
+    if (!is_abs) {
+        // cwd + sep + dirname(part)
+        const n = w.GetCurrentDirectoryW(1022, @ptrCast(wbuf));
+        if (n == 0) return 0;
+        var total: usize = n;
+        // strip the filename, keep the dir part
+        var dir_end: usize = path.len;
+        if (std.mem.lastIndexOfScalar(u8, path, '\\')) |i| {
+            dir_end = i;
+        } else if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| {
+            dir_end = i;
+        }
+        if (dir_end > 0) {
+            wbuf[total] = '\\';
+            total += 1;
+            for (path[0..dir_end]) |ch| {
+                wbuf[total] = ch;
+                total += 1;
+            }
+        }
+        return total;
+    }
+    // absolute: copy up to last separator
+    var dir_end: usize = path.len;
+    if (std.mem.lastIndexOfScalar(u8, path, '\\')) |i| {
+        dir_end = i;
+    } else if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| {
+        dir_end = i;
+    }
+    if (dir_end == 0) return 0;
+    for (path[0..dir_end], 0..) |ch, i| {
+        wbuf[i] = ch;
+    }
+    return dir_end;
+}
+
+/// Does the directory contain a project marker?
+pub fn hasProjectMarker(wbuf: *[1024]u16, len: usize) bool {
+    const markers = [_][]const u8{ ".git", "build.zig", "build.zig.zon", "focus-config", ".focus-config", "package.json", ".svn", "Makefile", "CMakeLists.txt" };
+    var probe: [1024 + 32]u16 = @splat(0);
+    @memcpy(probe[0..len], wbuf[0..len]);
+    for (markers) |mk| {
+        probe[len] = '\\';
+        var m = len + 1;
+        for (mk) |ch| {
+            probe[m] = ch;
+            m += 1;
+        }
+        probe[m] = 0;
+        const attrs = w.GetFileAttributesW(@ptrCast(&probe));
+        if (attrs != w.INVALID_FILE_ATTRIBUTES) return true;
+    }
+    return false;
+}
+
+/// Strip the last path segment in place; false when already at a drive root.
+pub fn parentDir(wbuf: *[1024]u16, len: *usize) bool {
+    var i = len.*;
+    while (i > 0 and wbuf[i] != '\\' and wbuf[i] != '/') i -= 1;
+    if (i <= 2) return false; // "C:\"
+    // avoid trailing separator
+    var new_len = i;
+    while (new_len > 2 and wbuf[new_len - 1] == '\\') new_len -= 1;
+    if (new_len <= 2) return false;
+    len.* = new_len;
+    return true;
+}
+
+/// Candidate projects: current effective root + sibling dirs with markers.
+pub fn openProjectPalette(a: *App) void {
+    var list = std.ArrayList([]const u8).empty;
+    const alloc = a.allocator;
+
+    var root_w: [1024]u16 = @splat(0);
+    var root_len: usize = 0;
+    if (a.layout.project_root) |pr| {
+        root_len = std.unicode.utf8ToUtf16Le(root_w[0..], pr) catch 0;
+    }
+    if (root_len == 0) {
+        if (a.workspace.file_paths.items.len > 0) {
+            if (a.workspace.file_paths.items[a.workspace.active]) |fp| root_len = dirOfPath(fp, &root_w);
+        }
+    }
+    if (root_len == 0) {
+        const n = w.GetCurrentDirectoryW(1024, @ptrCast(&root_w));
+        root_len = if (n == 0) 0 else n;
+    }
+    if (root_len == 0) return;
+    root_w[root_len] = 0;
+
+    appendUtf8(alloc, &list, root_w[0..root_len]) catch {};
+
+    var parent_buf: [1024]u16 = @splat(0);
+    @memcpy(parent_buf[0..root_len], root_w[0..root_len]);
+    var plen = root_len;
+    if (!parentDir(&parent_buf, &plen)) return;
+    parent_buf[plen] = 0;
+
+    var find_w: [1030]u16 = @splat(0);
+    @memcpy(find_w[0..plen], parent_buf[0..plen]);
+    find_w[plen] = '\\';
+    find_w[plen + 1] = '*';
+    find_w[plen + 2] = 0;
+
+    var fd: w.WIN32_FIND_DATAW = undefined;
+    const h = w.FindFirstFileW(@ptrCast(&find_w), &fd);
+    if (h == w.INVALID_HANDLE_VALUE) return;
+    defer _ = w.FindClose(h);
+    while (true) {
+        const name = fd.cFileName[0..wcsLen2(&fd.cFileName)];
+        const is_dir = (fd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const is_dot = (name.len == 1 and name[0] == '.') or (name.len == 2 and name[0] == '.' and name[1] == '.');
+        if (is_dir and !is_dot) {
+            var probe: [1024]u16 = @splat(0);
+            @memcpy(probe[0..plen], parent_buf[0..plen]);
+            probe[plen] = '\\';
+            @memcpy(probe[plen + 1 ..][0..name.len], name);
+            probe[plen + 1 + name.len] = 0;
+            if (hasProjectMarker(&probe, plen + 1 + name.len)) {
+                appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch {};
+            }
+        }
+        if (w.FindNextFileW(h, &fd) == 0) break;
+    }
+
+    // re-opening the project palette leaked the previous list every time.
+    if (a.palette.project_list.len > 0) {
+        for (a.palette.project_list) |e| alloc.free(@constCast(e));
+        alloc.free(@constCast(a.palette.project_list));
+        a.palette.project_list = &.{};
+    }
+    a.palette.project_list = list.toOwnedSlice(alloc) catch &.{};
+    a.palette.open(.projects);
+}
+
+pub fn appendUtf8(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8), wstr: []const u16) !void {
+    const out = try alloc.alloc(u8, wstr.len * 3);
+    var m: usize = 0;
+    for (wstr) |cp| {
+        m += wchar.encodeOrFffd(cp, out[m..]);
+    }
+    try list.append(alloc, out[0..m]);
+}
+
+pub fn wcsLen2(s: [*]const u16) usize {
+    var n: usize = 0;
+    while (s[n] != 0) n += 1;
+    return n;
+}
+
+pub fn onProjectPick(a: *App, dir: []const u8) void {
+    const alloc = a.allocator;
+    if (a.layout.project_root) |old| alloc.free(old);
+    a.layout.project_root = alloc.dupe(u8, dir) catch null;
+    refreshFileList(
+        a,
+    ) catch {};
+    if (a.window.hwnd != null) {
+        afterEdit(a, a.window.hwnd);
+    }
+}

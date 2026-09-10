@@ -1,0 +1,475 @@
+// Minimal backtracking regex (tree compiler + VM).
+// Supports: literals . [class] (group) | * + ? ^ $ \d \w \s \D \W \S \n \t
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Class = struct {
+    bits: [32]u8 = @splat(0),
+    negate: bool = false,
+    fn set(self: *Class, c: u8) void {
+        self.bits[c / 8] |= @as(u8, 1) << @intCast(c % 8);
+    }
+    fn has(self: *const Class, c: u8) bool {
+        const hit = (self.bits[c / 8] >> @intCast(c % 8)) & 1 != 0;
+        return if (self.negate) !hit else hit;
+    }
+};
+
+const Node = union(enum) {
+    empty,
+    char: u8,
+    any,
+    class: *Class,
+    concat: struct { l: *Node, r: *Node },
+    alt: struct { l: *Node, r: *Node },
+    star: *Node,
+    plus: *Node,
+    opt: *Node,
+    bol,
+    eol,
+};
+
+const Inst = union(enum) {
+    char: u8,
+    any,
+    class: *Class,
+    split: struct { a: u32, b: u32 },
+    jmp: u32,
+    bol,
+    eol,
+    match,
+};
+
+pub const Regex = struct {
+    allocator: Allocator,
+    prog: []Inst,
+    case_fold: bool,
+    /// True when the last find() gave up because the step budget ran out —
+    /// callers must treat the null result as "search incomplete", not
+    /// "no match" (the old engine silently under-reported, c).
+    last_exhausted: bool = false,
+
+    /// Shared across ALL start points of one find() call (the old per-start
+    /// MAX_STEPS multiplied by every offset — worst case 2e11 steps on a
+    /// 1MB line, freezing the UI; b).
+    const max_steps_total = 2_000_000;
+    /// Cap recursion depth: pathological patterns ((a*)*) nest one frame per
+    /// character; 8k frames keeps us far from the 1MB default stack.
+    const max_depth = 8192;
+
+    pub fn deinit(self: *Regex) void {
+        for (self.prog) |inst| switch (inst) {
+            .class => |c| self.allocator.destroy(c),
+            else => {},
+        };
+        self.allocator.free(self.prog);
+    }
+
+    pub fn find(self: *Regex, text: []const u8, from: usize) ?struct { start: usize, end: usize } {
+        self.last_exhausted = false;
+        var budget: usize = max_steps_total;
+        var s = from;
+        while (s <= text.len) : (s += 1) {
+            if (self.run(0, text, s, &budget, 0)) |e| {
+                // M10: a match may END inside a multi-byte codepoint (the
+                // engine is byte-oriented); snap forward to the boundary so
+                // highlighted/jumped ranges are always valid UTF-8.
+                var end = e;
+                while (end < text.len and (text[end] & 0xC0) == 0x80) end += 1;
+                return .{ .start = s, .end = end };
+            }
+            if (budget == 0) {
+                self.last_exhausted = true;
+                return null;
+            }
+            while (s < text.len and (text[s] & 0xC0) == 0x80) s += 1;
+        }
+        return null;
+    }
+
+    fn run(self: *Regex, pc: u32, text: []const u8, pos: usize, budget: *usize, depth: u32) ?usize {
+        if (depth > max_depth) return null;
+        var p = pc;
+        var at = pos;
+        while (true) {
+            if (budget.* == 0) return null;
+            budget.* -= 1;
+            switch (self.prog[p]) {
+                .char => |c| {
+                    if (at >= text.len) return null;
+                    const t = text[at];
+                    const eq = if (self.case_fold)
+                        std.ascii.toLower(t) == std.ascii.toLower(c)
+                    else
+                        t == c;
+                    if (!eq) return null;
+                    at += 1;
+                    p += 1;
+                },
+                .any => {
+                    if (at >= text.len or text[at] == '\n') return null;
+                    at += 1;
+                    p += 1;
+                },
+                .class => |cl| {
+                    if (at >= text.len) return null;
+                    if (!cl.has(text[at])) return null;
+                    at += 1;
+                    p += 1;
+                },
+                .split => |sp| {
+                    if (self.run(sp.a, text, at, budget, depth + 1)) |e| return e;
+                    p = sp.b;
+                },
+                .jmp => |t| {
+                    p = t;
+                },
+                .bol => {
+                    if (at != 0 and text[at - 1] != '\n') return null;
+                    p += 1;
+                },
+                .eol => {
+                    if (at != text.len and text[at] != '\n') return null;
+                    p += 1;
+                },
+                .match => return at,
+            }
+        }
+    }
+};
+
+const Parser = struct {
+    alloc: Allocator,
+    pat: []const u8,
+    i: usize = 0,
+
+    fn node(self: *Parser, n: Node) !*Node {
+        const p = try self.alloc.create(Node);
+        p.* = n;
+        return p;
+    }
+
+    fn peek(self: *Parser) ?u8 {
+        if (self.i >= self.pat.len) return null;
+        return self.pat[self.i];
+    }
+
+    fn parseAlt(self: *Parser) anyerror!*Node {
+        var l = try self.parseConcat();
+        while (self.peek() == '|') {
+            self.i += 1;
+            const r = try self.parseConcat();
+            l = try self.node(.{ .alt = .{ .l = l, .r = r } });
+        }
+        return l;
+    }
+
+    fn parseConcat(self: *Parser) anyerror!*Node {
+        var l = try self.node(.empty);
+        while (self.peek()) |ch| {
+            if (ch == '|' or ch == ')') break;
+            const r = try self.parsePiece();
+            l = try self.node(.{ .concat = .{ .l = l, .r = r } });
+        }
+        return l;
+    }
+
+    fn parsePiece(self: *Parser) anyerror!*Node {
+        var a = try self.parseAtom();
+        const q = self.peek() orelse return a;
+        if (q == '*') {
+            self.i += 1;
+            a = try self.node(.{ .star = a });
+        } else if (q == '+') {
+            self.i += 1;
+            a = try self.node(.{ .plus = a });
+        } else if (q == '?') {
+            self.i += 1;
+            a = try self.node(.{ .opt = a });
+        }
+        return a;
+    }
+
+    fn parseAtom(self: *Parser) anyerror!*Node {
+        const ch = self.peek() orelse return error.UnexpectedEnd;
+        switch (ch) {
+            '.' => {
+                self.i += 1;
+                return self.node(.any);
+            },
+            '(' => {
+                self.i += 1;
+                const inner = try self.parseAlt();
+                if (self.peek() != ')') return error.UnbalancedParen;
+                self.i += 1;
+                return inner;
+            },
+            '[' => return self.parseClass(),
+            '\\' => {
+                self.i += 1;
+                const e = self.peek() orelse return error.TrailingEscape;
+                self.i += 1;
+                switch (e) {
+                    'd', 'D', 'w', 'W', 's', 'S' => {
+                        const cl = try self.alloc.create(Class);
+                        cl.* = .{};
+                        fillClass(cl, std.ascii.toLower(e));
+                        if (std.ascii.isUpper(e)) cl.negate = true;
+                        return self.node(.{ .class = cl });
+                    },
+                    'n' => return self.node(.{ .char = '\n' }),
+                    't' => return self.node(.{ .char = '\t' }),
+                    else => return self.node(.{ .char = e }),
+                }
+            },
+            '^' => {
+                self.i += 1;
+                return self.node(.bol);
+            },
+            '$' => {
+                self.i += 1;
+                return self.node(.eol);
+            },
+            else => {
+                self.i += 1;
+                return self.node(.{ .char = ch });
+            },
+        }
+    }
+
+    fn fillClass(cl: *Class, kind: u8) void {
+        switch (kind) {
+            'd' => {
+                var n: u16 = '0';
+                while (n <= '9') : (n += 1) cl.set(@intCast(n));
+            },
+            'w' => {
+                var n: u16 = '0';
+                while (n <= '9') : (n += 1) cl.set(@intCast(n));
+                n = 'a';
+                while (n <= 'z') : (n += 1) cl.set(@intCast(n));
+                n = 'A';
+                while (n <= 'Z') : (n += 1) cl.set(@intCast(n));
+                cl.set('_');
+            },
+            's' => {
+                cl.set(' ');
+                cl.set('\t');
+                cl.set('\r');
+                cl.set('\n');
+            },
+            else => {},
+        }
+    }
+
+    fn parseClass(self: *Parser) anyerror!*Node {
+        self.i += 1;
+        const cl = try self.alloc.create(Class);
+        cl.* = .{};
+        if (self.peek() == '^') {
+            cl.negate = true;
+            self.i += 1;
+        }
+        var first = true;
+        while (true) {
+            var ch = self.peek() orelse return error.UnterminatedClass;
+            if (ch == ']' and !first) break;
+            first = false;
+            self.i += 1;
+            if (ch == '\\') {
+                const e = self.peek() orelse return error.UnterminatedClass;
+                self.i += 1;
+                switch (e) {
+                    'd', 'w', 's' => {
+                        fillClass(cl, e);
+                        continue;
+                    },
+                    'n' => ch = '\n',
+                    't' => ch = '\t',
+                    else => ch = e,
+                }
+            }
+            if (self.peek() == '-' and self.i + 1 < self.pat.len and self.pat[self.i + 1] != ']') {
+                self.i += 1;
+                const hi = self.peek() orelse return error.UnterminatedClass;
+                self.i += 1;
+                var n: u16 = ch;
+                while (n <= hi) : (n += 1) cl.set(@intCast(n));
+            } else {
+                cl.set(ch);
+            }
+        }
+        self.i += 1;
+        return self.node(.{ .class = cl });
+    }
+};
+
+fn freeTree(allocator: Allocator, n: *const Node) void {
+    switch (n.*) {
+        .concat => |cr| {
+            freeTree(allocator, cr.l);
+            freeTree(allocator, cr.r);
+        },
+        .alt => |ar| {
+            freeTree(allocator, ar.l);
+            freeTree(allocator, ar.r);
+        },
+        .star, .plus, .opt => |inner| freeTree(allocator, inner),
+        .class => {}, // owned by the emitted instructions (freed in deinit)
+        else => {},
+    }
+    allocator.destroy(n);
+}
+
+pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Regex {
+    var parser = Parser{ .alloc = allocator, .pat = pattern };
+    const tree = try parser.parseAlt();
+    // defer must be registered BEFORE the TrailingGarbage return, otherwise
+    // every syntactically-broken pattern leaked the whole tree .
+    defer freeTree(allocator, tree);
+    if (parser.i != pattern.len) return error.TrailingGarbage;
+
+    var prog = std.ArrayList(Inst).empty;
+    const E = struct {
+        alloc: Allocator,
+        prog: *std.ArrayList(Inst),
+
+        fn emit(self: @This(), inst: Inst) !u32 {
+            const idx: u32 = @intCast(self.prog.items.len);
+            try self.prog.append(self.alloc, inst);
+            return idx;
+        }
+
+        fn gen(self: @This(), n: *const Node) anyerror!void {
+            switch (n.*) {
+                .empty => {},
+                .char => |c| _ = try self.emit(.{ .char = c }),
+                .any => _ = try self.emit(.any),
+                .class => |c| _ = try self.emit(.{ .class = c }),
+                .bol => _ = try self.emit(.bol),
+                .eol => _ = try self.emit(.eol),
+                .concat => |cr| {
+                    try self.gen(cr.l);
+                    try self.gen(cr.r);
+                },
+                .alt => |ar| {
+                    const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
+                    const a_start: u32 = @intCast(self.prog.items.len);
+                    try self.gen(ar.l);
+                    const jmp = try self.emit(.{ .jmp = 0 });
+                    const b_start: u32 = @intCast(self.prog.items.len);
+                    try self.gen(ar.r);
+                    const end: u32 = @intCast(self.prog.items.len);
+                    self.prog.items[sp] = .{ .split = .{ .a = a_start, .b = b_start } };
+                    self.prog.items[jmp] = .{ .jmp = end };
+                },
+                .star => |inner| {
+                    const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
+                    const body: u32 = @intCast(self.prog.items.len);
+                    try self.gen(inner);
+                    _ = try self.emit(.{ .jmp = sp });
+                    const after: u32 = @intCast(self.prog.items.len);
+                    self.prog.items[sp] = .{ .split = .{ .a = body, .b = after } };
+                },
+                .plus => |inner| {
+                    const body: u32 = @intCast(self.prog.items.len);
+                    try self.gen(inner);
+                    const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
+                    const after: u32 = @intCast(self.prog.items.len);
+                    self.prog.items[sp] = .{ .split = .{ .a = body, .b = after } };
+                },
+                .opt => |inner| {
+                    const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
+                    const body: u32 = @intCast(self.prog.items.len);
+                    try self.gen(inner);
+                    const after: u32 = @intCast(self.prog.items.len);
+                    self.prog.items[sp] = .{ .split = .{ .a = body, .b = after } };
+                },
+            }
+        }
+    }{ .alloc = allocator, .prog = &prog };
+
+    try E.gen(tree);
+    _ = try E.emit(.match);
+
+    return .{
+        .allocator = allocator,
+        .prog = try prog.toOwnedSlice(allocator),
+        .case_fold = case_fold,
+    };
+}
+
+test "literal and star" {
+    var re = try compile(std.testing.allocator, "hel+o", false);
+    defer re.deinit();
+    const m = re.find("say hello!", 0).?;
+    try std.testing.expectEqualStrings("hello", "say hello!"[m.start..m.end]);
+}
+
+test "alternation and class" {
+    var re = try compile(std.testing.allocator, "[0-9]+|foo", false);
+    defer re.deinit();
+    const m1 = re.find("abc 123", 0).?;
+    try std.testing.expectEqual(@as(usize, 4), m1.start);
+    try std.testing.expectEqual(@as(usize, 7), m1.end);
+    const m2 = re.find("xyzfoo", 0).?;
+    try std.testing.expectEqualStrings("foo", "xyzfoo"[m2.start..m2.end]);
+}
+
+test "anchors and group quantifier" {
+    var re = try compile(std.testing.allocator, "^(ab)+$", false);
+    defer re.deinit();
+    try std.testing.expect(re.find("abab", 0) != null);
+    try std.testing.expect(re.find("xabab", 0) == null);
+}
+
+test "case fold and escapes" {
+    var re = try compile(std.testing.allocator, "HELLO", true);
+    defer re.deinit();
+    const m = re.find("say hello", 0).?;
+    try std.testing.expectEqual(@as(usize, 4), m.start);
+
+    var re2 = try compile(std.testing.allocator, "\\d\\d", false);
+    defer re2.deinit();
+    const m2 = re2.find("a12b", 0).?;
+    try std.testing.expectEqual(@as(usize, 1), m2.start);
+}
+
+test "negated class" {
+    var re = try compile(std.testing.allocator, "[^0-9]+", false);
+    defer re.deinit();
+    const m = re.find("12ab34", 0).?;
+    try std.testing.expectEqualStrings("ab", "12ab34"[m.start..m.end]);
+}
+
+test "H6: catastrophic pattern terminates and reports exhaustion" {
+    var re = try compile(std.testing.allocator, "(a*)*x", false);
+    defer re.deinit();
+    const big = "a" ** 4000;
+    const m = re.find(big, 0); // must return (fast), not crash or freeze
+    try std.testing.expect(m == null);
+    try std.testing.expect(re.last_exhausted);
+}
+
+test "H6: budget exhaustion is not reported for clean misses" {
+    var re = try compile(std.testing.allocator, "zebra", false);
+    defer re.deinit();
+    try std.testing.expect(re.find("hello world", 0) == null);
+    try std.testing.expect(!re.last_exhausted);
+}
+
+test "M10: match end snaps to a UTF-8 codepoint boundary" {
+    var re = try compile(std.testing.allocator, "a.", false);
+    defer re.deinit();
+    const euro = "a\u{20AC}b"; // a + euro sign (3 bytes) + b
+    const m = re.find(euro, 0).?;
+    try std.testing.expectEqual(@as(usize, 0), m.start);
+    try std.testing.expectEqual(@as(usize, 4), m.end); // whole euro sign
+    try std.testing.expect(std.unicode.utf8ValidateSlice(euro[m.start..m.end]));
+}
+
+test "M9: trailing garbage does not leak the parse tree" {
+    // just a syntax error exercising the early return; leak-checked by the
+    // testing allocator.
+    try std.testing.expectError(error.TrailingGarbage, compile(std.testing.allocator, "(ab))", false));
+}

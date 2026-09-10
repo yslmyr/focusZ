@@ -1,0 +1,441 @@
+// focus-config parsing (focus src/config_parser.jai model, v1 subset):
+// [N] version header, [[settings]] `key: value` lines, [[keymap]] with
+// `[context]` sub-sections and `Ctrl-Shift-A   action_name` binding lines.
+// Everything else ([workspace], [ignore], [[build commands]], ...) is
+// skipped by v1. Inline comments start with '#'.
+//
+// User bindings land in App.key_bindings and are consulted by focusKeymap
+// BEFORE the hard-coded focus defaults — a config file fully rebinds any of
+// the 205 commands. Contexts ([global]/[editors]/...) are collapsed into one
+// table (our keymap is single-context).
+const std = @import("std");
+const file_io = @import("file_io.zig");
+const commands = @import("commands.zig");
+const build = @import("build.zig");
+const app_mod = @import("app.zig");
+
+const App = app_mod.App;
+const w = @import("c.zig").w;
+
+pub const KeyBinding = struct {
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    action: commands.CommandId,
+};
+
+pub const ParsedConfig = struct {
+    show_line_numbers: ?bool = null,
+    draw_indent_guides: ?bool = null,
+    line_wrap_by_default: ?bool = null,
+    tab_size: ?usize = null,
+    bindings: std.ArrayList(KeyBinding) = .empty,
+
+    /// [[build commands]] (focus: Build_Config.defaults + commands). Values
+    /// before any `[name]` sub-section are the defaults each command inherits
+    /// as a snapshot at its declaration. Non-empty string fields here are
+    /// heap; `name` stays the static "Build".
+    build_defaults: build.BuildCommandCfg = .{},
+    build_commands: std.ArrayList(build.BuildCommandCfg) = .empty,
+    build_key_bindings: std.ArrayList(build.BuildKeyBinding) = .empty,
+};
+
+fn dupeNonEmpty(alloc: std.mem.Allocator, s: []const u8) []const u8 {
+    if (s.len == 0) return s;
+    return alloc.dupe(u8, s) catch "";
+}
+
+/// Replace a build-command string field, freeing the previous heap value
+/// (non-empty ⇒ heap, so later files/lines override without leaking).
+fn assignDupe(alloc: std.mem.Allocator, slot: *[]const u8, val: []const u8) void {
+    const nv = dupeNonEmpty(alloc, val);
+    if (slot.*.len > 0) alloc.free(slot.*);
+    slot.* = nv;
+}
+
+/// Free the heap strings of a defaults/config-owned command (never the
+/// synthesized ones whose fields were moved into App).
+fn freeDefaultsStrings(alloc: std.mem.Allocator, cmd: *build.BuildCommandCfg) void {
+    inline for (.{ "build_command", "run_command", "build_working_dir", "run_working_dir" }) |f| {
+        if (@field(cmd, f).len > 0) alloc.free(@field(cmd, f));
+        @field(cmd, f) = "";
+    }
+}
+
+/// Map a focus key name to a Win32 virtual key (focus's STRING_TO_CODE_MAP,
+/// Windows subset). Single characters map to themselves.
+fn keyNameToVk(name: []const u8) ?u32 {
+    const pairs = .{
+        .{ "ArrowUp", @as(u32, w.VK_UP) },
+        .{ "ArrowDown", @as(u32, w.VK_DOWN) },
+        .{ "ArrowLeft", @as(u32, w.VK_LEFT) },
+        .{ "ArrowRight", @as(u32, w.VK_RIGHT) },
+        .{ "Escape", @as(u32, w.VK_ESCAPE) },
+        .{ "Delete", @as(u32, w.VK_DELETE) },
+        .{ "Insert", @as(u32, 0x2D) },
+        .{ "End", @as(u32, w.VK_END) },
+        .{ "Home", @as(u32, w.VK_HOME) },
+        .{ "Backspace", @as(u32, w.VK_BACK) },
+        .{ "PageUp", @as(u32, w.VK_PRIOR) },
+        .{ "PageDown", @as(u32, w.VK_NEXT) },
+        .{ "Enter", @as(u32, w.VK_RETURN) },
+        .{ "Return", @as(u32, w.VK_RETURN) },
+        .{ "Tab", @as(u32, w.VK_TAB) },
+        .{ "Space", @as(u32, 0x20) },
+        .{ "Plus", @as(u32, w.VK_OEM_PLUS) },
+        .{ "Minus", @as(u32, w.VK_OEM_MINUS) },
+        .{ "Comma", @as(u32, 0xBC) },
+        .{ "Period", @as(u32, 0xBE) },
+        .{ "Slash", @as(u32, 0xBF) },
+        .{ "Backslash", @as(u32, 0xDC) },
+        .{ "OpenBracket", @as(u32, 0xDB) },
+        .{ "CloseBracket", @as(u32, 0xDD) },
+        .{ "Semicolon", @as(u32, 0xBA) },
+        .{ "Apostrophe", @as(u32, 0xDE) },
+        .{ "F1", @as(u32, w.VK_F1) },
+        .{ "F2", @as(u32, w.VK_F2) },
+        .{ "F3", @as(u32, w.VK_F3) },
+        .{ "F4", @as(u32, w.VK_F4) },
+        .{ "F5", @as(u32, w.VK_F5) },
+        .{ "F6", @as(u32, w.VK_F6) },
+        .{ "F7", @as(u32, w.VK_F7) },
+        .{ "F8", @as(u32, w.VK_F8) },
+        .{ "F9", @as(u32, w.VK_F9) },
+        .{ "F10", @as(u32, w.VK_F10) },
+        .{ "F11", @as(u32, w.VK_F11) },
+        .{ "F12", @as(u32, w.VK_F12) },
+    };
+    inline for (pairs) |p| {
+        if (std.ascii.eqlIgnoreCase(name, p[0])) return p[1];
+    }
+    if (name.len == 1) {
+        const c = std.ascii.toUpper(name[0]);
+        if ((c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) return c;
+        // OEM punctuation as itself
+        return switch (c) {
+            '+' => w.VK_OEM_PLUS,
+            '-' => w.VK_OEM_MINUS,
+            ',' => 0xBC,
+            '.' => 0xBE,
+            '/' => 0xBF,
+            '[' => 0xDB,
+            ']' => 0xDD,
+            ';' => 0xBA,
+            '\'' => 0xDE,
+            '\\' => 0xDC,
+            else => null,
+        };
+    }
+    return null;
+}
+
+fn actionByName(name: []const u8) ?commands.CommandId {
+    for (commands.all_commands) |cmd| {
+        if (std.mem.eql(u8, cmd.name, name)) return cmd.id;
+    }
+    return null;
+}
+
+/// Parse just the key part (`Ctrl-Shift-A`) of a binding line into a combo.
+pub fn parseKeyCombo(key_str: []const u8) ?build.KeyCombo {
+    var ctrl = false;
+    var shift = false;
+    var alt = false;
+    var rest = key_str;
+    // modifiers split from the LEFT (focus split_from_left): "Ctrl-Shift-D"
+    // -> Ctrl, Shift, D. The final remainder is the key itself.
+    while (std.mem.indexOfScalar(u8, rest, '-')) |dash| {
+        const mod = rest[0..dash];
+        if (std.ascii.eqlIgnoreCase(mod, "ctrl")) {
+            ctrl = true;
+        } else if (std.ascii.eqlIgnoreCase(mod, "shift")) {
+            shift = true;
+        } else if (std.ascii.eqlIgnoreCase(mod, "alt")) {
+            alt = true;
+        } else return null; // unknown modifier
+        rest = rest[dash + 1 ..];
+    }
+    const vk = keyNameToVk(rest) orelse return null;
+    return .{ .vk = vk, .ctrl = ctrl, .shift = shift, .alt = alt };
+}
+
+/// Parse one keymap line `Ctrl-Shift-A action` into a binding.
+fn parseBinding(line: []const u8, out: *std.ArrayList(KeyBinding), alloc: std.mem.Allocator) void {
+    const trimmed = std.mem.trim(u8, line, " \t");
+    if (trimmed.len == 0) return;
+    // key part = up to the first run of 2+ spaces / tab
+    var key_end: usize = 0;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '\t' or (i + 1 < trimmed.len and trimmed[i] == ' ' and trimmed[i + 1] == ' ')) {
+            key_end = i;
+            break;
+        }
+    }
+    if (key_end == 0) return;
+    const key_str = trimmed[0..key_end];
+    const action_str = std.mem.trim(u8, trimmed[key_end..], " \t");
+    const action = actionByName(action_str) orelse return; // unknown action: ignore
+
+    const combo = parseKeyCombo(key_str) orelse return;
+    out.append(alloc, .{ .vk = combo.vk, .ctrl = combo.ctrl, .shift = combo.shift, .alt = combo.alt, .action = action }) catch {};
+}
+
+fn parseBool(v: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(v, "true")) return true;
+    if (std.ascii.eqlIgnoreCase(v, "false")) return false;
+    return null;
+}
+
+/// Parse a whole focus-config file into cfg (later files override settings;
+/// bindings accumulate — focus: first matching combination wins, so prepend
+/// would be ideal; v1 appends and scans newest-first at dispatch).
+pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) void {
+    const Section = enum { other, settings, keymap, build };
+    var section: Section = .other;
+    var in_keymap_context = false;
+
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |raw_line| {
+        var line = raw_line;
+        // strip full-line and trailing comments
+        if (std.mem.indexOfScalar(u8, line, '#')) |hash| line = line[0..hash];
+        line = std.mem.trim(u8, line, " \t\r");
+        if (line.len == 0) continue;
+
+        if (line[0] == '[') {
+            if (std.mem.startsWith(u8, line, "[[settings]]")) {
+                section = .settings;
+            } else if (std.mem.startsWith(u8, line, "[[keymap]]")) {
+                section = .keymap;
+                in_keymap_context = false;
+            } else if (std.mem.startsWith(u8, line, "[[build commands]]")) {
+                section = .build;
+            } else if (section == .keymap and line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
+                in_keymap_context = true; // [global], [editors], ...
+            } else if (section == .build and line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
+                // new named command: inherits the defaults as a SNAPSHOT
+                // (focus parse_build_line: command.* = defaults)
+                const nm = std.mem.trim(u8, line[1 .. line.len - 1], " \t");
+                if (nm.len == 0) continue;
+                const d = &cfg.build_defaults;
+                cfg.build_commands.append(alloc, .{
+                    .name = dupeNonEmpty(alloc, nm),
+                    .build_command = dupeNonEmpty(alloc, d.build_command),
+                    .run_command = dupeNonEmpty(alloc, d.run_command),
+                    .build_working_dir = dupeNonEmpty(alloc, d.build_working_dir),
+                    .run_working_dir = dupeNonEmpty(alloc, d.run_working_dir),
+                    .timeout_in_seconds = d.timeout_in_seconds,
+                }) catch {};
+            } else {
+                section = .other;
+            }
+            continue;
+        }
+
+        switch (section) {
+            .settings => {
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                const key = std.mem.trim(u8, line[0..colon], " \t");
+                const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                if (std.mem.eql(u8, key, "show_line_numbers")) {
+                    cfg.show_line_numbers = parseBool(val) orelse cfg.show_line_numbers;
+                } else if (std.mem.eql(u8, key, "draw_indent_guides")) {
+                    cfg.draw_indent_guides = parseBool(val) orelse cfg.draw_indent_guides;
+                } else if (std.mem.eql(u8, key, "line_wrap_is_on_by_default")) {
+                    cfg.line_wrap_by_default = parseBool(val) orelse cfg.line_wrap_by_default;
+                } else if (std.mem.eql(u8, key, "tab_size")) {
+                    cfg.tab_size = std.fmt.parseUnsigned(usize, val, 10) catch cfg.tab_size;
+                }
+            },
+            .keymap => {
+                if (in_keymap_context) parseBinding(line, &cfg.bindings, alloc);
+            },
+            .build => {
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                const key = std.mem.trim(u8, line[0..colon], " \t");
+                const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                // key:value lines hit the defaults until the first [name]
+                // sub-section, then the last-declared command (focus: target)
+                const target: *build.BuildCommandCfg = if (cfg.build_commands.items.len > 0)
+                    &cfg.build_commands.items[cfg.build_commands.items.len - 1]
+                else
+                    &cfg.build_defaults;
+                if (std.mem.eql(u8, key, "build_command")) {
+                    assignDupe(alloc, &target.build_command, val);
+                } else if (std.mem.eql(u8, key, "run_command")) {
+                    assignDupe(alloc, &target.run_command, val);
+                } else if (std.mem.eql(u8, key, "build_working_dir")) {
+                    assignDupe(alloc, &target.build_working_dir, val);
+                } else if (std.mem.eql(u8, key, "run_working_dir")) {
+                    assignDupe(alloc, &target.run_working_dir, val);
+                } else if (std.mem.eql(u8, key, "timeout_in_seconds")) {
+                    target.timeout_in_seconds = std.fmt.parseInt(i64, val, 10) catch target.timeout_in_seconds;
+                } else if (std.mem.eql(u8, key, "key_binding")) {
+                    // binds the command being declared (focus:
+                    // add_keymap_for_build_command)
+                    const combo = parseKeyCombo(val) orelse continue;
+                    const index: usize = if (cfg.build_commands.items.len > 0)
+                        cfg.build_commands.items.len - 1
+                    else
+                        0; // defaults-only: binds the synthesized command 0
+                    cfg.build_key_bindings.append(alloc, .{ .combo = combo, .index = index }) catch {};
+                }
+            },
+            .other => {},
+        }
+    }
+}
+
+/// Load + merge config files (earlier entries = lower priority): the exe-dir
+/// `global.focus-config` / `focus-config`, then the project root and CWD
+/// `focus-config` (focus: project config overrides global).
+pub fn loadConfig(a: *App) void {
+    const alloc = a.allocator;
+    var cfg = ParsedConfig{};
+    defer cfg.bindings.deinit(alloc);
+    defer cfg.build_commands.deinit(alloc);
+    defer cfg.build_key_bindings.deinit(alloc);
+    // heap strings in defaults; command entries were already moved into App
+    defer freeDefaultsStrings(alloc, &cfg.build_defaults);
+
+    var loaded_any = false;
+    const candidates: []const []const u8 = &.{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" };
+    for (candidates) |rel| {
+        var wbuf: [1024:0]u16 = @splat(0);
+        const n = std.unicode.utf8ToUtf16Le(wbuf[0..], rel) catch continue;
+        wbuf[n] = 0;
+        const content = file_io.loadFile(alloc, @ptrCast(&wbuf)) catch continue;
+        defer alloc.free(content);
+        parse(content, &cfg, alloc);
+        loaded_any = true;
+    }
+    // project-level config wins
+    if (a.layout.project_root) |root| {
+        const path = std.fs.path.join(alloc, &.{ root, "focus-config" }) catch null;
+        if (path) |p| {
+            defer alloc.free(p);
+            var wbuf: [1024:0]u16 = @splat(0);
+            const n = std.unicode.utf8ToUtf16Le(wbuf[0..], p) catch 0;
+            if (n > 0) {
+                wbuf[n] = 0;
+                if (file_io.loadFile(alloc, @ptrCast(&wbuf)) catch null) |cc| {
+                    defer alloc.free(cc);
+                    parse(cc, &cfg, alloc);
+                    loaded_any = true;
+                }
+            }
+        }
+    }
+    if (!loaded_any) return;
+
+    if (cfg.show_line_numbers) |v| a.window.show_line_numbers = v;
+    if (cfg.draw_indent_guides) |v| a.window.show_indent_guides = v;
+    if (cfg.line_wrap_by_default) |v| a.layout.line_wrap = v;
+    if (cfg.tab_size) |v| a.painter.tab_size = v;
+    if (cfg.bindings.items.len > 0) {
+        a.key_bindings = cfg.bindings.toOwnedSlice(alloc) catch &.{};
+    }
+
+    // Build commands: named sections win; a defaults-only config synthesizes
+    // command 0 from the defaults (focus: F5 runs the default build command).
+    if (cfg.build_commands.items.len > 0) {
+        a.build_commands = cfg.build_commands.toOwnedSlice(alloc) catch &.{};
+    } else if (cfg.build_defaults.build_command.len > 0 or cfg.build_defaults.run_command.len > 0) {
+        var synth: [1]build.BuildCommandCfg = .{cfg.build_defaults};
+        synth[0].name = "Build"; // static; defaults.name is never heap
+        a.build_commands = alloc.dupe(build.BuildCommandCfg, &synth) catch &.{};
+        // the strings were MOVED into the synthesized command — stop cfg's
+        // cleanup from freeing them
+        cfg.build_defaults.build_command = "";
+        cfg.build_defaults.run_command = "";
+        cfg.build_defaults.build_working_dir = "";
+        cfg.build_defaults.run_working_dir = "";
+    }
+    if (cfg.build_key_bindings.items.len > 0) {
+        a.build_bindings = cfg.build_key_bindings.toOwnedSlice(alloc) catch &.{};
+    }
+}
+
+test "parse settings and keymap bindings" {
+    const alloc = std.testing.allocator;
+    var cfg = ParsedConfig{};
+    defer cfg.bindings.deinit(alloc);
+    const sample =
+        \\[0]
+        \\[[settings]]
+        \\show_line_numbers:    true   # comment
+        \\draw_indent_guides:   true
+        \\tab_size:             2
+        \\unknown_setting:      whatever
+        \\[[keymap]]
+        \\[editors]
+        \\Ctrl-Shift-D          duplicate_lines
+        \\Alt-F4                quit
+        \\Ctrl-,                duplicate_editor
+        \\Ctrl-Bogus-X          undo
+        \\Ctrl-Shift-Q          no_such_action
+        \\
+    ;
+    parse(sample, &cfg, alloc);
+    try std.testing.expectEqual(true, cfg.show_line_numbers.?);
+    try std.testing.expectEqual(true, cfg.draw_indent_guides.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.tab_size.?);
+    try std.testing.expectEqual(@as(usize, 3), cfg.bindings.items.len); // bogus key + unknown action dropped
+    const b2 = cfg.bindings.items[2];
+    try std.testing.expectEqual(commands.CommandId.duplicate_editor, b2.action);
+    try std.testing.expectEqual(@as(u32, 0xBC), b2.vk); // Comma
+    try std.testing.expect(b2.ctrl);
+    const b0 = cfg.bindings.items[0];
+    try std.testing.expectEqual(commands.CommandId.duplicate_lines, b0.action);
+    try std.testing.expectEqual(@as(u32, 'D'), b0.vk);
+    try std.testing.expect(b0.ctrl and b0.shift and !b0.alt);
+    const b1 = cfg.bindings.items[1];
+    try std.testing.expectEqual(commands.CommandId.quit, b1.action);
+    try std.testing.expectEqual(@as(u32, w.VK_F4), b1.vk);
+    try std.testing.expect(b1.alt and !b1.ctrl and !b1.shift);
+}
+
+test "parse [[build commands]] with defaults inheritance and key_binding" {
+    const alloc = std.testing.allocator;
+    var cfg = ParsedConfig{};
+    defer cfg.bindings.deinit(alloc);
+    defer cfg.build_commands.deinit(alloc);
+    defer cfg.build_key_bindings.deinit(alloc);
+    defer freeDefaultsStrings(alloc, &cfg.build_defaults);
+
+    const sample =
+        \\[0]
+        \\[[build commands]]
+        \\timeout_in_seconds:  120
+        \\build_working_dir:..
+        \\[zig build]
+        \\build_command:       zig build test
+        \\key_binding:         Ctrl-F7
+        \\[just run]
+        \\run_command:         zig-out/bin/focusZ.exe
+        \\
+    ;
+    parse(sample, &cfg, alloc);
+    defer for (cfg.build_commands.items) |*cmd| {
+        alloc.free(cmd.name);
+        freeDefaultsStrings(alloc, cmd);
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), cfg.build_commands.items.len);
+    const c0 = cfg.build_commands.items[0];
+    try std.testing.expectEqualStrings("zig build", c0.name);
+    try std.testing.expectEqualStrings("zig build test", c0.build_command);
+    try std.testing.expectEqualStrings("..", c0.build_working_dir); // inherited snapshot
+    try std.testing.expectEqual(@as(i64, 120), c0.timeout_in_seconds);
+    try std.testing.expectEqualStrings("", c0.run_command);
+    const c1 = cfg.build_commands.items[1];
+    try std.testing.expectEqualStrings("just run", c1.name);
+    try std.testing.expectEqualStrings("zig-out/bin/focusZ.exe", c1.run_command);
+    try std.testing.expectEqualStrings("..", c1.build_working_dir); // same snapshot
+    try std.testing.expectEqual(@as(usize, 1), cfg.build_key_bindings.items.len);
+    try std.testing.expectEqual(@as(u32, w.VK_F7), cfg.build_key_bindings.items[0].combo.vk);
+    try std.testing.expect(cfg.build_key_bindings.items[0].combo.ctrl);
+    try std.testing.expectEqual(@as(usize, 0), cfg.build_key_bindings.items[0].index);
+}

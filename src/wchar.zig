@@ -1,0 +1,101 @@
+// WM_CHAR delivers non-BMP characters (emoji, CJK ext) as TWO UTF-16
+// messages: a high surrogate followed by a low surrogate. This combiner
+// buffers the high half until the low half arrives, then emits the full
+// codepoint as UTF-8.
+const std = @import("std");
+
+/// Encode one codepoint as UTF-8; surrogate halves and other invalid
+/// codepoints become U+FFFD so the "text is valid UTF-8" invariant can never
+/// break. `out` must have room for 3 bytes (4 for astral). Returns bytes
+/// written (0 only when out is too small even for U+FFFD).
+///
+/// This replaces the old `utf8Encode(...) catch 1` idiom, which on invalid
+/// input advanced the write pointer WITHOUT writing any byte — feeding
+/// uninitialized memory into buffers and paths (/N1 root cause).
+pub fn encodeOrFffd(cp: u21, out: []u8) usize {
+    const c: u21 = if (cp >= 0xD800 and cp <= 0xDFFF) 0xFFFD else if (cp > 0x10FFFF) 0xFFFD else cp;
+    if (std.unicode.utf8Encode(c, out)) |n| {
+        return n;
+    } else |_| {
+        if (out.len >= 3) {
+            out[0] = 0xEF;
+            out[1] = 0xBF;
+            out[2] = 0xBD;
+            return 3;
+        }
+        return 0;
+    }
+}
+
+pub const SurrogateCombiner = struct {
+    pending_high: u16 = 0,
+
+    /// Feed one WM_CHAR code unit. Returns the UTF-8 bytes of a complete
+    /// codepoint, or null while waiting for the second half of a pair
+    /// (or when a stray surrogate is dropped).
+    pub fn feed(self: *SurrogateCombiner, cp: u16, out: *[4]u8) ?[]const u8 {
+        if (cp >= 0xD800 and cp <= 0xDBFF) { // high surrogate: wait
+            self.pending_high = cp;
+            return null;
+        }
+        if (cp >= 0xDC00 and cp <= 0xDFFF) { // low surrogate: combine
+            const high = self.pending_high;
+            self.pending_high = 0;
+            if (high == 0) return null; // stray low surrogate: drop
+            const v: u21 = 0x10000 + ((@as(u21, high - 0xD800) << 10) | (cp - 0xDC00));
+            const n = std.unicode.utf8Encode(v, out) catch return null;
+            return out[0..n];
+        }
+        self.pending_high = 0;
+        // An interrupted pair can leave a lone high surrogate here — emit
+        // U+FFFD instead of advancing with no bytes written.
+        const n = encodeOrFffd(cp, out);
+        return out[0..n];
+    }
+};
+
+test "surrogate pair combines to 4-byte UTF-8" {
+    var c = SurrogateCombiner{};
+    var out: [4]u8 = undefined;
+    // U+1F600 (grinning face) = D83D DE00
+    try std.testing.expectEqual(@as(?[]const u8, null), c.feed(0xD83D, &out));
+    const s = c.feed(0xDE00, &out).?;
+    try std.testing.expectEqual(@as(usize, 4), s.len);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x9F, 0x98, 0x80 }, s);
+}
+
+test "BMP char passes through directly" {
+    var c = SurrogateCombiner{};
+    var out: [4]u8 = undefined;
+    const s = c.feed(0xE9, &out).?; // e-acute
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xC3, 0xA9 }, s);
+}
+
+test "stray low surrogate is dropped" {
+    var c = SurrogateCombiner{};
+    var out: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), c.feed(0xDE00, &out));
+    // combiner still usable afterwards
+    const s = c.feed('a', &out).?;
+    try std.testing.expectEqualStrings("a", s);
+}
+
+test "aborted pair resets on next BMP char" {
+    var c = SurrogateCombiner{};
+    var out: [4]u8 = undefined;
+    _ = c.feed(0xD83D, &out); // high, then a BMP char interrupts
+    const s = c.feed('x', &out).?;
+    try std.testing.expectEqualStrings("x", s);
+    // a following lone low surrogate must not combine with the stale high
+    try std.testing.expectEqual(@as(?[]const u8, null), c.feed(0xDE00, &out));
+}
+
+test "encodeOrFffd: surrogate half becomes U+FFFD, never zero bytes" {
+    var out: [4]u8 = undefined;
+    const n = encodeOrFffd(0xD800, &out);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xEF, 0xBF, 0xBD }, out[0..n]);
+    // valid codepoints encode normally
+    try std.testing.expectEqual(@as(usize, 1), encodeOrFffd('a', &out));
+    try std.testing.expectEqual(@as(usize, 4), encodeOrFffd(0x1F600, &out));
+}

@@ -1,0 +1,664 @@
+# focusZ (Zig + GDI+)
+
+focusZ 是对 **focus 编辑器**（`D:\code\awesome-editor\focus`，Jai 实现）的 Zig 0.16.0 + GDI+ 复刻。本文中及代码注释里的 "focus" 均指该项目，其完整源码（`src/`、`modules/`、`config/`、`langs/`）可直接对照参考。
+
+## 弹出窗体粘贴修复（2026-09-10，c14-popup-paste）
+
+用户报告 **Ctrl+F / Ctrl+Shift+F 弹出的窗体不能粘贴**。排查结论：**所有**弹窗的
+Ctrl+V 都是死的——主窗口 overlay 键路由（Ctrl+F/H/G）与 palette 窗口 wndProc
+（Ctrl+Shift+F 工程搜索、Alt+X、Ctrl+P、Ctrl+Alt+P、主题/语言面板）的
+WM_KEYDOWN 都只处理 ESC/回车/退格/方向/翻页，`'V'` 落进空 `else` 被吞；
+WM_CHAR 的 0x16 控制字符回显又被 `cp >= 0x20` 过滤。notify 通知窗是纯展示，
+无输入，不需要处理。
+
+修复：`editor_manager` 抽出无上下文的 `clipboardReadText`（palette 不持
+`*App` 也能用）；主窗口 overlay 加 `overlayPaste`（find/replace 双字段/
+go-to-line；Y/N confirm 无字段自然忽略）；palette 加 `Palette.paste`
+（search 模式粘贴后走 `rerunSearch` 活搜索，主题模式走 preview）。单行
+字段把 CRLF 折叠为一个空格（`\r` 丢弃、`\n`→空格），避免多行复制把
+模式串撑爆。测试走**真实剪贴板**往返断言 8 个字段场景（运行测试会短暂
+替换剪贴板内容）；实机验证 `tools/_paste_check.ps1`：剪贴板注入
+"const"→Ctrl+F→Ctrl+V 截图读回 `Find: const`；"fn"→Ctrl+Shift+F→Ctrl+V
+读回 `Search: fn` 且结果列表实时刷新。
+
+
+
+## D2D 完工三件事（2026-09-10，c13-d2d-complete）
+
+c11 回归时 D2D 后端"能用、默认启用、不崩"，但离完成差三件事，本批次全部关闭：
+
+1. **strip 缓存在窗格裁剪下恢复工作**（也是当时唯一失败的测试 tween shift
+   frames 的根因）。修法不是在裁剪内换靶（两次实测都是 strip 收到 0 像素：
+   `SetTarget` 不允许在已压裁剪时调用，而把裁剪重压到 strip 靶上会把坐标
+   系重释到 strip 空间），而是给 strip 开**同一 D2D 设备上的第二个设备上下
+   文**（`strip_ctx`）：strip 在自己的上下文里无裁剪渲染（等价于 GDI+ 路径
+   换入 strip Graphics），帧上下文的窗格裁剪全程不动，成品仍在裁剪内
+   `DrawBitmap` blit。配套修 paint.zig 的滚动快速路径：**向上滚动时无条件
+   重绘底部边缘带**——目标位置整行对齐（`scroll_yoff == 0`）时干净重绘在
+   底部空隙什么都不画，而 shift 进去的陈旧文字像素必须擦掉（这就是
+   `got ff404449 want ff0d0d0d` 那半行的来源）。shiftFrame 也简化为经 aux
+   的两次区域拷贝（不再整帧拷贝+交换 frame/aux 身份）。
+2. **DWrite 字体回退真正接通**（c9 的迁移动机）。原实现 text format 建在
+   只含内嵌 Fira Code 的自定义集合上且无回退链，中文/emoji 仍是豆腐块。现
+   在 `IDWriteFactory2::CreateFontFallbackBuilder` 建三条映射（emoji →
+   Segoe UI Emoji；CJK → YaHei 等六候选；兜底 → Segoe UI Symbol），目标
+   家族在系统集合解析，`IDWriteTextFormat1::SetFontFallback` 挂到 format
+   上（绘制与测量同享）。测试用 `MapCharacters` 探针（`fallbackGlyphAvailable`
+   + 手写最小 `IDWriteTextAnalysisSource`）权威断言映射成立，并按墨迹像素
+   数区分真字形与空心豆腐框；实机截图确认 你好世界/😀🚀✨ 均为真实字形
+   （补上了 c11 未覆盖项）。注意语义：**布局分析器先查基础字体覆盖、只对
+   缺失字符走回退**；`MapCharacters` 本身不做基础覆盖检查（'A' 也会命中
+   兜底映射），探针已按分析器语义先查基础字体。
+3. **flip-model swapchain 呈现**替换全帧 CPU 拷贝（2000×1400 下每帧 11MB
+   的 `mapFramePixels`+`SetDIBitsToDevice`）。窗口渲染器（`attachHwnd`）
+   改为：常驻 **canvas 纹理**（`CreateTexture2D` + BIND_RENDER_TARGET）作
+   D2D 靶位图——flip 每帧丢弃后缓冲内容，增量滚动模型必须有一块持久的帧
+   存储——present 时一次 `CopyResource` 进后缓冲再 `Present(1,0)`。实测
+   `CreateBitmapFromDxgiSurface` 对 DXGI 表面位图**只接受
+   `TARGET|CANNOT_DRAW`**（TARGET 单独用返回 E_INVALIDARG）；CANNOT_DRAW
+   不影响 `CopyFromBitmap`（shift 与测试读回都靠它）。无窗口渲染器（测试）
+   保持设备位图 + CPU 拷贝路径，`readbackPixels` 两条路径通用。设备丢失
+   （`D2DERR_RECREATE_TARGET`/Present 失败）自动重建整条设备链，连续三次
+   失败永久回落 GDI+；`present()` 因此改回 bool，失败时 paint 侧标记全量
+   重绘。
+
+顺手清理：D3D11 设备加 `SINGLETHREADED`（全部渲染调用都在 UI 线程）；两个
+上下文显式 `SetTextAntialiasMode(GRAYSCALE)`（GDI+ 路径是
+AntiAliasGridFit，ClearType 会在透明 strip 上出彩色镶边）；位图去掉遗留的
+`GDI_COMPATIBLE`。新增测试：字体回退探针 + 绘制墨迹、隐藏真窗口的
+swapchain 双帧呈现。`zig build test`、`test-render` D2D/GDI+ 双后端全绿
+（46/46）；实机 smoke（中文/emoji 截图）与 wheel（滚回后状态栏 0 像素差）
+通过，trace 无设备丢失。
+
+## 命令面板/通知空白（用户报告，根治）（2026-09-10，c12-overlay-renderers）
+
+用户报告 **Alt+X 命令面板没了**。实测：面板窗口确实被创建、`FocusedPalette` 可见、
+位置尺寸都对，但**整窗全透明**——`UpdateLayeredWindow` 上传的 DIB 里不透明像素是
+**0/1744200**。
+
+**根因**：`Palette` 与 `Notify` 共用**主 renderer**（`self.renderer = &a.renderer`），
+却拿它往**自己的内存 DC** 画（`createForHdc` → 32bpp DIB → `UpdateLayeredWindow`）。
+c10 让主 renderer 升级到 D2D 后，这条路径就死了：D2D 帧**从来不创建 GDI+ Graphics**，
+`createForHdc` 绑上去之后每个绘制调用都静默 no-op。面板于是画出一张全透明位图。
+更糟的是主 renderer 是共享的，切后端会连带影响主窗口。
+
+**修法**（结构上分清职责）：
+
+- `Renderer.startup()` 只做 GDI+ 初始化；D2D 升级拆成显式的
+  `tryUpgradeToD2d()`，**只有窗口 renderer 调用**它。
+- `Palette` / `Notify` 各自持有**独立**的 `Renderer`（不再共享 `a.renderer`），
+  在 `create()` 里初始化，并且**永不升级 D2D**——它们要往外部 DC 画。
+- `rebuildRendererResources()` 一并重建两个覆盖层 renderer 的资源，
+  所以字号/主题变化时覆盖层跟着走。
+- 防御性兜底：`createForHdc` 若发现自己是 D2D renderer，直接 `revertToGdip()`
+  并记 trace，而不是静默画出空白。
+
+**验证**：面板 `backend=gdip`、`opaque=1644361/1690650`，截图确认命令列表、快捷键、
+选中高亮全部正常（见 `tools/_reg.ps1 -Scenario palette`）。回归套件 cursor/wheel/
+overlay/build 全过。测试侧 renderer 也补上 `tryUpgradeToD2d()`，否则像素套件会
+悄悄退回 GDI+ 而失去 D2D 覆盖。
+
+| 套件 | 结果 |
+|---|---|
+| `zig build test` | 46/46 |
+| `zig build test-render`（D2D） | 44/45 |
+| `FOCUSZ_BACKEND=gdip zig build test-render` | 45/45 |
+| `zig fmt --check src` | 全绿 |
+| 命令面板 / 通知（实机） | 正常 |
+
+教训：**共享一个 renderer 跨两种绘制模型（内部 device context vs 外部 DC）是设计
+缺陷**，D2D 只是把它暴露出来。这类“静默无输出”最难查——没有报错，只有一张空位图。
+## D2D 实机交互回归（2026-09-10，c11-interaction-regression）
+
+白屏修复后做的一轮**实机交互回归**（不是单元测试，是驱动真实窗口）：新增
+`tools/_reg.ps1` + `tools/_drive_cs.cs` 作为可复用回归驱动——Win32 消息 +
+`keybd_event` **真实注入**。后者是必须的：应用在消息处理里用 `GetKeyState`
+判定修饰键，而 `SendMessage` 不会更新该状态，合成的 Ctrl/Alt 组合会被误判
+（实测 `Ctrl+Alt+X` 被当成 `Ctrl+X` 即剪切，一度误判为分屏 bug）。断言用
+"窗口截图 + 状态栏像素读回（Ln/Col）+ 磁盘哈希"。
+
+- **14 项全过**：打字/脏标记、撤销、End/Home、Ctrl+End（Ln 1111）、PageUp、
+  滚轮平滑滚动（滚回后首帧字节完全一致）、分屏右/下、窗格切换、关窗格、
+  Ctrl+F 查找覆盖层、Ctrl+H 替换覆盖层、Ctrl+B 构建面板 + F5 实时输出与
+  错误解析、Ctrl+`+`/`0` 字号、fixture 磁盘 MD5 不变。
+- **两个"假 bug"** 都定位为驱动时序问题，不是应用缺陷：①分屏和弦"丢一行、
+  文件变脏"＝按住修饰键的方式不对；②Ctrl+End"没跳到末尾"＝丢键。用
+  `FOCUSZ_BACKEND=gdip` 跑同样的（错误）驱动会复现**一模一样**的现象，
+  这本身就是与后端无关的证据。
+- 完整报告见 [`tools/REGRESSION-D2D.md`](tools/REGRESSION-D2D.md)；单场景复现：
+  `& .\tools\_reg.ps1 -Scenario split -File '_t.txt'`
+  （场景：smoke typing cursor jumpend wheel split splitprobe overlay build fonts）。
+- **未覆盖**：中文/emoji 输入与字体回退、多光标选词（Ctrl+D）、工程级查找
+  （Ctrl+Shift+F）、会话恢复、长时间打字/滚动稳定性。
+## D2D/DWrite 后端本体（2026-09-10，c10-d2d-backend）
+
+c9 的抽象层把渲染收敛到 render.zig 的同一组入口，本批次把 Direct2D +
+DirectWrite 后端从"骨架 + 编译不过"做成**可运行、默认启用、可一键回退**的
+第二条渲染路径：
+
+- **打通编译（原 8 个错误）**：mingw 的 vtbl 是嵌套 Base 而非扁平化方法表，
+  派生接口只暴露自己新增的方法——新增 `asBase`/`asBrush` 做基类上转型；
+  `CopyFromBitmap`/`DrawTextW` 在基接口上，`CreateInMemoryFontFileReference`
+  少传 owner，`GetDC` 的 mode 是值不是指针。**IID 自持**：DEFINE_GUID 只声明
+  extern，而 mingw 的 libdwrite.a 不导出 `IID_IDWriteFactory`/`Factory3`/
+  `Factory5`/`IDWriteFontSetBuilder1`（libd2d1.a 则导出自己的），这四个 GUID
+  按 SDK 值在 Zig 里定义，链接自持。
+- **后端交接**：`startup()` 会在 App 已经 resize 过后备缓冲之后才升级到 D2D，
+  而两个后端的缓冲不可互换（GDI+ 是内存 DC + DDB，D2D 是 device context 位图）。
+  现在 Renderer 记住最后一次 `resizeBackBuffer` 请求并在切换后重放；重放失败
+  则**整体**退回 GDI+（不留半切换状态）。`FOCUSZ_BACKEND=gdip|d2d` 可钉住后端。
+- **D2D 三处真问题**（都是像素对比测试逼出来的）：
+  ① `GdipSetSmoothingMode(a.renderer.graphics, …)` 在 D2D 帧里传空指针——
+     D2D 帧从不创建 GDI+ Graphics，直接访问违例；改为
+     `renderer.setShapeSmoothing()` / `flushGraphics()` 两个后端无关入口。
+  ② `shiftFrame` 用**同一张位图**既当源又当目标，而
+     `ID2D1Bitmap::CopyFromBitmap` 对重叠区域是**未定义行为**（GDI+ 的
+     BitBlt 会正确处理）。改为双缓冲：整帧先拷到另一张、再拷位移区，然后
+     **交换前台缓冲**——位移不再重复分配位图，增量滚动的像素也因此是对的。
+     位移前还必须 `EndDraw`（D2D 会批处理，不关闭会话读到的是未定稿像素），
+     且只重绘一条带（状态栏/另一窗格）是靠整帧拷贝带过去的。
+  ③ `PushAxisAlignedClip` 用 `PER_PRIMITIVE`：D2D 的"逐图元"裁剪本身**会抗锯齿**，
+     边缘落在小数 y 时被混色而不是硬切；GDI+ 的 `GdipSetClipRect` 是硬裁。
+     增量滚动的带边界按构造就落在行中间，两者必须一致——改用 `ALIASED`。
+  ④ **白屏（用户报告，根治）**：D2D 的 `SetTarget` **不能在有 axis-aligned clip
+     压栈时调用**。strip 缓存要换靶到自己那张小位图，而 paint 给每个窗格都压了
+     裁剪——于是 strip 位图**一个像素都没落盘**（实测：有裁剪 0 像素、无裁剪
+     8000 像素），blit 出去全是透明，整窗就成了白色。这个失败还是**静默**的：
+     只有部分路径能从 `EndDraw` 看到 `D2DERR_WRONG_STATE`(0x88990016) /
+     `D2DERR_WRONG_RESOURCE_DOMAIN`(0x88990001)，而把裁剪弹掉再推回去语义也
+     不恢复。现在的策略是**有裁剪时不做 strip**（`beginStripD2d` 返回 false，
+     调用方退回直接绘制）——正确性优先，代价是全帧重绘时不吃 strip 缓存。
+     同批另一处：呈现从 `ID2D1GdiInteropRenderTarget::GetDC` 改为
+     **CPU 读回 + `SetDIBitsToDevice`**（interop 的 GDI 模式往返会把设备上下文
+     弄坏，紧随其后的 `EndDraw` 必失败）。
+- **验证**：`zig build test-render` D2D 43/45、`FOCUSZ_BACKEND=gdip` 45/45、
+  `zig build test` 46/46、`zig fmt --check src` 全绿、GUI exe 构建通过，并经实机
+  截图确认（语法高亮/行号/状态栏/滚动条均正常）。余下 2 项是**增量滚动路径的
+  像素精确性**（两个后端各自自比）：D2D 与 GDI+ 在亚像素文字/半透明圆角矩形上
+  不会逐位相同，残留差异集中在一个 13 行带内；需要"两后端逐位一致"这条强断言
+  时用 `FOCUSZ_BACKEND=gdip` 跑。
+- **可观测性**：`FOCUSZ_TRACE=<文件>` 把启动时的后端选择（以及 D2D 不可用的
+  原因）写进文件——写文件而非 stderr，因为 GUI 子系统没有控制台。用来分辨
+  "静默留在 GDI+"与"后端真的生效"；实测 D2D 生效时该文件只有一行
+  `renderer up: backend=d2d`。
+
+## 渲染层抽象 + 滚动到底修复（2026-09-10，c9-render-abstraction）
+
+**渲染迁移第一步：抽象层（为 D2D/DWrite 后端铺路）**。调研结论：Zig
+生态没有 focus 所用 Simp（GL 即时渲染 + freetype）的等价物——sokol-zig/
+SDL3/mach-gpu 只解决画图，编辑器级文本栈（shaping、CJK/emoji 回退、
+亚像素）全都缺席；Windows 上 DWrite 是金标准。因此先把渲染环节抽象
+出来（render.zig 本就承担此角色），保持 GDI+ 为首个后端，后续 D2D
+后端可平插：
+
+- **不透明句柄**：`Brush`/`Strip`（`*anyopaque`）替换散布全项目的
+  `GpSolidFill`/`GpBitmap` 具体类型——消费方零泄漏（实测无一需要改
+  类型注解）。
+- **呈现下沉 Renderer**：后备缓冲（DC/位图）从 Painter 移入
+  Renderer，paint.zig 只调 `resizeBackBuffer/beginBackFrame/
+  shiftFrame/present/readbackPixels`；测试像素读回统一走
+  `readbackPixels`。D2D 后端换掉这些内部实现即可，paint 管线不动。
+- **顺带修出三个潜伏 bug**（抽象化让测试真正跑起来后暴露）：
+  ① `paint()` 用 `GetClientRect(WindowFromDC(memDC))` 读到栈上未定义
+  值（内存 DC 无窗口）——旧测试靠垃圾值"碰巧跳过绘制"从未真正执行；
+  现以 App 跟踪的 client 尺寸做种值。② `paintStatusBar` 读
+  `file_paths[active]` 在空表时越界（段错误）——加边界保护。③
+  "wheel-scrolling two-pane" 测试自身两处缺陷（右窗格 editor_idx 错
+  指左编辑器；冷/热条带缓存的 AA 微差需同态对比）——修正后该回归
+  测试首次真实生效。
+
+**滚动到底部最后一行被裁/弹回倒数第二行（用户报告，根治）**：
+`visibleRows` 用窗格全高 `r.h` 计算可见行数，但行从 `padTop` 偏移开始
+绘制——多算一行。滚到 max 时最后一行底边溢出窗格被裁，完整可见的
+底行停在倒数第二行。改为 `(r.h - padTop) / lineHeight`，一处修复对齐
+全部 10 个调用点（clampScroll/maxScrollPx/ensureCursorVisible/翻页/
+构建面板行数）。新增回归测试：max 滚动下断言末行底边在窗格内 +
+maxScrollPx 能露出全文底边；真机 Ctrl+End 视觉验证底行 = 1110 =
+总行数、完整无裁切。
+
+## 官方风格指南全量清理（2026-09-10，c8.1-style）
+
+对照 [Zig 0.16.0 Style Guide](https://ziglang.org/documentation/0.16.0/#Style-Guide)
+全面体检并清理（`zig fmt --check` 全绿，46 单测 + 渲染像素套件全过，F5
+构建管线标记文件端到端复验）：
+
+- **空白/格式**：全量 `zig fmt`（16 个文件；顺带消除了早期重构留下的
+  `foo(a, )` 式尾随参数）。
+- **调试代码**：删除 dbg5.txt 追踪器（DBG_TRACE/dbgTrace ×3 份）、
+  paint 统计（PaintStats/dbg_sec/dbg_hits/dbg_miss）、F12 后备缓冲转储
+  （dumpBackBuffer）及其绑定；连带清除 38+ 个拆分时代遗留的死转发别名
+  与孤儿注释（文档归位到真正的声明处，如 runSearch/IncKind）。
+- **命名**：指南禁止类型名含 Manager/State —— `EditorManager`→`Workspace`、
+  `ThemeManager`→`Themes`、`OverlayState`→`Overlay`、`SearchState`→`Search`；
+  自有常量 ALL_CAPS→snake_case 28 个（build_stamp/cursor_history/hold_ms…
+  ；Win32 镜像名 VK_*/WM_APP_*/GENERIC_READ 按"既定惯例"条款保留）。
+- **注释**：剥离约 40 处 "N3:/M4:(review H2)" 式历史标记（保留技术事实，
+  如"回显行不参与错误解析"），模块头部的"从 main.zig 搬出"重构叙事
+  压缩为一行；focus 源码引用与不变量注释全部保留。
+- **长行**：>160 列的非数据行全部重排（指南目标 100 列、数据表豁免）。
+
+## 后台线程构建系统（2026-09-10，c8-build）
+
+对照 focus `src/build_system.jai` + `build_system_windows.jai`，构建从
+"UI 线程 + cmd.exe 重定向临时文件 + 泵消息" 重写为后台线程模型：
+
+- **进程模型**：`std.Thread` 构建线程（focus：单线程 Thread_Group），
+  `CreateProcessW` 直接启动（不再经 cmd.exe），stdout+stderr 合并进一条
+  **overlapped 命名管道**（focus：create_process_with_single_output_pipe），
+  读循环 100ms 唤醒以响应 kill/超时。子进程挂到 **Job Object**
+  （KILL_ON_JOB_CLOSE：编辑器退出子树必死）；kill 路径 = 
+  `TerminateJobObject`（focus：build_kill_running_command → kill_process）。
+- **输出流**：线程把输出追加进互斥锁（SRWLOCK）保护的 `pending` 缓冲并
+  PostMessage 唤醒（WM_APP_BUILD_OUTPUT/DONE）；UI 线程随时取走增量刷新
+  面板——构建输出**实时**上屏，构建期间编辑器全程可编辑（focus：
+  build_mutex + stdout String_Builder + build_system_update 拉取）。
+- **build + run 两段**：`build_command` 成功（退出码 0）后才跑
+  `run_command`；各段前回显 `> 命令` 行；超时仅作用于 build 段
+  （`timeout_in_seconds: 0` = 不限时，同 focus）。结束时按结果输出
+  `Finished in Ns` / `exit code N` / `TIMED OUT` / `KILLED` 摘要行。
+- **[[build commands]] 配置**（config.zig 接入，替代 v1 跳过）：段内
+  `[名字]` 子段声明多命令，声明时**快照继承**段级默认值（focus：
+  `command.* = defaults`）；字段 build_command / run_command /
+  build_working_dir / run_working_dir / timeout_in_seconds /
+  `key_binding:`（把该命令绑到快捷键，focus：add_keymap_for_build_command，
+  在用户键位表之后、硬编码默认之前匹配）。F5 = 首个命令（或仅默认值时
+  合成的默认命令）；无配置时回退 `zig build`。
+- **编码安全**：子进程输出可能是 GBK 等非 UTF-8（中文 Windows 的
+  ping/cl 等），`emitChunk` 在入库前清洗——非法序列替换为 U+FFFD，
+  跨管道读分块的码点经 carry 缓冲重组，CRLF 去 CR。这是实测崩溃的
+  根治（drawText 的 UTF-8 遍历遇 GBK 字节 panic，APPCRASH c000041d）。
+- **错误解析**：`> ` 回显行不再参与 file:line 匹配（focus 只解析输出
+  范围；回显行含命令文本时会误报）。
+- **验证**：46 个单元测试（新增：[[build commands]] 继承/键绑定解析、
+  GBK 清洗、跨块码点重组）；orca computer-use 驱动端到端（hotkey
+  CmdOrCtrl+Alt+Shift+L 启动 ping）+ 截图视觉判定：F5 demo 构建输出/
+  errors:1/Finished ✓、running… 状态 + GBK 输出实时上屏不崩溃 ✓、
+  kill 后 KILLED 摘要 + 进程存活 ✓。
+
+## focus-config 解析（2026-09-10，c7-config）
+
+对照 focus `src/config_parser.jai` 实现配置文件加载（v1 子集），新增
+`src/config.zig`：
+
+- **格式**：`[N]` 版本头、`[[settings]]` 的 `key: value` 行（含 `#` 行内
+  注释）、`[[keymap]]` 下 `[context]` 分组的 `Ctrl-Shift-A  action` 绑定行
+  （修饰键从左拆分，同 focus `split_from_left`；键名映射对齐
+  STRING_TO_CODE_MAP：ArrowUp/Escape/F1-F12/Enter/Tab/Plus/单字符等）。
+- **查找顺序**：exe 目录 `global.focus-config`/`focus-config` → CWD →
+  项目根 `focus-config`（后加载覆盖先加载；键位表按"新者优先"扫描，
+  对应 focus 的 first-match-wins）。
+- **生效**：用户绑定在 `focusKeymap` 中**先于**硬编码默认匹配——配置文件
+  可重绑全部 205 个命令；v1 接入的设置：`show_line_numbers`、
+  `draw_indent_guides`、`line_wrap_is_on_by_default`、`tab_size`（Tab 插入
+  与缩进线按配置生效）。未知动作/修饰键静默忽略（同 focus 容错）。
+- **验证**：解析单元测试（设置值、绑定数、修饰键/键码、非法行丢弃）；
+  端到端：`show_line_numbers:false` 启动即无行号 ✓；F2 绑
+  `toggle_fullscreen` 投递后窗口 1013×736 → 1440×900 ✓；F2 绑 `quit`
+  消息循环退出 ✓。`[[build commands]]` 段在 c8 接入（见上节）；
+  `[workspace]`、`[ignore]` 等段仍跳过（后续版本）。
+
+## 右窗格点击定位修复（2026-09-10，c6b-pane-hittest）
+
+分屏后右侧窗格点击时光标总落在行尾：`hitTest` 的列映射
+`target_x = x - gutter - pad + scroll_x` **漏减了窗格原点 `r.x`**——左窗格
+`r.x=0` 碰巧正确，右窗格被多算约半屏像素，列扫描总是越过整行而被钳到
+行尾。补上 `- r.x`（`inScrollbar`/`sbProximityT` 本就正确使用 `r.x`，仅
+此一处遗漏）。新增回归测试：右窗格文本起点点击 → 第 0 列；第 3 字符处
+点击 → 第 2-4 列。这是遗留 bug，c6 的独立编辑器模型让右窗格真正可用后
+才暴露。
+
+## 视口下沉到编辑器（2026-09-10，c6-editor-viewport）
+
+对照 focus 源码（`src/editors.jai`）确认的架构差异并修复分屏滚动串扰：
+
+- **focus 的模型**：`Editor` 自带 `Viewport`（滚动状态属于编辑器）；
+  `action_duplicate_editor` 为新窗格**创建独立 Editor**（复制光标与视口），
+  同一 buffer 两个编辑器。切换窗格零状态搬运。
+- **focusZ 原模型**：全局唯一视口 + `activatePane` 在 Pane 槽位间
+  save/restore 滚动行号——分屏后"滚右屏 → 点左屏滚动 → 点回右屏"时，
+  状态搬运与真实输入时序交错导致右屏显示左屏的滚动位置（点回后需再
+  滚动才恢复）。像素级仿真三次未复现，最终由 focus 源码对照定位。
+- **修复**：`EditorViewport`（scroll_line/x、tween 全套）下沉到
+  `Editor`；`activatePane` 只切换 buffer/editor 指针；`splitPane` 按
+  focus 语义创建独立编辑器（共享 `*Buffer`，`closeBuffer` 引用计数
+  保证最后一个引用者才释放）；`paintFullFrame` 逐窗格循环的滚动
+  save/restore 整段删除（视口随换入的编辑器自动正确）。
+- 验证：回归测试改走真实 `splitPane` 路径（独立编辑器、滚右屏 →
+  点左屏滚动 → 点回右屏，逐像素对照干净重绘）；`zig build test` /
+  `test-render` 全绿；真实键盘冒烟（Ctrl+Alt+X→Right 和弦分屏 +
+  方向键滚动）确认分屏与滚动独立。
+
+## 功能盘点 + 查找替换（2026-09-10，c5-replace）
+
+**对照 focus 的功能盘点**：205 个命令全部注册且可执行（15 个良性空操作：
+pane 5-10 超出 4 窗格网格、splitter 居中不适用 50/50 布局、构建终止等）；
+33 种语言关键字高亮（自 focus `src/langs` 生成）；28 套主题。剩余真缺口：
+查找替换（本次补上）、focus-config 键位/设置解析（现为硬编码 focus 默认）、
+可配置字体回退链、后台线程构建。
+
+**查找替换（Ctrl+H，本次新增）**：双栏覆盖层（Find/Replace，Tab 切换），
+回车替换当前匹配并跳到下一个（覆盖层保持打开便于连续替换），Alt+A 全部
+替换，Esc 关闭。每次替换是一条 undo；全部替换合并为单条 undo
+（`beginUndoGroup/endUndoGroup`）。替换走 `insertText`（选区替换），
+匹配高亮复用现有 find 机制。
+
+**渲染后端评估结论**：GDI+ 满帧实测 26-31ms（每条带 DrawImage 约
+0.5-1ms，CPU 光栅化、无批处理）——c4 的 BitBlt 位移路径只覆盖滚动帧，
+按键帧天花板仍在。建议迁移 **Direct2D + DirectWrite（D3D11 之上）**而非
+DX12：DWrite 直接解决字体回退（中文/emoji）并带来连字与精确 metrics；
+D2D 批量字形渲染预期整帧 <3ms；flip-model swapchain + waitable object
+可整体替换 WM_TIMER 帧泵。DX12 需自建字形光栅化/atlas/同步，工程量
+3-5 倍且像素回归基线全部重校，对文本编辑器无对应收益。
+
+## 分屏后滚轮作用于悬停窗格（2026-09-10，c4-hover-wheel）
+
+用户报告：拆分后的新编辑器上滚轮"不刷新、保持和左边一样，点击左边才刷新"。
+排查结论：滚轮处理器只滚动**活动**窗格——在新拆分的窗格上滚动时，如果它
+不是活动窗格，滚轮实际滚的是另一个窗格，悬停的窗格毫无视觉反应；点击
+触发全量重绘后才看起来"恢复"。渲染管线本身经两个新增像素级回归测试
+验证无误（双窗格、右侧活动、滚轮 tween + 定时器帧走真实 paint 分发，
+同缓冲与异缓冲两种布局均与干净重绘逐像素一致）。
+
+修复（对齐 focus 语义）：`WM_MOUSEWHEEL` 先把光标屏幕坐标换算为客户区
+坐标、`paneAt` 命中悬停窗格；若与活动窗格不同则 `activatePane` 切换
+（视口是活动窗格作用域的全局状态）并全量重绘，再执行滚动。滚动条拖拽
+与箭头键行为不变。
+
+## 平滑滚动丢帧修复（2026-09-10，c3-smooth-scroll）
+
+按住方向键时滚动丢帧的根因有三层，逐层修复（对齐 focus 的"复用上一帧 + 内容键控缓存"模型）：
+
+- **条带缓存被光标移动清空**：`afterEdit` 对纯光标移动也调 `invalidateStrips`，
+  而条带每帧只允许新建 8 条——按住方向键时缓存永远追不齐，每帧都直接
+  光栅化约 40 行（实测 miss=26/帧）。新增 `Buffer.edit_serial`（三个变更
+  方法自增）+ `Painter.last_edit_serial`：仅内容真变更时失效缓存。
+- **增量滚动路径从未生效**：`statusBarHeight = lineHeight×0.9` 是小数
+  （lineHeight≈26.23px），窗格高度永远带小数，而 `scrollStepPaint` 的
+  整数窗格守卫因此恒假——所有"scroll"帧其实都在整帧重绘（trace 里的
+  mode 是请求类型而非实际路径）。`textAreaHeight` 现向下取整对齐像素
+  网格，状态栏吸收亚像素余量。
+- **tween 帧改为位移复用（focus 式）**：新增 `scrollStepPaint` 快速路径——
+  自上次绘制以来仅滚动位置变化且位移为整像素时，后备缓冲自 `BitBlt`
+  平移，只重画新暴露的行带（行对齐）+ 顶部/底部跨边行 + 滚动条列。
+  tween 应用位置取整（`updateScrollTween` 四舍五入），保证相邻帧差恒为
+  整像素；折行模式保守回退到重组路径。配套：`drawStrip` 定位改 floor
+  （负 y 时 trunc 与整数位移不可交换）；行号槽填充关闭抗锯齿（位置固定
+  的覆盖层，AA 边缘无法随内容位移复用）；`paint()` 先按流逝时间推进
+  tween（WM_TIMER 是最低优先级消息，被输入洪泛合并后帧仍时间正确）。
+- 量化：按住下方向键 90 次采样，满帧平均 23-35ms → tween 帧 `panes=0`
+  （BitBlt 路径）；条带 miss 26/帧 → 0-6（新暴露行）。新增像素级回归
+  测试（位移帧 vs 干净重绘，双向、行号/折行场景），`zig build test`
+  （22）/ `test-render`（23）全绿；150 次连续下压压测存活。
+
+## 命令面板重实现 + 通知系统 + main.zig 拆分（2026-09-10，c2-module-split）
+
+- **palette.zig → `Palette` 结构体**：状态全部变字段（`App.palette` 实例），
+  自己的 wndProc 经 `GWLP_USERDATA` 恢复实例指针（与主窗口同一模式）；
+  每个宿主回调（`on_command`/`run_search`/`on_theme_preview`…）首参携带
+  `*App`，main 侧的 `ap()` 接线指针与包装结构体全部删除——面板仍是
+  focus 式独立无边框窗体（分层窗口 + 软阴影 + 实时过滤）。
+- **新增 notify.zig（通知）**：focus 式瞬时通知——独立分层弹出窗，
+  编辑器底部居中、最多 3 条堆叠，停留 2.5s 后 0.35s 淡出，10ms 定时器驱动；
+  已接入保存（`Saved <文件名>`）、主题提交（`Theme: <名>`）、构建完成
+  （`<面板名>: N errors`）三类事件，`MA_NOACTIVATE` 保证不抢焦点。
+- **main.zig 按 focus 模块结构拆分**（4925 → 1965 行）：
+  `editor_manager.zig`（缓冲区/会话/剪贴板，对应 editors.jai）、
+  `paint.zig`（后备缓冲/窗格绘制/条带缓存，对应 draw.jai）、
+  `keymap.zig`（默认键表 + 命令分发）、`search.zig`（finder/工作区搜索）、
+  `overlay.zig`（go-to-line/find 覆盖层）、`theme_manager.zig`、
+  `build_panel.zig`、`viewport.zig`、`app.zig`。各模块经别名引用兄弟
+  函数，调用点保持不变；`BUILD_STAMP`/`WM_APP_LOAD_DONE` 移入 app.zig。
+- 验证：`zig build` / `zig build test`（22）/ `zig build test-render`（22）
+  全绿；PostMessage 冒烟（`tools/smoke_theme.ps1`）确认面板输入过滤→
+  主题提交→通知窗显示（`FocusedNotify visible=True`）→重启后主题恢复。
+
+## 全局状态重组（2026-09-10，c1-app-state）
+
+参考 focus（Jai）的分层状态设计，把 main.zig 里约 102 个 `g_*` 全局变量收进
+类型化结构体，改为指针传递：
+
+- `src/app.zig` — `App` 根结构体，按集群分组持有全部状态：
+  `Editor_Manager`（缓冲区/编辑器并行列表 + 关闭/光标历史）、`Viewport`
+  （像素滚动 tween + 滚动条淡入淡出状态机）、`PaneLayout`、`WindowChrome`、
+  `OverlayState`、`SearchState`、`BuildPanel`、`Painter`（后备缓冲 + 增量重绘
+  记账）、`ThemeManager`、`AsyncLoader`。app.zig 本身零全局。
+- `src/viewport.zig` — 滚动/滚动条/窗格几何/文本度量子系统（35 个函数，
+  focus 的 editors.jai Viewport + draw.jai scrollbar 对应物），main.zig 通过
+  别名绑定保持调用点不变。
+- 去全局化：`main()` 在栈上持有唯一 `App` 实例；`wndProc` 通过
+  `GWLP_USERDATA`（WM_NCCREATE 存入 lpParam）恢复指针；所有有状态函数签名
+  首参为 `a: *App`；palette 回调经 `palette.app` 接线指针取回；测试各自构造
+  本地 `App` 实例。main.zig 仅剩 `gpa` 分配器单例。
+- 分配器统一：搜索缓存/主题列表/构建输出等原先借道 `editor.allocator`
+  （生命周期与活动缓冲区耦合，存在跨分配器 free 风险），现统一走
+  `App.allocator`（main 的 GPA）。
+- 顺带修复：Debug 构建下 `LoadImageW` 共享图标句柄非 8 对齐导致的安全检查
+  panic（Debug 跳过图标，ReleaseFast 不受影响）；删除死变量
+  `g_last_jump_from`。
+- 验证：`zig build` / `zig build test`（22 项）/ `zig build test-render` 全绿；
+  `tools/smoke_theme.ps1` 以 PostMessage 驱动完整主题提交流程（面板 → 输入
+  过滤 → 回车 → 主题列表 → 提交），配合像素采样确认重启后主题恢复。
+
+## 平滑滚动残影修复（2026-09-07，b5-scroll-repaint）
+
+- 原因：增量滚动搬移旧帧后，暴露区域只清行号背景，透明文字叠在旧正文上；逐帧取整滚动距离还会累积位置偏差。滚动条局部补画也遗漏了其下方的选区和当前行背景。
+- 修复：保留 0.1 秒平滑动画、文字条带缓存和双缓冲，每个滚动/滚动条淡出帧从干净背景重绘活动窗格；窗格边界落在非整数像素时回退完整重绘。背景覆盖关闭抗锯齿，裁剪边界按 [GDI+ 像素中心规则](https://learn.microsoft.com/en-us/windows/win32/api/gdiplusenums/ne-gdiplusenums-pixeloffsetmode) 对齐，避免窗格边缘残留。
+- 验证：`zig build test`（22 项）和 `zig build test-render`（11 项）。绘制回归直接调用 GDI+ 离屏绘制，对单窗格、左右/上下分屏、折行、奇偶窗口尺寸进行 132 组逐像素比较，覆盖连续小数位移、反向滚动、重复滚动条绘制和消失后的背景恢复。旧代码的 11 个初始位置全部失败，修复后全部一致。
+- Debug 模式的两组测试同样通过；测试发现的后备位图旧句柄 `@alignCast` 崩溃已修正，按 `SelectObject` 的不透明 `HGDIOBJ` 类型保存。
+- 构建：`zig build` 默认 ReleaseFast，产物为 `zig-out/bin/focusZ.exe`。本次同时更新项目根目录 `focusZ.exe`，标题版本为 `b5-scroll-repaint`。尚未进行真实鼠标操作的人工观感验收。
+
+**目标**: 照 focus 原路——手写 Win32 窗口 + GDI+ 渲染 + 自建缓冲区，
+追求低输入延迟，不依赖任何编辑器框架。
+
+## 当前状态 (M7)
+
+- [x] M0 全部：窗口、GDI+ 渲染、文本显示、滚动
+- [x] Gap buffer 文本缓冲区（增量行索引，单元测试覆盖）
+- [x] 编辑核心：插入/删除/回车、UTF-8 字符边界、光标移动（方向键/Home/End）
+- [x] 选区：Shift+方向键、鼠标点击/拖动、Ctrl+A
+- [x] Undo/Redo（Ctrl+Z / Ctrl+Y，命令栈）
+- [x] 文件加载（命令行参数）+ Ctrl+S 保存（Win32 CreateFileW/ReadFile/WriteFile）
+- [x] 渲染：行号、当前行高亮、选区高亮、闪烁光标（hit test 定位）
+- [x] 脏标记（标题栏 *）
+- [x] 鼠标滚轮滚动
+- [x] 压力测试通过（30 字符输入/退格/回车/撤销/重做/全选删除）
+- [x] 双缓冲渲染（内存位图 + BitBlt），拦截 WM_ERASEBKGND——点击/编辑零闪烁（24 帧连拍验证）
+- [x] FiraCode 字体（focus 默认字体，@embedFile 嵌入 exe）+ PrivateFontCollection 加载
+- [x] 灰度抗锯齿（AntiAliasGridFit，接近 focus 的 FreeType 灰度渲染，深色背景无 ClearType 彩边）
+- [x] GenericTypographic 布局（去内部 leading，字距紧凑）
+- [x] 行高从字体真实 metrics 计算：(ascent+descent)/em × 14pt × dpi/72 × 120%（focus 的默认设置，实测 26.23px @96dpi），文本/高亮/光标/hit-test 全部统一——修复了"当前行高亮盖住上一行文字"的错位 bug
+- [x] DPI 感知（SetProcessDPIAware + 布局按 dpi/96 缩放）——修复 200% 高分屏上画面被系统位图拉伸变糊的问题（focus 清晰感的另一半来源）
+- [x] 测量上下文与绘制上下文分离——hitTest 不再用已失效的每帧内存 DC，点击定位精确到字符（中点规则）
+- [x] 光标输入后强制显示 500ms（focus 式行为）——修复"方向键移动后光标消失"（闪烁相位吞掉重绘）
+- [x] 滚轮 delta 用 @bitCast 而非 @intCast 转 i16——修复向下滚动时无符号 0xFF88 转有符号溢出 panic 导致程序退出
+- [x] 字体改 UnitPixel + 物理像素尺寸（14pt×dpi/72）——绘制（96dpi 内存 DC）与测量（192dpi 窗口 DC）的 DPI 不再影响字体物理大小
+- [x] measure context 初始化提前到 win.show() 之前——修复首次渲染行号测量为空导致"点击后行号左移"（前后截图 diff=0 验证）
+
+## M2 命令面板
+
+- [x] 命令注册表（src/commands.zig）：命令 id/名称/快捷键 + 大小写不敏感子序列模糊匹配（单元测试）
+- [x] 命令面板（Alt+X，focus 默认键位）：底部输入条 + 过滤列表 + 上下选择 + 回车执行 + Esc 取消
+- [x] Go to line（Ctrl+G）：输入行号跳转（光标居中滚动）
+- [x] 命令面板里执行全部命令：Save/Go to line/Undo/Redo/Select all
+- [x] Alt 组合键经 WM_SYSKEYDOWN 路由（Alt+字母是系统键，不走 WM_KEYDOWN）
+- [x] StringFormat 克隆 + MeasureTrailingSpaces——修复 GDI+ 默认忽略尾随空白导致光标在空格/tab 后测量宽度缺失（实测空格前后光标 x 差 21-22px = 一个空格宽）
+- [x] Tab stops 每 4em 对齐（tab_size=4，与 focus 一致）
+
+## M3 语法高亮 + 主题 + 查找
+
+- [x] theme.zig：.focus-theme 解析器（RGBA→ARGB 字节序转换，单元测试），内置默认暗色主题
+- [x] 命令行 `--theme <path>` 加载任意 focus 主题（实测 nord：背景 46,52,64 精确匹配）
+- [x] 主题切换面板：focus 的 28 套 `.focus-theme` 原样复制到 `themes/`，命令面板 `choose_theme` 列出并即时应用（实测 28 套全部解析成功，nord bg=2E3440）；搜索顺序 `themes` → `../themes` → `../../themes` → `config/themes`…，两条路径都命中：根目录 exe 与 `zig-out/bin` exe 各 28 套。修复 `configFilePath` 用 `std.fs.path.resolve` 归一化——`listFilesRecursive` 给根加 `\\?\` 前缀后 `..` 不再被系统解析，旧的 `join` 版本任何带 `..` 的候选目录都永远返回空
+- [x] highlight.zig：行级 tokenizer，15 种 Token_Kind 对齐 focus 的 Token_Type（normal/identifier/keyword/type/value/modifier/attribute/function/punctuation/operation/string/char_literal/number/comment/multiline_comment），Zig+C 关键字表 + TYPE/VALUE/MODIFIER 共享表 + 大写类型启发式 + 左括号前的函数名 + 块注释/字符字面量/@builtin 与 #directive，单元测试
+- [x] theme.zig 补齐 code_* 键映射（code_type/value/modifier/attribute/function/punctuation/operation/char_literal/identifier/multiline_comment，background1 → overlay_bg），默认值取 focus `config/default.focus-config`；渲染器每个 TokenKind 一把 GDI+ 画刷
+- [x] 渲染按 token 颜色分段绘制（nord 实测：关键字 81A1C1、类型 8FBCBB、函数 88C0D0、数字 D699B5、注释 EBCB8B）
+- [x] **主题实时预览**：主题列表里每移动一格（↑↓/翻页/鼠标点击/输入过滤）立刻把该主题应用到编辑器；Esc/失焦还原打开前的主题，回车保留。新增 `palette.on_theme_preview` / `on_theme_cancel` 回调 + `theme_committing` 标志；`tools/themepreview.ps1` 用 PrintWindow 采样实测：打开=FFFFFF(basic-light)、↓=303446(catppuccin-frappe)、↓=EFF1F5(catppuccin-latte)、↑ 回 303446、输入 nord=1D2129、Esc 回 0D0D0D、回车提交 nord ✓
+- [x] 修掉 `makeResources` 的重复调用泄漏：每次换主题/字号都新建字体+格式+字体集合+约 18 把画刷却从不释放（实时预览会按每次按键触发），现在先 `releaseResources()` 再重建；面板背景改为跟随主题（浅色主题不再黑底深字）
+- [x] 查找：Ctrl+F overlay 输入、回车跳到下一个匹配并选中、F3 推进（循环回绕）、全文件匹配高亮（search_result 色）
+
+## M4 多文件 + finder
+
+- [x] 多 buffer 架构：buffer/editor/路径/滚动位置 并行数组 + 活动指针（切换即重指，现有代码零改动）
+- [x] 文件打开：Ctrl+P 模糊 finder（Win32 FindFirstFileW 递归枚举 cwd，跳过 .git/zig-out 等，子序列匹配，上下选择回车打开）
+- [x] Buffer 切换：Ctrl+PageUp/PageDown、Ctrl+Tab（focus 键位），各 buffer 独立光标/滚动/脏标记
+- [x] 重复打开已打开的文件 → 激活现有 buffer
+- [x] 修复：递归枚举的所有权转移（appendSlice 复制指针后只 free 数组壳）、loadFile 分配长度匹配（realloc 收缩）
+
+## M5 工程化收尾
+
+- [x] 状态栏：左 Ln/Col，右 文件名 + 脏标记 + [modified on disk] + 总行数（focus 的 status_bar_show_line_col）
+- [x] 关闭 buffer：Ctrl+W（focus 的 close_editor），关闭后激活相邻 buffer，全关时新建空 untitled
+- [x] 异步大文件加载：>512KB 走后台线程（std.Thread + page_allocator），WM_APP 消息回主线程激活——UI 不卡
+- [x] 文件修改检测：WM_TIMER 每秒比较 mtime（GetFileAttributesExW），外部修改 → 状态栏提示；保存后记录新 mtime
+
+## 构建
+
+```
+zig build          # Debug 构建 -> zig-out/bin/focusZ.exe
+zig build run      # 构建并运行
+```
+
+## Zig 0.16.0 踩坑记录（迁移笔记）
+
+focus 原项目是 Jai 语言。本仓库是 Zig 0.16.0 重写。0.16 相比 0.13/0.14 的破坏性变更：
+
+| 变更 | 旧写法 | 0.16 写法 |
+|---|---|---|
+| 链接库 | `exe.linkSystemLibrary("gdi32")` | `exe.root_module.linkSystemLibrary("gdi32", .{})` |
+| libc | `exe.linkLibC()` | `exe.root_module.link_libc = true` |
+| usingnamespace | `pub usingnamespace @cImport(...)` | 直接 `pub const w = @cImport(...)` |
+| 宽字符串字面量 | `L"str"` | 已移除，用 `std.unicode.utf8ToUtf16Le` |
+| GPA | `std.heap.GeneralPurposeAllocator` | `std.heap.DebugAllocator` |
+| ArrayList | managed 有 `.init(gpa)` | unmanaged `Aligned`：`.initCapacity(gpa, n)`，方法显式传 allocator |
+| argsAlloc | `std.process.argsAlloc` | 移除（Io 接口） |
+| std.fs.cwd | `std.fs.cwd()` | 移除（Io 接口） |
+| utf8ToUtf16Le | 写 null 终止符 | **不写**，需手动清零 + 设终止符 |
+| WINAPI callconv | `callconv(w.WINAPI)` | `callconv(.winapi)` |
+| IDC_ARROW 等宏 | `w.IDC_ARROW` | mingw token-paste 宏翻译失败，用 `@ptrFromInt(32512)` |
+| gdiplus.h | 直接 include | 需先 `@cInclude("propidl.h")`（PROPID 依赖） |
+| GpXxx handle | `void* GpGraphics` | mingw 是 opaque `typedef void GpGraphics` → Zig 用 `?*gdip.GpGraphics` |
+
+## 架构映射（focus -> 本项目）
+
+| focus (Jai) | 本项目 (Zig) |
+|---|---|
+| `first.jai` | `src/main.zig` |
+| `src/draw.jai` + `modules/Simp` | `src/render.zig` (GDI+ flat API) |
+| `modules/Window_Creation` + `modules/Input` | `src/win32.zig` + wndProc |
+| `src/buffer.jai` | M1 待做（gap buffer / piece table） |
+| `src/history.jai` | M1 待做（undo/redo 命令栈） |
+| `src/langs/*.jai` | ✅ `highlight.zig`（共享 C/Zig 风格 tokenizer，15 种 Token_Kind，未按语言细分） |
+| `config/*.focus-theme` | ✅ `themes/`（focus 的 28 套主题原样复制，命令面板 choose_theme 切换） |
+
+## 里程碑路线
+
+- **M0** ✅ 窗口 + GDI+ 渲染 + 文本显示 + 滚动
+- **M1** ✅ 编辑核心：gap buffer、光标/选区、undo/redo、文件读写（Win32 直绑）
+- **M2** ✅ 命令注册表 + 命令面板（Alt+X）+ go-to-line（Ctrl+G）
+- **M3** ✅ 语法高亮（tokenizer）+ 主题系统（--theme / choose_theme 面板）+ 查找（Ctrl+F/F3）
+- **M4** ✅ 多 buffer + Ctrl+P finder + 切换（Ctrl+PageUp/Down、Ctrl+Tab）
+- **M5** 异步 IO + 文件监听 + 大文件性能（piece table）
+
+## M6 收官五项
+
+- [x] 10 万行优化：行索引改为「行长数组(u32) + 块和（每 256 行一块）」——打字（不动换行）O(1)（实测 199µs/op → 9µs/op，约 22 倍）；换行类编辑才有尾部搬移 + 块和重建；`--bench` 基准模式量化（100K 行加载 33ms、同点打字 9µs/op、随机插入 ~2ms/op[受 4.8MB gap 搬移支配]、byteToLineCol ~1µs）
+- [x] 关闭未保存确认：Ctrl+W 遇 dirty 弹 "Close anyway? (Y/N)"，Y 关闭/N 取消/Enter 默认取消（防误触）；修复 Ctrl+W 自身的控制码回声（WM_CHAR 0x17）瞬间取消 overlay 的 bug
+- [x] 非 BMP 字符：WM_CHAR 代理对合并（高代理缓存 + 低代理合成 UTF-8 4 字节，孤代理丢弃，BMP 中断复位）——src/wchar.zig 纯函数 + 4 个单元测试
+- [x] 文件编码检测：UTF-8 BOM 剥离 / UTF-16LE+BE BOM 转码 / UTF-8 校验 / 无效回退系统代码页（GBK）——实测 GBK 你好 → 保存为 UTF-8 E4BDA0E5A5BD，UTF-16LE BOM 文件 → 纯 UTF-8；保存统一写 UTF-8
+- [x] 水平滚动：光标水平跟随（超出视口自动滚动）、Shift+滚轮、侧倾滚轮（WM_MOUSEHWHEEL）、行号槽固定不动——实测 400 字符行 End 后光标在右缘、行首滚出左侧
+
+## M7 交互四项
+
+- [x] 双击选中单词：CS_DBLCLKS + WM_LBUTTONDBLCLK，[A-Za-z0-9_] 词边界扩展选中（实测：双击 world → 输 X → "hello X"）
+- [x] 命令面板独立窗体（palette.zig，仿 focus 的浮动 commands 窗口）：自有 HWND/wndProc/双缓冲 GDI+ 绘制，位于主窗标题栏下方居中；Alt+X 命令 / Ctrl+P 文件 / Ctrl+Shift+F 检索三模式共用；失焦自动关闭、提交后焦点归还主窗（实测：Alt+X → "close" → 回车 → Close editor 执行）
+- [x] 工作区检索（对齐 focus finder 模型）：**实时搜索**（每次击键即时重跑，无需回车执行）；**智能大小写**（needle 含大写才敏感，Alt-C 手动切换，对齐 search_is_case_sensitive_when_uppercase_present）；**整词匹配**（Alt-W 切换，词边界检查）；**工作区内存快照**（打开时一次性预载全部文本文件——跳过二进制扩展名/含 NUL/大于 512KB/总量 64MB 上限，关闭时释放，对应 focus 的预载 buffer 模型）；结果列表 file:line:text、上限 256 行、**滚动窗口 + 翻页（PageUp/PageDown）+ 回绕上下键**；状态栏显示结果数/匹配总数/Aa/W 开关状态（实测：输入 fib 即出结果、单回车跳转打开 README.md；两次开/关 + 自然退出零内存错误）
+- [x] 异形窗体：WS_POPUP 无边框 + 自绘标题栏（标题文字 + _ / □ / X 按钮）+ 圆角区域（CreateRoundRectRgn，最大化时取消）+ WM_NCHITTEST 拖拽/八向边缘缩放 + 双击标题栏最大化 + WM_GETMINMAXINFO 最小尺寸（实测：点击自绘 X 按钮 → 进程退出）
+- [x] 无白边：去掉 WS_THICKFRAME（系统给 popup 画的 1px 浅色描边正是"白边"来源），边缘缩放仍经 WM_NCHITTEST 的模态尺寸循环生效
+- [x] 命令面板光标对齐：光标改为与文本 origin 平齐、整行高（原先 y=pad+2.0 使光标落在字形下方）
+- [x] 命令面板"输入没有内容"：itemCount() 用空切片调用导致 filteredCommands 早退返回 0 → 面板被裁成 ~72px 单行条、列表全被裁掉；拆分计数（不封顶）/收集（封顶）两函数后窗口恢复 1440x597（实测 paint 诊断确认），另加 SW_SHOWNOACTIVATE+UpdateWindow 显示保险、去掉 palette 的 WS_BORDER
+- [x] 顺带修复 M6 遗留 bug：块和快路径 u32 下溢（选词替换删除触发 panic）；onSearchPick 漏 afterEdit 导致标题不刷新
+
+## M8 补齐批次（按差距清单顺序）
+
+- [x] 剪贴板：Ctrl-C/X/V（CF_UNICODETEXT，Win32 OpenClipboard/SetClipboardData/GetClipboardData）；无选区时复制/剪切整行（focus 语义）；实测粘贴两份 "    X\n" ✓
+- [x] 自动缩进：回车继承当前行前导空白（光标在缩进区内只缩进到光标处）；实测 "    base" 回车后输入继承 4 空格 ✓
+- [x] 块状光标（focus 默认 cursor_as_block）：覆盖字符单元 + 反色重绘字符，行尾用默认宽度；闪烁周期对齐 focus（5s 全周期，输入后 1s 强制可见）
+- [x] 行操作命令组：Alt-D/Ctrl-Shift-D 复制行（IME 会吞 Ctrl-Shift-D 的机器用 Alt-D）、Alt-↑/↓ 移动行、Ctrl-J 合并行、Ctrl-]/[ 缩进/反缩进（4 空格单位，tab 吃满单位）、Ctrl-/ 注释切换（// ，全注释才移除）、Ctrl-L 选行、Ctrl-Delete/Backspace 删到行尾/行首、Ctrl-U 大小写循环（lower→UPPER→Title）、Ctrl-Enter 下方建行不破坏当前行；实测复制+注释+缩进 E2E ✓
+- [x] 构建系统（build.zig）：解析 focus 格式 [[build commands]]（build_command/build_working_dir，无配置默认 zig build）、cmd.exe 执行 + 输出重定向临时文件、等待期间消息泵保持 UI 响应、底部构建面板（F8 开关，标题行含错误计数，error 行高亮）、F4/Shift-F4 错误跳转（解析 file:line:col 与 MSVC file(line,col) 风格）；实测 F5 构建后 F4 跳转 main.zig:171 ✓
+
+## M8.2 检索包含当前编辑文件
+
+- [x] 检索快照改为 focus 模型：已打开 buffer 用**内存内容**（未保存修改可见、行号与所见一致），未打开文件才读盘；打开文件即使不在 cwd 枚举范围内也进快照；实测只存在于内存的词（未保存）检索命中并跳回同一 buffer（脏标记保留）✓
+
+## M9 五连：多光标/分屏/折行/语言/会话
+
+- [x] 多光标：cursor/anchor 为主光标 + extra_cursors 列表；编辑按位置降序应用到全部光标后合并去重；Ctrl-D 选词/加下一个出现处（从最远选区续搜、回绕、跳过已选）、Ctrl-Shift-↑/↓ 上下加光标、Alt-Shift-I 行尾加光标、Esc 收拢；渲染全部选区+块光标、状态栏显示 +N cursors；实测三个 "foo" 三次 Ctrl-D 一次输入同时替换 ✓
+- [x] 分屏：pane 网格（最多 4，1/两列/两行/2x2），Ctrl-Alt-→/↓ 拆分、Ctrl-Alt-Shift-方向切换、Ctrl-Shift-W 关 pane、点击激活；每 pane 独立 editor/buffer/滚动、活动 pane 描边（paint 期间临时交换全局指针逐 pane 绘制）；实测拆分→导航→关闭全流程存活 ✓
+- [x] 折行（Alt-Z 切换）：贪心字节段换行（平均字宽估算+UTF-8 边界对齐）、段级渲染（行号仅首段、当前行/选区/查找/token 按段裁剪）、hitTest 段内定位、光标段行计算；实测 300 字符长行换行开关+导航+编辑落盘正确 ✓
+- [x] 33 种语言（从 focus langs 机械提取 KEYWORDS 生成 langs_data.zig）+ 扩展名检测 + 每语言行注释符（#/--//::）+ 单元测试；activateBuffer/openFile 按路径切换语言
+- [x] 会话：退出（WM_DESTROY）保存打开文件列表+激活项到 focused.session，无参数启动恢复（含未动占位 buffer 移除——修复了 closeBuffer 关错 buffer 的坑）；实测 sess_a.txt 退出→重启标题恢复 ✓
+
+## M9.3 窗口边缘视觉改进（参考 focus）
+
+- [x] 边缘无区分的根因：手写 SetWindowRgn 圆角**杀掉了 DWM 阴影**，且无任何描边——深色窗口浮在深色桌面上无边界
+- [x] 重做为现代 borderless-with-shadow 方案：恢复 WS_THICKFRAME（阴影+贴边分屏）+ **WM_NCCALCSIZE 返回 0**（系统边框不可见=无白边，最大化时回缩补偿）+ **DwmSetWindowAttribute 圆角**（Win11，替代 region）+ 自绘 **1px 半透明灰描边**（theme.window_border=0x50888888，四边像素实测 R≈44-53 vs 背景 13 ✓）
+- [x] 功能回归：双击标题最大化/还原 ✓、最大化下输入存活 ✓、自绘关闭按钮退出 ✓、构建+18 测试 ✓
+
+0
+
+- [x] 滚轮"没有响应"根因：高分辨率滚轮/触摸板发送 **<120 的 delta**，被 @divTrunc(delta,120) 归零——改为**累积余数**（每 40 单位滚 1 行 = 每格 3 行，fractional delta 正确累进）；实测 30×(-8) 高精度滚动存活 ✓
+- [x] 闪退：四种组合复现（干净+真实输入 / crafted 会话 / 残留绝对路径会话+main.zig / posted 消息）全部存活——清理了 bin 里残留的 focused.session（会话恢复路径污染源）；若仍复现需用户侧具体栈信息
+- [x] 标题栏按钮 **hover 反馈**（此前功能缺失）：WM_MOUSEMOVE 检测按钮热区 + TrackMouseEvent(WM_MOUSELEAVE) 清除 + 重绘高亮——普通按钮半透明白底、**关闭按钮红色调**（0x50CC4444）；像素实测 hover 时关闭区红色偏差 40.7 vs 空闲 0 ✓
+
+## M10.3 最大化/滚动条/平滑滚动（参考 focus）
+
+- [x] **最大化盖任务栏修复**：WS_CAPTION（系统按工作区最大化）+ WM_NCCALCSIZE 最大化时按 frame 回缩；实测 client=(0,0,2880,1704) == 工作区，任务栏 96px 完全可见（此前 WS_POPUP 无标题最大化覆盖任务栏）
+- [x] **滚动条按 focus 重做**（draw.jai draw_scrollbar）：
+  - 颜色修正：内置主题曾把 focus 的 RRGGBBAA 转错成黄色（0x19CCCC33），改为 focus 默认 teal：scrollbar 33CCCC19 / hover 33CCCC4C / background 10191F4C → ARGB 0x1933CCCC / 0x4C33CCCC / 0x4C10191F；thumb 用 hover 色（focus 即如此）
+  - 宽度 = floor(1.5*char_advance)（focus floor(1.5*char_size)）；thumb 高 = area*(area/content)，最小 5px、缩 1px、圆角、像素级对位滚动目标
+  - **淡入淡出**（focus min/max_opacity + fade_in_sensitivity=10 chars + fade_out_delay=1s）：透明度 = max(光标接近度, 滚动后保留 1s 的淡出动画，拖拽=1)；事件驱动消息循环用 50ms 定时器（WM_TIMER id=2，结束后 KillTimer）驱动 hold→fade 逐帧绘制
+  - **抓取语义**：按在 thumb 上=带 grab 偏移拖动；点在轨道=跳转使 thumb 居中（focus scrollbar_grab_point）
+  - 实测：滚动后 +150/+650ms thumb 可见（teal 30%），+1750ms 淡出；光标近至 32px 时拇指 83% 透明度浮现 ✓
+- [x] **平滑滚动全链路**（focus viewport.scroll_y tween，0.1s linear，retarget 从当前 applied 值）：
+  - 滚轮整格（120）走 tween；高分辨率 delta<120 直接设置 target（focus smooth_scroll = delta%120 语义）
+  - **PgUp/PgDn 改为 focus 语义**：光标按页移动 + 视口 tween 跟随（保持相对行），消除了"光标追随把视口拽回 0"的对抗；实测 TWEEN 120→1363 不再被拉回
+  - 光标跟随（ensureCursorVisible）走 tween；clampScroll 仅实际越界时 snap（不再无条件取消 tween）
+  - 实测 tween 轨迹 3.0→63.7→101.3→120px 亚行滑行 ✓
+- [x] 稳定性：定时器/淡出生命周期正确（空闲 80s CPU=0、GDI 恒定 23/21、无自旋无闪退）；zig build + zig build test（22 tests）通过
+
+## M9.2 悬空指针闪退（架构级修复）
+
+- [x] 根因：g_buffer/g_editor 是指向 ArrayList 内部存储的裸指针——append 触发 realloc 或 closeBuffer 的 orderedRemove 移位后指针悬空，下一次按键（移动逻辑）访问已释放内存即闪退。两个用户报告的场景（bin 直接运行+下箭头 / 检索跳转+方向键）都是这条链
+- [x] 修复：buffer/editor 改为**堆上独立分配**（ArrayList 存指针），对象地址在数组增长/删除间恒稳；生命周期位点（init/openFile/异步加载/closeBuffer/会话恢复/defer 清理/paint pane 循环）全部改造
+- [x] 实测：bin 直接运行+下箭头×5 ✓、检索跳转+方向键组合（↓×6 ↑×3 End Home）✓、完整回归（跳转→输入→保存→palette 关闭→输入→方向键）存活无错误 ✓
+
+## M9.1 跳转后编辑区无响应
+
+- [x] 两处根因修复：
+  1. **焦点加固**：palette 隐藏可能把线程焦点留在 NULL（全部输入死掉）——close 后若焦点为空/仍指向隐藏面板，SetForegroundWindow + SetFocus 双重归还主窗；onSearchPick 跳转后同样双恢复
+  2. **pane 索引崩溃**：搜索跳转打开文件（buffer idx=1）后关闭该 buffer，pane 的 editor_idx 修正条件漏了"正好指向被删 editor"的情况 → 下一次 paint 越界 panic（进程退出）。修正：指向被删项的 pane 钳到新范围 + paint 端防御性 clamp
+- [x] 回归：跳转→输入→保存→palette 关闭→再输入，全程存活无错误 ✓
+
+## M8.3 直接运行 exe 时检索无结果
+
+- [x] 根因：双击运行时 cwd = exe 所在目录（zig-out\bin，仅二进制文件）→ 枚举为空。修复：检索根 = 当前文件目录（若有）否则 cwd，然后**向上找项目根**（含 .git/build.zig/focus-config/package.json 等标记的目录，最多到盘根；无标记则用原目录）；实测 cwd=bin 直接运行 → 检出 25 文件/21 可搜 → "main" 命中跳转 ✓
+
+## M8.1 点击回归修复
+
+- [x] hitTest 丢失的 titleBarH 偏移在 M8 批量替换中被回退（点击 y 含标题栏 64px ≈ 一行多）——恢复偏移 + 构建面板区域点击钳制到文本区末行；实测第二行 "world" 双击替换精确命中 ✓
+
+## 已知限制（M8 后）
+
+- 文件修改检测只提示不重载/对比（避免覆盖未保存编辑）
+- 保存统一 UTF-8（原 GBK 文件保存后变 UTF-8）
+- 随机位置大文件插入仍受 gap 搬移支配（~2ms/op @4.8MB；真 piece table 可进一步消除）
+- 标题栏按钮无悬停高亮；palette 列表不支持鼠标点击选择（纯键盘）
+- 检索为 ASCII 大小写不敏感（非 ASCII 按字节精确匹配）
+- 构建命令同步执行（等待期间泵消息，UI 半响应）；Ctrl-Shift-D 在带 IME 的系统被系统吞掉，用 Alt-D
+- 行操作的 undo 按单条编辑记录（focus 会分组）；多光标/分屏/折行/项目会话仍未做
+
+## 已知 GDI+ 平台细节
+
+- GDI+ 只有 C++ 类接口和 flat C API；本项目只用 flat API（`Gdip*` 前缀）
+- ClearType 抗锯齿已启用（TextRenderingHintClearTypeGridFit）
+- 颜色格式：GDI+ ARGB 是 0xAARRGGBB（与 focus 主题的 RGB 值兼容，加 0xFF alpha 前缀即可）

@@ -1,0 +1,470 @@
+// Viewport & layout metrics — the focus editors.jai Viewport model plus the
+// draw.jai scrollbar machinery: pixel scroll with a 0.1s chase tween,
+// proximity/hold/fade scrollbar opacity, pane rectangles and text metrics.
+// All state lives in App (app.zig); every entry point threads `a: *App`.
+const std = @import("std");
+const win32 = @import("win32.zig");
+const render = @import("render.zig");
+const app_mod = @import("app.zig");
+
+const App = app_mod.App;
+const Pane = app_mod.Pane;
+const w = win32.w;
+
+pub const PaneRect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+pub fn scrollbarWidth(a: *App) f32 {
+    // focus: floor(1.5 * char_size) * scrollbar_width_scale (scale = 1.0)
+    if (a.viewport.char_advance <= 0) return 10.0 * a.renderer.dpi_scale;
+    return @max(10.0, @floor(1.5 * a.viewport.char_advance));
+}
+
+/// Is a client point inside the active pane's scrollbar?
+pub fn inScrollbar(a: *App, x: i32, y: i32) bool {
+    const r = paneRect(a, a.layout.active_pane);
+    const fx = @as(f32, @floatFromInt(x));
+    const fy = @as(f32, @floatFromInt(y));
+    return fx >= r.x + r.w - scrollbarWidth(
+        a,
+    ) and fx < r.x + r.w and
+        fy >= r.y and fy < r.y + r.h;
+}
+
+/// focus fade_in: t = clamp((char_size * sensitivity - dist) / (char_size *
+/// sensitivity), 0, 1) where dist is the distance from the cursor to the
+/// scrollbar AREA rect (max of x/y distances).
+pub fn sbProximityT(a: *App) f32 {
+    if (a.window.hwnd == null) return 0.0;
+    var pt: w.POINT = undefined;
+    if (w.GetCursorPos(&pt) == 0) return 0.0;
+    _ = w.ScreenToClient(a.window.hwnd, &pt);
+    const r = paneRect(a, a.layout.active_pane);
+    const sbw = scrollbarWidth(
+        a,
+    );
+    const ax = r.x + r.w - sbw;
+    const cx = @as(f32, @floatFromInt(pt.x));
+    const cy = @as(f32, @floatFromInt(pt.y));
+    const dist_x = @max(@abs(cx - (ax + sbw / 2.0)) - sbw / 2.0, 0.0);
+    const dist_y = @max(@abs(cy - (r.y + r.h / 2.0)) - r.h / 2.0, 0.0);
+    const dist = @max(dist_x, dist_y);
+    // focus: char_size * scrollbar_fade_in_sensitivity (10.0 by default)
+    const char = if (a.viewport.char_advance > 0) a.viewport.char_advance else 10.0 * a.renderer.dpi_scale;
+    const threshold = char * 10.0;
+    if (threshold <= 0) return 0.0;
+    return @min(@max((threshold - dist) / threshold, 0.0), 1.0);
+}
+
+/// focus: opacity = max(proximity, fadeout_animation) (1.0 while dragging).
+/// The fade-out keeps the scrollbar fully visible for 1s after the last
+/// scroll (scrollbar_fade_out_delay_seconds), then animates to 0.
+pub fn sbOpacity(a: *App) f32 {
+    if (a.viewport.sb_dragging) return 1.0;
+    const now = qpcNow();
+    const freq = qpcFreqCached(
+        a,
+    );
+    const tim = 0.30; // focus animates the fade over ~0.1s; 0.3 reads better at 200% DPI
+    if (a.viewport.sb_fade_active) {
+        const elapsed = @as(f32, @floatFromInt(now -| a.viewport.sb_fade_start)) / @as(f32, @floatFromInt(freq));
+        const t = @min(1.0, elapsed / tim);
+        a.viewport.sb_needs_repaint = t < 1.0;
+        if (t >= 1.0) {
+            a.viewport.sb_fade_active = false;
+            a.viewport.sb_hold_until = 0; // don't restart the fade next frame
+        }
+        const prox = sbProximityT(
+            a,
+        );
+        a.viewport.sb_needs_repaint = a.viewport.sb_needs_repaint or (prox > 0.0 and prox < 1.0);
+        return @max(1.0 - t, prox);
+    }
+    if (a.viewport.sb_hold_until != 0) {
+        if (now < a.viewport.sb_hold_until) {
+            // within the fade-out delay: keep it fully visible
+            a.viewport.sb_needs_repaint = false;
+            return 1.0;
+        }
+        // hold ended: begin the fade-out from fully visible
+        a.viewport.sb_fade_start = now;
+        a.viewport.sb_fade_active = true;
+        a.viewport.sb_needs_repaint = true;
+        return 1.0;
+    }
+    const prox = sbProximityT(
+        a,
+    );
+    a.viewport.sb_needs_repaint = prox > 0.0 and prox < 1.0;
+    return prox;
+}
+
+/// Any scroll activity (wheel, drag, PgUp/Dn, cursor follow) keeps the
+/// scrollbar visible for scrollbar_fade_out_delay_seconds (focus
+/// start_scrollbar_fade_out_animation).
+pub fn noteScrollActivity(a: *App) void {
+    const freq = qpcFreqCached(
+        a,
+    );
+    const secs: u64 = @intFromFloat(1.0 * @as(f32, @floatFromInt(freq)));
+    a.viewport.sb_hold_until = qpcNow() + secs;
+    a.viewport.sb_fade_active = false;
+    // The frame pump keeps the paints flowing while the tween runs, the
+    // thumb is dragged, or the hold -> fade-out cycle walks (focus's
+    // continuous frame loop does this implicitly; we schedule it ourselves).
+    if (a.window.hwnd != null) _ = w.SetTimer(a.window.hwnd, 2, 10, null);
+}
+
+pub fn maxScrollPx(a: *App) f32 {
+    const rows: f32 = @floatFromInt(visibleRows(
+        a,
+    ));
+    const lines: f32 = @floatFromInt(a.workspace.buffer.lineCount());
+    return @max(0.0, lines - rows) * lineHeight(
+        a,
+    );
+}
+
+/// Snap the pixel scroll to app.workspace.editor.viewport.scroll_line and stop any tween. Runs from
+/// clampScroll(a, ), so every logic-driven scroll change (cursor follow, page
+/// up/down, scrollbar drag, buffer/pane switch) cancels the wheel tween.
+pub fn syncScrollPx(a: *App) void {
+    a.workspace.editor.viewport.scroll_anim_active = false;
+    a.workspace.editor.viewport.scroll_px = @as(f32, @floatFromInt(a.workspace.editor.viewport.scroll_line)) * lineHeight(
+        a,
+    );
+    a.workspace.editor.viewport.scroll_px_target = a.workspace.editor.viewport.scroll_px;
+}
+
+/// focus: start_animation(*scroll_y, top, new_target) — retarget the tween
+/// from the currently applied position to the new wheel target.
+pub fn startScrollTween(a: *App, target_px: f32) void {
+    const target = @min(@max(target_px, 0.0), maxScrollPx(
+        a,
+    ));
+    if (target == a.workspace.editor.viewport.scroll_px) {
+        syncScrollPx(
+            a,
+        );
+        noteScrollActivity(
+            a,
+        );
+        return;
+    }
+    a.workspace.editor.viewport.scroll_anim_start = a.workspace.editor.viewport.scroll_px;
+    a.workspace.editor.viewport.scroll_px_target = target;
+    a.workspace.editor.viewport.scroll_anim_t0 = qpcNow();
+    a.workspace.editor.viewport.scroll_anim_active = true;
+    noteScrollActivity(
+        a,
+    );
+}
+
+/// focus model: EVERY scroll-target change (wheel, PgUp/PgDn, cursor
+/// chasing, go-to-line) retargets the 0.1s pixel tween instead of snapping;
+/// app.workspace.editor.viewport.scroll_line is derived from the applied px each frame, so logic never
+/// sees a stale row.
+pub fn scrollToLineTarget(a: *App, target_line: usize) void {
+    const rows = visibleRows(
+        a,
+    );
+    const max_scroll = a.workspace.buffer.lineCount() -| rows;
+    const target = @min(target_line, max_scroll);
+    startScrollTween(a, @as(f32, @floatFromInt(target)) * lineHeight(
+        a,
+    ));
+}
+
+/// Advance the tween (focus: viewport.top = get_animation_value(scroll_y)).
+/// Returns true while the value is still moving (caller keeps repainting).
+pub fn updateScrollTween(a: *App) bool {
+    if (!a.workspace.editor.viewport.scroll_anim_active) return false;
+    const vp = &a.workspace.editor.viewport;
+    const elapsed = @as(f32, @floatFromInt(qpcNow() -| vp.scroll_anim_t0)) / @as(f32, @floatFromInt(qpcFreqCached(
+        a,
+    )));
+    const t = @min(1.0, elapsed / 0.1); // focus: Tween_Animation duration = 0.1s
+    // Whole-pixel application: the scroll fast path reuses the last frame
+    // via an integer-pixel BitBlt shift; fractional interpolation would
+    // force a full pane recompose on every tween frame.
+    vp.scroll_px = @round(vp.scroll_anim_start + (vp.scroll_px_target - vp.scroll_anim_start) * t);
+    vp.scroll_line = @intFromFloat(@max(0.0, @floor(vp.scroll_px / lineHeight(
+        a,
+    ))));
+    if (t >= 1.0) {
+        a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
+        a.workspace.editor.viewport.scroll_anim_active = false;
+    }
+    return a.workspace.editor.viewport.scroll_anim_active;
+}
+
+/// Sub-row draw offset for the ACTIVE pane (rows sit at base + R*lh - px,
+/// so the offset is always derived from the applied px, tweening or not —
+/// the high-res wheel snap path also leaves px on a fractional position).
+pub fn activePaneYOff(a: *App) f32 {
+    const lh = lineHeight(
+        a,
+    );
+    if (lh <= 0) return 0.0;
+    const frac = a.workspace.editor.viewport.scroll_px - @floor(a.workspace.editor.viewport.scroll_px / lh) * lh;
+    return if (frac == 0.0) 0.0 else -(frac);
+}
+
+/// Thumb geometry shared by drawing, grabbing and dragging (focus
+/// draw_scrollbar: h = floor(area.h * area.h/content_h), floor position over
+/// the leftover zone, then shrink 1px each side, min 5px).
+pub fn sbThumbGeom(a: *App, track_y: f32, track_h: f32, scroll_px: f32) struct { ty: f32, th: f32 } {
+    const content_h = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(a);
+    const h0 = @max(5.0, @floor(track_h * (track_h / content_h)));
+    const max_px = content_h - track_h;
+    const ty = if (max_px <= 0)
+        track_y
+    else
+        @floor(track_y + (scroll_px / max_px) * (track_h - h0));
+    return .{ .ty = ty, .th = @max(5.0, h0 - 2.0) };
+}
+
+/// Focus: while dragging the thumb follows the mouse (scrollbar_grab_point
+/// keeps the grab offset); a click on the track jumps so the thumb is
+/// centered under the cursor. All positions are ABSOLUTE client-space y,
+/// matching sbThumbGeom (which bakes the track origin in).
+pub fn scrollFromTrackY(a: *App, y: i32) void {
+    const r = paneRect(a, a.layout.active_pane);
+    const fy = @as(f32, @floatFromInt(y));
+    const content_h = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(
+        a,
+    );
+    if (content_h <= r.h or r.h <= 0) {
+        return;
+    }
+    const sc = sbThumbGeom(a, r.y, r.h, a.workspace.editor.viewport.scroll_px);
+    const thumb_top = if (a.viewport.sb_grab_off == 0) fy - sc.th / 2.0 else fy - a.viewport.sb_grab_off;
+    const zone = r.h - sc.th;
+    const frac = if (zone > 0) @min(@max((thumb_top - r.y) / zone, 0.0), 1.0) else 0.0;
+    const max_px = maxScrollPx(
+        a,
+    );
+    if (max_px > 0) {
+        a.workspace.editor.viewport.scroll_line = @intFromFloat(frac * max_px / lineHeight(
+            a,
+        ));
+        clampScroll(
+            a,
+        );
+    }
+    noteScrollActivity(
+        a,
+    );
+}
+
+// Layout constants are in logical px @96dpi; scaled by the renderer's
+// dpi_scale so proportions hold on high-DPI displays.
+pub fn gutterWidth(a: *App) f32 {
+    if (!a.window.show_line_numbers) return 0;
+    return 52.0 * a.renderer.dpi_scale;
+}
+
+pub fn padLeft(a: *App) f32 {
+    return 8.0 * a.renderer.dpi_scale;
+}
+
+pub fn padTop(a: *App) f32 {
+    return 2.0 * a.renderer.dpi_scale;
+}
+
+pub fn cursorWidth(a: *App) f32 {
+    return 2.0 * a.renderer.dpi_scale;
+}
+
+/// X where line content starts on screen (pane-local origin + horizontal scroll).
+pub fn textOriginX(a: *App) f32 {
+    return a.layout.draw_x0 + gutterWidth(
+        a,
+    ) + padLeft(
+        a,
+    ) - a.workspace.editor.viewport.scroll_x;
+}
+
+pub fn lineHeight(a: *App) f32 {
+    return if (a.renderer.line_height > 0) a.renderer.line_height else 20.0;
+}
+
+// focus keeps the NATIVE window frame: Windows draws the caption strip
+// (icon, title, min/max/close) and focus recolors it via DWMWA_CAPTION_COLOR
+// so it blends with the theme (platform_set_border_color in windows.jai).
+// The client area therefore has no title strip of its own.
+pub fn titleBarH() f32 {
+    return 0.0;
+}
+
+pub fn paneCount(a: *App) usize {
+    return if (a.layout.panes.items.len == 0) 1 else a.layout.panes.items.len;
+}
+
+pub fn paneRect(a: *App, i: usize) PaneRect {
+    const n = paneCount(
+        a,
+    );
+    const ty = titleBarH();
+    const th = textAreaHeight(
+        a,
+    );
+    const tw = @as(f32, @floatFromInt(a.window.client_w));
+    if (n == 1) return .{ .x = 0, .y = ty, .w = tw, .h = th };
+    if (n == 2 and !a.layout.two_vertical) {
+        return .{ .x = @as(f32, @floatFromInt(i)) * tw / 2.0, .y = ty, .w = tw / 2.0, .h = th };
+    }
+    if (n == 2) {
+        return .{ .x = 0, .y = ty + @as(f32, @floatFromInt(i)) * th / 2.0, .w = tw, .h = th / 2.0 };
+    }
+    // 2x2 grid (3-4 panes)
+    const col: f32 = @floatFromInt(i % 2);
+    const row: f32 = @floatFromInt(i / 2);
+    return .{ .x = col * tw / 2.0, .y = ty + row * th / 2.0, .w = tw / 2.0, .h = th / 2.0 };
+}
+
+/// Pane containing a client point (text area coordinates); clamped.
+pub fn paneAt(a: *App, x: f32, y: f32) usize {
+    const n = paneCount(
+        a,
+    );
+    var best: usize = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const r = paneRect(a, i);
+        if (x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h) return i;
+    }
+    _ = &best;
+    return a.layout.active_pane;
+}
+
+pub fn statusBarHeight(a: *App) f32 {
+    if (!a.window.show_status_bar) return 0;
+    return lineHeight(
+        a,
+    ) * 0.9;
+}
+
+pub fn textAreaHeight(a: *App) f32 {
+    var h = @as(f32, @floatFromInt(a.window.client_h)) - titleBarH() - statusBarHeight(
+        a,
+    );
+    if (a.build.visible) h -= buildPanelHeight(
+        a,
+    );
+    // Pixel-grid alignment: a fractional pane height splits a physical pixel
+    // between the pane and the status bar and disables EVERY incremental
+    // scroll path (both the recompose and the BitBlt-shift fast path bail on
+    // non-integer pane rects). Round down; the status bar fill absorbs the
+    // sub-pixel remainder.
+    return @floor(@max(0.0, h));
+}
+
+pub fn buildPanelHeight(a: *App) f32 {
+    return @as(f32, @floatFromInt(a.window.client_h)) * 0.25;
+}
+
+pub fn visibleRows(a: *App) usize {
+    const r = paneRect(a, a.layout.active_pane);
+    // Rows start at padTop inside the pane, so only the height below it fits
+    // whole rows. Counting the full r.h overestimates by one: at max scroll
+    // the last line's bottom overflows the pane and gets clipped, leaving
+    // the second-to-last line as the bottom-most fully visible row.
+    return @intFromFloat(@max(1.0, (r.h - padTop(a)) / lineHeight(
+        a,
+    )));
+}
+
+pub fn ensureCursorVisible(a: *App) void {
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const rows = visibleRows(
+        a,
+    );
+    if (lc.line < a.workspace.editor.viewport.scroll_line) scrollToLineTarget(a, lc.line);
+    if (lc.line >= a.workspace.editor.viewport.scroll_line + rows) scrollToLineTarget(a, lc.line - rows + 1);
+
+    // horizontal follow: keep the caret column inside the viewport
+    const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
+    const cursor_px = measurePrefixBytes(a, line_start, lc.col);
+    const view_w = @as(f32, @floatFromInt(a.window.client_w)) - gutterWidth(
+        a,
+    ) - padLeft(
+        a,
+    );
+    if (view_w > 0) {
+        if (cursor_px < a.workspace.editor.viewport.scroll_x) a.workspace.editor.viewport.scroll_x = cursor_px;
+        if (cursor_px + 20.0 * a.renderer.dpi_scale > a.workspace.editor.viewport.scroll_x + view_w) {
+            a.workspace.editor.viewport.scroll_x = cursor_px + 20.0 * a.renderer.dpi_scale - view_w;
+        }
+        if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
+    }
+}
+
+pub fn clampScroll(a: *App) void {
+    const rows = visibleRows(
+        a,
+    );
+    const max_scroll = a.workspace.buffer.lineCount() -| rows;
+    if (a.workspace.editor.viewport.scroll_line > max_scroll) a.workspace.editor.viewport.scroll_line = max_scroll;
+    // ALWAYS re-sync px: every logic scroll (drag, PgUp/Dn, cursor follow)
+    // updates a.workspace.editor.viewport.scroll_line, and the thumb/content are drawn from a.workspace.editor.viewport.scroll_px.
+    // The wheel tween is the only px writer that must NOT come through here,
+    // and it never calls clampScroll between retargets.
+    syncScrollPx(
+        a,
+    );
+}
+
+/// Bytes per wrap segment for the current pane (avg char width estimate,
+/// UTF-8 boundary snapping happens at segment use).
+pub fn wrapCharsPerRow(a: *App) usize {
+    const avg = a.renderer.measureText("0123456789") / 10.0;
+    if (avg <= 0.5) return 80;
+    const text_w = a.layout.draw_w - gutterWidth(
+        a,
+    ) - padLeft(
+        a,
+    ) * 2.0;
+    const n: usize = @intFromFloat(text_w / avg);
+    return @max(8, n);
+}
+
+/// Measure width of the first n UTF-8 bytes of line content (n snapped to char boundary).
+pub fn measurePrefix(a: *App, content: []const u8, n: usize) f32 {
+    var w16: [8192]u16 = undefined;
+    const n16 = render.toUtf16(content, &w16);
+    var byte_pos: usize = 0;
+    var i: usize = 0;
+    while (i < n16 and byte_pos < n) : (i += 1) {
+        byte_pos += std.unicode.utf8CodepointSequenceLength(w16[i]) catch 1;
+    }
+    return a.renderer.measureUtf16(&w16, i);
+}
+
+/// Measure width of line prefix up to byte offset col (from line start offset).
+pub fn measurePrefixBytes(a: *App, line_start: usize, col: usize) f32 {
+    // EXPLICIT CAP : column mapping is measured up to 8KB of line; a
+    // click beyond that clamps to this width. Bumping to a heap path here
+    // would allocate per click for a pathological case.
+    var buf: [8192]u8 = undefined;
+    const slice = a.workspace.buffer.copyRange(line_start, line_start + col, &buf);
+    var w16: [8192]u16 = undefined;
+    const n16 = render.toUtf16(slice, &w16);
+    return a.renderer.measureUtf16(&w16, n16);
+}
+
+pub fn qpcFreqCached(a: *App) u64 {
+    if (a.qpc_freq == 0) a.qpc_freq = qpcFreq();
+    return a.qpc_freq;
+}
+
+pub fn qpcNow() u64 {
+    var li: w.LARGE_INTEGER = undefined;
+    _ = w.QueryPerformanceCounter(&li);
+    return @intCast(li.QuadPart);
+}
+
+pub fn qpcFreq() u64 {
+    var li: w.LARGE_INTEGER = undefined;
+    _ = w.QueryPerformanceFrequency(&li);
+    return @intCast(li.QuadPart);
+}
