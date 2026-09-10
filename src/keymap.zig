@@ -17,6 +17,7 @@ const App = app_mod.App;
 const cursor_history = app_mod.cursor_history;
 const closed_max = app_mod.closed_max;
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 
@@ -361,20 +362,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         // ---- app / workspace ----
         .quit => w.PostQuitMessage(0),
         .open_another_editor_instance => {
-            var exe_buf: [1024]u16 = undefined;
-            const n = w.GetModuleFileNameW(null, &exe_buf, exe_buf.len);
-            if (n > 0) {
-                var si = std.mem.zeroes(w.STARTUPINFOW);
-                si.cb = @sizeOf(w.STARTUPINFOW);
-                var pi = std.mem.zeroes(w.PROCESS_INFORMATION);
-                var cmd_line: [1100]u16 = @splat(0);
-                @memcpy(cmd_line[0..n], exe_buf[0..n]);
-                cmd_line[n] = 0;
-                if (w.CreateProcessW(null, &cmd_line, null, null, 0, 0, null, null, &si, &pi) != 0) {
-                    _ = w.CloseHandle(pi.hProcess);
-                    _ = w.CloseHandle(pi.hThread);
-                }
-            }
+            platform.spawnSelf();
         },
         .open_project, .switch_to_project => openProjectPalette(
             a,
@@ -424,46 +412,13 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
             // rect+styles, strip WS_CAPTION|WS_THICKFRAME (+ dialog edges) and
             // cover the whole monitor; restore everything on the way back.
             a.window.fullscreen = !a.window.fullscreen;
-            if (a.window.fullscreen) {
-                a.window.fs_saved_style = w.GetWindowLongW(hwnd, w.GWL_STYLE);
-                a.window.fs_saved_ex_style = w.GetWindowLongW(hwnd, w.GWL_EXSTYLE);
-                var wr = w.RECT{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
-                _ = w.GetWindowRect(hwnd, &wr);
-                a.window.fs_saved_rect = wr;
-                _ = w.SetWindowLongW(hwnd, w.GWL_STYLE, a.window.fs_saved_style & ~@as(i32, w.WS_CAPTION | w.WS_THICKFRAME));
-                const bare_ex = a.window.fs_saved_ex_style & ~@as(
-                    i32,
-                    w.WS_EX_DLGMODALFRAME | w.WS_EX_WINDOWEDGE | w.WS_EX_CLIENTEDGE | w.WS_EX_STATICEDGE,
-                );
-                _ = w.SetWindowLongW(hwnd, w.GWL_EXSTYLE, bare_ex);
-                const mon = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);
-                var mi = std.mem.zeroes(w.MONITORINFO);
-                mi.cbSize = @sizeOf(w.MONITORINFO);
-                if (w.GetMonitorInfoW(mon, &mi) != 0) {
-                    _ = w.SetWindowPos(
-                        hwnd,
-                        w.HWND_TOP,
-                        mi.rcMonitor.left,
-                        mi.rcMonitor.top,
-                        mi.rcMonitor.right - mi.rcMonitor.left,
-                        mi.rcMonitor.bottom - mi.rcMonitor.top,
-                        w.SWP_NOZORDER | w.SWP_NOACTIVATE | w.SWP_FRAMECHANGED,
-                    );
-                }
-            } else {
-                _ = w.SetWindowLongW(hwnd, w.GWL_STYLE, a.window.fs_saved_style);
-                _ = w.SetWindowLongW(hwnd, w.GWL_EXSTYLE, a.window.fs_saved_ex_style);
-                const sr = a.window.fs_saved_rect;
-                _ = w.SetWindowPos(
-                    hwnd,
-                    w.HWND_TOP,
-                    sr.left,
-                    sr.top,
-                    sr.right - sr.left,
-                    sr.bottom - sr.top,
-                    w.SWP_FRAMECHANGED,
-                );
-            }
+            platform.setFullscreen(
+                .{ .handle = hwnd },
+                a.window.fullscreen,
+                &a.window.fs_saved_style,
+                &a.window.fs_saved_ex_style,
+                &a.window.fs_saved_rect,
+            );
         },
         .toggle_status_bar => {
             a.window.show_status_bar = !a.window.show_status_bar;
@@ -1031,7 +986,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
                 var wbuf: [1024:0]u16 = @splat(0);
                 const n = std.unicode.utf8ToUtf16Le(wbuf[0..], full) catch return;
                 wbuf[n] = 0;
-                _ = w.ShellExecuteW(hwnd, null, @ptrCast(&wbuf), null, null, 1);
+                platform.openPath(@ptrCast(&wbuf));
             }
         },
         .open_directory, .pop_directory => {}, // handled inside the palette itself
@@ -1044,7 +999,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
                     .toggle_whole_word => 'W',
                     else => 'R',
                 };
-                _ = w.PostMessageW(a.palette.hwnd, w.WM_SYSKEYDOWN, key, @as(w.LPARAM, 1) << 29);
+                platform.postRaw(a.palette.hwnd, w.WM_SYSKEYDOWN, key, @as(isize, 1) << 29);
             }
         },
     }

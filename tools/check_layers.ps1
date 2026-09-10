@@ -55,7 +55,11 @@ foreach ($f in $files) {
     if ($m.Groups[1].Value -eq 'w') { $nw++ } else { $ng++ }
   }
   if (($nw + $ng) -eq 0) { continue }
-  $isCore = ($rel -eq 'src/c.zig') -or ($rel -like 'src/platform/*')
+  # Core boundaries: raw declarations (c.zig), the platform layer, the file-system
+  # boundary (file_io.zig - plan 4.1 keeps it) and the process/pipe boundary
+  # (build.zig, focus build_system_windows.jai's counterpart).
+  $isCore = ($rel -eq 'src/c.zig') -or ($rel -like 'src/platform/*') -or
+            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build.zig')
   $isWhitelisted = $wl -contains $f.Name
   $isRenderBackend = ($rel -like 'src/render*')
   if ($isCore) {

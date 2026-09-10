@@ -239,3 +239,200 @@ pub fn dpiScale() f32 {
     defer _ = w.ReleaseDC(null, dc);
     return @as(f32, @floatFromInt(w.GetDeviceCaps(dc, w.LOGPIXELSY))) / 96.0;
 }
+
+// ---- system services (P1b) ----
+
+pub fn nowTicks() u64 {
+    return w.GetTickCount64();
+}
+
+pub fn queryCounter() u64 {
+    var li: w.LARGE_INTEGER = undefined;
+    _ = w.QueryPerformanceCounter(&li);
+    return @intCast(li.QuadPart);
+}
+
+pub fn queryFrequency() u64 {
+    var li: w.LARGE_INTEGER = undefined;
+    _ = w.QueryPerformanceFrequency(&li);
+    return @intCast(li.QuadPart);
+}
+
+/// CF_UNICODETEXT write. The UTF-8 -> UTF-16 conversion stays with the callers
+/// (it is a text utility, not a platform service).
+pub fn clipboardWrite(owner: Handle, utf16: []const u16) void {
+    if (w.OpenClipboard(owner) == 0) return;
+    defer _ = w.CloseClipboard();
+    _ = w.EmptyClipboard();
+    const bytes = w.GlobalAlloc(w.GMEM_MOVEABLE, (utf16.len + 1) * 2);
+    if (bytes == null) return;
+    const dst = w.GlobalLock(bytes);
+    if (dst == null) {
+        _ = w.GlobalFree(bytes);
+        return;
+    }
+    const dst16: [*]align(1) u16 = @ptrCast(dst);
+    @memcpy(dst16[0..utf16.len], utf16);
+    dst16[utf16.len] = 0;
+    _ = w.GlobalUnlock(bytes);
+    _ = w.SetClipboardData(w.CF_UNICODETEXT, bytes);
+}
+
+/// CF_UNICODETEXT read: raw UTF-16 units (caller converts and frees).
+pub fn clipboardReadUtf16(alloc: std.mem.Allocator, owner: Handle) ?[]u16 {
+    if (w.OpenClipboard(owner) == 0) return null;
+    defer _ = w.CloseClipboard();
+    const handle = w.GetClipboardData(w.CF_UNICODETEXT);
+    if (handle == null) return null;
+    const src = w.GlobalLock(handle);
+    if (src == null) return null;
+    defer _ = w.GlobalUnlock(handle);
+    const src16: [*]align(1) const u16 = @ptrCast(src);
+    var len: usize = 0;
+    while (src16[len] != 0 and len < 1024 * 32) len += 1;
+    const out = alloc.alloc(u16, len) catch return null;
+    var i: usize = 0;
+    while (i < len) : (i += 1) out[i] = src16[i];
+    return out;
+}
+
+pub fn fileSize(path_w: [*:0]const u16) u64 {
+    var data: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (w.GetFileAttributesExW(path_w, w.GetFileExInfoStandard, &data) == 0) return 0;
+    return (@as(u64, data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+}
+
+pub fn fileMtime(path_w: [*:0]const u16) ?u64 {
+    var data: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (w.GetFileAttributesExW(path_w, w.GetFileExInfoStandard, &data) == 0) return null;
+    return (@as(u64, data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+}
+
+/// Cursor position in client coordinates (scrollbar proximity uses it).
+pub fn cursorPos(win: Window) ?Point {
+    if (win.handle == null) return null;
+    var pt: w.POINT = undefined;
+    if (w.GetCursorPos(&pt) == 0) return null;
+    if (w.ScreenToClient(win.handle, &pt) == 0) return null;
+    return .{ .x = pt.x, .y = pt.y };
+}
+
+/// Launch another instance of this executable (focus open_another_editor_instance).
+pub fn spawnSelf() void {
+    var exe_buf: [1024]u16 = undefined;
+    const n = w.GetModuleFileNameW(null, &exe_buf, exe_buf.len);
+    if (n == 0) return;
+    var si = std.mem.zeroes(w.STARTUPINFOW);
+    si.cb = @sizeOf(w.STARTUPINFOW);
+    var pi = std.mem.zeroes(w.PROCESS_INFORMATION);
+    var cmd_line: [1100]u16 = @splat(0);
+    @memcpy(cmd_line[0..n], exe_buf[0..n]);
+    cmd_line[n] = 0;
+    if (w.CreateProcessW(null, &cmd_line, null, null, 0, 0, null, null, &si, &pi) != 0) {
+        _ = w.CloseHandle(pi.hProcess);
+        _ = w.CloseHandle(pi.hThread);
+    }
+}
+
+/// Shell-open a file/folder (focus platform_open_in_explorer).
+pub fn openPath(path_w: [*:0]const u16) void {
+    _ = w.ShellExecuteW(null, null, path_w, null, null, 1);
+}
+
+/// focus platform_set_border_color: caption color + immersive dark mode.
+/// (DWM attribute ids 35 / 20 - newer than the SDK names we bind.)
+pub fn setDarkCaption(win: Window, argb: u32) void {
+    if (win.handle == null) return;
+    const r8: u32 = (argb >> 16) & 0xFF;
+    const g8: u32 = (argb >> 8) & 0xFF;
+    const b8: u32 = argb & 0xFF;
+    const caption_col: u32 = 0x00000000 | (b8 << 16) | (g8 << 8) | r8;
+    _ = w.DwmSetWindowAttribute(win.handle, 35, &caption_col, @sizeOf(u32));
+    const dark: u32 = 1;
+    _ = w.DwmSetWindowAttribute(win.handle, 20, &dark, @sizeOf(u32));
+}
+
+/// focus toggle_fullscreen (Window_Creation/windows.jai): entering strips the
+/// frame and covers the whole monitor; leaving restores the saved style + rect.
+pub fn setFullscreen(win: Window, enter: bool, saved_style: *i32, saved_ex_style: *i32, saved_rect: *w.RECT) void {
+    if (win.handle == null) return;
+    if (enter) {
+        saved_style.* = w.GetWindowLongW(win.handle, w.GWL_STYLE);
+        saved_ex_style.* = w.GetWindowLongW(win.handle, w.GWL_EXSTYLE);
+        var wr = w.RECT{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+        _ = w.GetWindowRect(win.handle, &wr);
+        saved_rect.* = wr;
+        _ = w.SetWindowLongW(win.handle, w.GWL_STYLE, saved_style.* & ~@as(i32, w.WS_CAPTION | w.WS_THICKFRAME));
+        const bare_ex = saved_ex_style.* & ~@as(
+            i32,
+            w.WS_EX_DLGMODALFRAME | w.WS_EX_WINDOWEDGE | w.WS_EX_CLIENTEDGE | w.WS_EX_STATICEDGE,
+        );
+        _ = w.SetWindowLongW(win.handle, w.GWL_EXSTYLE, bare_ex);
+        const mon = w.MonitorFromWindow(win.handle, w.MONITOR_DEFAULTTONEAREST);
+        var mi = std.mem.zeroes(w.MONITORINFO);
+        mi.cbSize = @sizeOf(w.MONITORINFO);
+        if (w.GetMonitorInfoW(mon, &mi) != 0) {
+            _ = w.SetWindowPos(
+                win.handle,
+                w.HWND_TOP,
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right - mi.rcMonitor.left,
+                mi.rcMonitor.bottom - mi.rcMonitor.top,
+                w.SWP_NOZORDER | w.SWP_NOACTIVATE | w.SWP_FRAMECHANGED,
+            );
+        }
+    } else {
+        _ = w.SetWindowLongW(win.handle, w.GWL_STYLE, saved_style.*);
+        _ = w.SetWindowLongW(win.handle, w.GWL_EXSTYLE, saved_ex_style.*);
+        const sr = saved_rect.*;
+        _ = w.SetWindowPos(
+            win.handle,
+            w.HWND_TOP,
+            sr.left,
+            sr.top,
+            sr.right - sr.left,
+            sr.bottom - sr.top,
+            w.SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Client rect for a device context (paint's WindowFromDC + GetClientRect).
+pub fn dcClientRect(hdc: Hdc) ?Rect {
+    const h = w.WindowFromDC(hdc);
+    if (h == null) return null;
+    var r: w.RECT = undefined;
+    if (w.GetClientRect(h, &r) == 0) return null;
+    return .{ .x = r.left, .y = r.top, .w = r.right - r.left, .h = r.bottom - r.top };
+}
+
+pub fn postRaw(handle: Handle, code: u32, wparam: usize, lparam: isize) void {
+    if (handle == null) return;
+    _ = w.PostMessageW(handle, code, @intCast(wparam), @intCast(lparam));
+}
+
+/// Environment variable into `buf` as UTF-16 units; 0 when unset or too long.
+pub fn readEnv(name: [*:0]const u16, buf: []u16) usize {
+    const n = w.GetEnvironmentVariableW(name, buf.ptr, @intCast(buf.len));
+    if (n == 0 or n >= buf.len) return 0;
+    return n;
+}
+
+/// Overwrite `path` with `bytes`; false on any failure.
+pub fn writeFile(path: [*:0]const u16, bytes: []const u8) bool {
+    const h = w.CreateFileW(
+        path,
+        w.GENERIC_WRITE,
+        w.FILE_SHARE_READ | w.FILE_SHARE_WRITE,
+        null,
+        w.CREATE_ALWAYS,
+        w.FILE_ATTRIBUTE_NORMAL,
+        null,
+    );
+    if (h == w.INVALID_HANDLE_VALUE) return false;
+    defer _ = w.CloseHandle(h);
+    var written: w.DWORD = 0;
+    _ = w.WriteFile(h, bytes.ptr, @intCast(bytes.len), &written, null);
+    return written == bytes.len;
+}

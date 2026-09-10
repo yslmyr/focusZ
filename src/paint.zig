@@ -17,6 +17,7 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -77,7 +78,7 @@ pub fn invalidate(a: *App, hwnd: w.HWND) void {
     a.painter.scroll_frame_clean = false; // state changed: no shifting old pixels
     a.painter.need_full = true;
     a.painter.invalidated = true;
-    _ = w.InvalidateRect(hwnd, null, 1);
+    platform.invalidate(.{ .handle = hwnd });
 }
 
 /// Only the scroll position changed — allow the incremental scroll path.
@@ -89,7 +90,7 @@ pub fn invalidateScroll(a: *App, hwnd: w.HWND) void {
     }
     a.painter.inc_pending = .scroll; // scroll supersedes a pending scrollbar-only
     a.painter.invalidated = true;
-    _ = w.InvalidateRect(hwnd, null, 1);
+    platform.invalidate(.{ .handle = hwnd });
 }
 
 /// Only scrollbar visuals changed (thumb position/opacity during fade).
@@ -101,7 +102,7 @@ pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
         a.painter.inc_pending = .scrollbar_only;
     }
     a.painter.invalidated = true;
-    _ = w.InvalidateRect(hwnd, null, 1);
+    platform.invalidate(.{ .handle = hwnd });
 }
 
 /// Line content for read-only paths : lines longer than `stack` get an
@@ -123,19 +124,15 @@ pub fn paint(a: *App, hdc: w.HDC) void {
     // P0b: 帧耗时样本（FOCUSZ_FRAME_STATS 未设置时 record 是空操作）
     const frame_t0 = viewport.qpcNow();
     defer a.frames.record(viewport.qpcNow() -% frame_t0);
-    const hwnd = w.WindowFromDC(hdc);
     // Seed from the tracked client size: for a memory DC (tests) there is no
-    // window and GetClientRect fails, leaving the rect — and the size below —
-    // as unfiltered stack garbage.
-    var client_rect: w.RECT = .{
-        .left = 0,
-        .top = 0,
-        .right = a.window.client_w,
-        .bottom = a.window.client_h,
-    };
-    _ = w.GetClientRect(hwnd, &client_rect);
-    const wpx: i32 = client_rect.right - client_rect.left;
-    const hpx: i32 = client_rect.bottom - client_rect.top;
+    // window, so the platform helper returns null and the tracked size is used
+    // (this used to read unfiltered stack garbage).
+    var wpx: i32 = a.window.client_w;
+    var hpx: i32 = a.window.client_h;
+    if (platform.dcClientRect(hdc)) |r| {
+        wpx = r.w;
+        hpx = r.h;
+    }
     if (wpx <= 0 or hpx <= 0) return;
 
     // focus: while the wheel tween runs, viewport.top advances every frame
@@ -182,7 +179,7 @@ pub fn paint(a: *App, hdc: w.HDC) void {
         a.painter.invalidated = true;
         a.painter.scroll_frame_clean = false;
         a.painter.last_painted_px = -1;
-        _ = w.InvalidateRect(hwnd, null, 1);
+        platform.invalidate(.{ .handle = a.window.hwnd });
     }
     // Consume the pending invalidation; the default next paint is full
     // unless a new incremental request arrives first.
@@ -693,7 +690,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
 
     // carets: one block cursor per cursor (skip selecting ones)
     {
-        const tick = w.GetTickCount64();
+        const tick = platform.nowTicks();
         const since_input = tick -| a.window.last_input_tick;
         const blink_on = (tick % 5000) < 2500; // focus: 5s blink period
         const show = since_input < 1000 or blink_on;

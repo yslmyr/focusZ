@@ -59,6 +59,13 @@
 |---|---|---|---|---|
 | P0b（旧判据 v1：前缀计数） | 15 文件 / 1021 命中 | — | none | 2478 |
 | **P1a** | **12 文件 / 223 调用** | 1 文件 / 2 调用（main.zig 测试里的 GdipFlush） | none | **2412** |
+| **P1b** | **6 文件 / 109 调用** | 1 文件 / 2 调用（同左，留 P3） | none | 2412 |
+
+P1b 后的允许边界（计划 §4.1 明确保留的实现文件）：`src/c.zig`、`src/platform/windows.zig`=80 调用、
+`src/file_io.zig`=26（文件系统）、`src/build.zig`=36（进程/管道，对应 focus `build_system_windows.jai`）；
+白名单 `palette.zig`=46、`notify.zig`=30（P4 清零）。
+P1b 剩余违规：`main.zig`=68（属 P2 事件层重写）、`win32.zig`=13（待删）、`search.zig`=10、
+`editor_manager.zig`=9、`keymap.zig`=5、`theme_manager.zig`=4（P1c）。
 
 P1a 明细（hard-A 调用数）：`main.zig`=68、`build.zig`=36、`file_io.zig`=26、`editor_manager.zig`=25、
 `keymap.zig`=22、`win32.zig`=13（待删）、`search.zig`=10、`paint.zig`=7、`theme_manager.zig`=6、
@@ -106,6 +113,16 @@ P1a 明细（hard-A 调用数）：`main.zig`=68、`build.zig`=36、`file_io.zig
 
 > 搬迁途中一度漏掉 `applyDwmCaptionColor`（标题栏配色），A6 立刻报出 **78 550 px** 结构性差异 ——
 > 这正是受控对比要抓的"看起来没变"的回归。
+
+**P1b 复验**（系统服务搬迁后，同驱动重采 5 个场景）：
+
+| 场景 | 基线 a vs P1b | 判定 |
+|---|---|---|
+| wheel down | IDENTICAL | 通过 |
+| overlay | IDENTICAL | 通过 |
+| build（Ctrl+B + F5） | IDENTICAL | 通过 |
+| split（Ctrl+Alt+X→Right） | IDENTICAL | 通过 |
+| smoke | 1210 px caret 区 | `-Ignore 125,55,40,70` → PASS |
 > caret 说明：块状光标闪烁周期 5s，理论上两次运行相位可能不同（实测差异形态是一块 21x54 的 caret 区域）。受控驱动固定时序下实测为 IDENTICAL；若将来出现闪烁相位差，用 `-Ignore` 框住 caret 列即可（不要放宽到整行）。
 
 ## 6. 基线截图清单（`tools/baseline/`）

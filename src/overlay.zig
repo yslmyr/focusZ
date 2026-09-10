@@ -16,6 +16,7 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const OverlayKind = app_mod.OverlayKind;
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -34,7 +35,7 @@ pub fn openOverlay(a: *App, kind: OverlayKind) void {
     a.overlay.select = 0;
     a.overlay.field = 0;
     a.overlay.replace_len = 0;
-    a.window.last_input_tick = w.GetTickCount64();
+    a.window.last_input_tick = platform.nowTicks();
 }
 
 pub fn closeOverlay(a: *App) void {

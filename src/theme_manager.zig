@@ -15,6 +15,7 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -96,14 +97,7 @@ pub fn refreshThemeList(a: *App) void {
 /// system title bar blends with the editor. No-ops below Win11.
 pub fn applyDwmCaptionColor(a: *App, hwnd: w.HWND) void {
     if (hwnd == null) return;
-    const argb = a.theme.background;
-    const r8: u32 = (argb >> 16) & 0xFF;
-    const g8: u32 = (argb >> 8) & 0xFF;
-    const b8: u32 = argb & 0xFF;
-    const caption_col: u32 = 0x00000000 | (b8 << 16) | (g8 << 8) | r8;
-    _ = w.DwmSetWindowAttribute(hwnd, 35, &caption_col, @sizeOf(u32));
-    const dark: u32 = 1;
-    _ = w.DwmSetWindowAttribute(hwnd, 20, &dark, @sizeOf(u32));
+    platform.setDarkCaption(.{ .handle = hwnd }, a.theme.background);
 }
 
 /// Load and parse a .focus-theme file (null when unreadable/malformed).

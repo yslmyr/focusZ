@@ -16,6 +16,7 @@ const notify_mod = @import("notify.zig");
 const config_mod = @import("config.zig");
 
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 /// Bumped on every delivery so the title bar always answers "which build?".
 pub const build_stamp = "c9-render-abstraction";
@@ -231,8 +232,8 @@ pub const FrameStats = struct {
 
     pub fn init(self: *FrameStats) void {
         var buf: [260]u16 = @splat(0);
-        const n = w.GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_FRAME_STATS"), &buf, buf.len);
-        if (n == 0 or n >= buf.len) return;
+        const n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_FRAME_STATS"), &buf);
+        if (n == 0) return;
         self.path = buf;
         self.path_len = n;
         self.enabled = true;
@@ -267,11 +268,7 @@ pub const FrameStats = struct {
         }) catch return;
         var wbuf: [260:0]u16 = @splat(0);
         @memcpy(wbuf[0..self.path_len], self.path[0..self.path_len]);
-        const h = w.CreateFileW(&wbuf, w.GENERIC_WRITE, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
-        if (h == w.INVALID_HANDLE_VALUE) return;
-        defer _ = w.CloseHandle(h);
-        var written: w.DWORD = 0;
-        _ = w.WriteFile(h, line.ptr, @intCast(line.len), &written, null);
+        _ = platform.writeFile(&wbuf, line);
     }
 };
 

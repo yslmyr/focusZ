@@ -10,6 +10,7 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Pane = app_mod.Pane;
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 pub const PaneRect = struct { x: f32, y: f32, w: f32, h: f32 };
 
@@ -34,10 +35,7 @@ pub fn inScrollbar(a: *App, x: i32, y: i32) bool {
 /// sensitivity), 0, 1) where dist is the distance from the cursor to the
 /// scrollbar AREA rect (max of x/y distances).
 pub fn sbProximityT(a: *App) f32 {
-    if (a.window.hwnd == null) return 0.0;
-    var pt: w.POINT = undefined;
-    if (w.GetCursorPos(&pt) == 0) return 0.0;
-    _ = w.ScreenToClient(a.window.hwnd, &pt);
+    const pt = platform.cursorPos(.{ .handle = a.window.hwnd }) orelse return 0.0;
     const r = paneRect(a, a.layout.active_pane);
     const sbw = scrollbarWidth(
         a,
@@ -111,7 +109,7 @@ pub fn noteScrollActivity(a: *App) void {
     // The frame pump keeps the paints flowing while the tween runs, the
     // thumb is dragged, or the hold -> fade-out cycle walks (focus's
     // continuous frame loop does this implicitly; we schedule it ourselves).
-    if (a.window.hwnd != null) _ = w.SetTimer(a.window.hwnd, 2, 10, null);
+    platform.setTimer(.{ .handle = a.window.hwnd }, .frame_pump, 10);
 }
 
 pub fn maxScrollPx(a: *App) f32 {
@@ -457,14 +455,5 @@ pub fn qpcFreqCached(a: *App) u64 {
     return a.qpc_freq;
 }
 
-pub fn qpcNow() u64 {
-    var li: w.LARGE_INTEGER = undefined;
-    _ = w.QueryPerformanceCounter(&li);
-    return @intCast(li.QuadPart);
-}
-
-pub fn qpcFreq() u64 {
-    var li: w.LARGE_INTEGER = undefined;
-    _ = w.QueryPerformanceFrequency(&li);
-    return @intCast(li.QuadPart);
-}
+pub const qpcNow = platform.queryCounter;
+pub const qpcFreq = platform.queryFrequency;

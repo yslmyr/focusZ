@@ -21,6 +21,7 @@ const closed_max = app_mod.closed_max;
 const build_stamp = app_mod.build_stamp;
 const WM_APP_LOAD_DONE = app_mod.WM_APP_LOAD_DONE;
 const w = win32.w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 
@@ -124,7 +125,7 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
     }) catch return;
     const n = std.unicode.utf8ToUtf16Le(buf[0..], title) catch return;
     buf[n] = 0;
-    _ = w.SetWindowTextW(hwnd, @ptrCast(&buf));
+    platform.setTitle(.{ .handle = hwnd }, @ptrCast(&buf));
 }
 
 // ---- clipboard (CF_UNICODETEXT via Win32) ----
@@ -133,21 +134,7 @@ pub fn clipboardCopy(a: *App, text: []const u8) void {
     var wbuf: [1024 * 64]u16 = undefined;
     const n = render.toUtf16(text, &wbuf);
     if (n == 0) return;
-    if (w.OpenClipboard(a.window.hwnd) == 0) return;
-    defer _ = w.CloseClipboard();
-    _ = w.EmptyClipboard();
-    const bytes = w.GlobalAlloc(w.GMEM_MOVEABLE, (n + 1) * 2);
-    if (bytes == null) return;
-    const dst = w.GlobalLock(bytes);
-    if (dst == null) {
-        _ = w.GlobalFree(bytes);
-        return;
-    }
-    const dst16: [*]align(1) u16 = @ptrCast(dst);
-    @memcpy(dst16[0..n], wbuf[0..n]);
-    dst16[n] = 0;
-    _ = w.GlobalUnlock(bytes);
-    _ = w.SetClipboardData(w.CF_UNICODETEXT, bytes);
+    platform.clipboardWrite(a.window.hwnd, wbuf[0..n]);
 }
 
 /// Context-free clipboard read for input fields that don't carry *App
@@ -155,18 +142,10 @@ pub fn clipboardCopy(a: *App, text: []const u8) void {
 /// Returns pasted text as a heap allocation (caller frees), or null when the
 /// clipboard is empty. Goes through the surrogate-merging converter so
 /// emoji paste as real UTF-8 instead of uninitialized bytes .
-pub fn clipboardReadText(owner: w.HWND, allocator: std.mem.Allocator) ?[]u8 {
-    if (w.OpenClipboard(owner) == 0) return null;
-    defer _ = w.CloseClipboard();
-    const handle = w.GetClipboardData(w.CF_UNICODETEXT);
-    if (handle == null) return null;
-    const src = w.GlobalLock(handle);
-    if (src == null) return null;
-    defer _ = w.GlobalUnlock(handle);
-    const src16: [*]align(1) const u16 = @ptrCast(src);
-    var len: usize = 0;
-    while (src16[len] != 0 and len < 1024 * 32) len += 1;
-    return file_io.utf16ToUtf8Alloc(allocator, @alignCast(src16[0..len])) catch null;
+pub fn clipboardReadText(owner: platform.Handle, allocator: std.mem.Allocator) ?[]u8 {
+    const units = platform.clipboardReadUtf16(allocator, owner) orelse return null;
+    defer allocator.free(units);
+    return file_io.utf16ToUtf8Alloc(allocator, units) catch null;
 }
 
 pub fn clipboardPaste(a: *App, allocator: std.mem.Allocator) ?[]u8 {
@@ -208,17 +187,10 @@ pub fn rememberClosedEditor(a: *App, path: ?[]u8) void {
     }
 }
 
-pub fn fileSize(path_w: [*:0]const u16) u64 {
-    var data: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-    if (w.GetFileAttributesExW(path_w, w.GetFileExInfoStandard, &data) == 0) return 0;
-    return (@as(u64, data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-}
-
-pub fn fileMtime(path_w: [*:0]const u16) ?u64 {
-    var data: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-    if (w.GetFileAttributesExW(path_w, w.GetFileExInfoStandard, &data) == 0) return null;
-    return (@as(u64, data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
-}
+/// File metadata is a platform service now (plan §4.1); these forwards keep the
+/// many call sites unchanged.
+pub const fileSize = platform.fileSize;
+pub const fileMtime = platform.fileMtime;
 
 pub fn asyncLoadThread(a: *App) void {
     const content = loadFileRawPageAlloc(&a.loader.path);
