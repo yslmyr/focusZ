@@ -90,7 +90,9 @@ pub fn build(b: *std.Build) void {
     // Exercise the real Win32/GDI+ paint paths against an offscreen bitmap.
     const render_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            // P5: the pixel/backend tests moved out of main.zig; this root
+            // imports main.zig back so its input-frame test still runs here.
+            .root_source_file = b.path("src/test_render.zig"),
             .target = target,
             .optimize = optimize,
         }),

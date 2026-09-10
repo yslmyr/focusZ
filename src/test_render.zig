@@ -1,0 +1,1248 @@
+// Pixel/backend render tests, moved out of main.zig in P5. This file is the
+// root of "zig build test-render"; it pulls main.zig in so the input-frame
+// test that stays there still runs in this set.
+//
+// These tests drive the real paint path against offscreen DCs and read the
+// pixels back, so this is the one place outside src/render*/src/platform that
+// may touch raw GDI/GDI+ objects directly - see the src/test_render.zig
+// exception in tools/check_layers.ps1.
+
+const std = @import("std");
+const platform = @import("platform/mod.zig");
+const render = @import("render.zig");
+const Buffer = @import("buffer.zig").Buffer;
+const Editor = @import("editor.zig").Editor;
+const file_io = @import("file_io.zig");
+const commands = @import("commands.zig");
+const palette = @import("palette.zig");
+const theme = @import("theme.zig");
+const highlight = @import("highlight.zig");
+const w = @import("c.zig").w;
+const app_mod = @import("app.zig");
+const App = app_mod.App;
+const Pane = app_mod.Pane;
+const activatePane = @import("editor_manager.zig").activatePane;
+const afterEdit = @import("editor_manager.zig").afterEdit;
+const destroyBackBuffer = @import("paint.zig").destroyBackBuffer;
+const drawPaneBody = @import("paint.zig").drawPaneBody;
+const ensureBackBuffer = @import("paint.zig").ensureBackBuffer;
+const replaceAll = @import("overlay.zig").replaceAll;
+const actions = @import("actions.zig");
+const widgets = @import("widgets/mod.zig");
+const openOverlay = @import("overlay.zig").openOverlay;
+const overlayPaste = @import("overlay.zig").overlayPaste;
+const paint = @import("paint.zig").paint;
+const paintFullFrame = @import("paint.zig").paintFullFrame;
+const scrollStepPaint = @import("paint.zig").scrollStepPaint;
+const scrollbarOnlyPaint = @import("paint.zig").scrollbarOnlyPaint;
+const splitPane = @import("editor_manager.zig").splitPane;
+const stripCrlf = @import("editor_manager.zig").stripCrlf;
+const updateTitle = @import("editor_manager.zig").updateTitle;
+const viewport = @import("viewport.zig");
+const paneRect = viewport.paneRect;
+const maxScrollPx = viewport.maxScrollPx;
+const syncScrollPx = viewport.syncScrollPx;
+const startScrollTween = viewport.startScrollTween;
+const updateScrollTween = viewport.updateScrollTween;
+const activePaneYOff = viewport.activePaneYOff;
+const gutterWidth = viewport.gutterWidth;
+const padLeft = viewport.padLeft;
+const padTop = viewport.padTop;
+const lineHeight = viewport.lineHeight;
+const titleBarH = viewport.titleBarH;
+const statusBarHeight = viewport.statusBarHeight;
+const visibleRows = viewport.visibleRows;
+const ensureCursorVisible = viewport.ensureCursorVisible;
+const clampScroll = viewport.clampScroll;
+const qpcNow = viewport.qpcNow;
+
+test {
+    // Include main.zig (and its remaining input-frame test) in this root.
+    _ = @import("main.zig");
+}
+
+test "scroll frames match a clean repaint at fractional positions in both directions" {
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, ("const value = 123; // scrolling text and highlights\n\n" ** 40));
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    // Keep selection and scrollbar visible without depending on blink time.
+    editor.anchor = 0;
+    editor.cursor = 80;
+    app_local.viewport.sb_dragging = true;
+    defer app_local.viewport.sb_dragging = false;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(
+        a,
+    );
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+    const r = paneRect(a, 0);
+    app_local.layout.draw_x0 = r.x;
+    app_local.layout.draw_y0 = r.y;
+    app_local.layout.draw_w = r.w;
+    app_local.layout.draw_h = r.h;
+
+    const Snapshot = struct {
+        fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
+            app.renderer.flushGraphics();
+            platform.gdiFlush();
+            return app.renderer.readbackPixels(ma);
+        }
+        fn full(app: *App) !void {
+            try app.renderer.beginBackFrame();
+            app.renderer.beginFrame();
+            app.renderer.clear(app.theme.background);
+            app.renderer.fillRect(0, 0, @floatFromInt(app.window.client_w), titleBarH(), app.renderer.overlay_bg_brush);
+            app.renderer.fillRect(
+                0,
+                @as(f32, @floatFromInt(app.window.client_h)) - statusBarHeight(app),
+                @floatFromInt(app.window.client_w),
+                statusBarHeight(app),
+                app.renderer.overlay_bg_brush,
+            );
+            app.workspace.editor.viewport.scroll_yoff = activePaneYOff(app);
+            drawPaneBody(app, true);
+            app.painter.last_painted_px = app.workspace.editor.viewport.scroll_px;
+        }
+    };
+
+    const positions = [_]f32{ 0.4, 0.8, 1.2, 8.7, 20.3, 41.8, 60.2, 40.6, 19.1, 2.7, 0.0 };
+    var panes = [_]Pane{
+        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 1, .scroll_line = 0, .scroll_x = 0 },
+    };
+    defer {
+        app_local.layout.panes = .empty;
+        app_local.layout.active_pane = 0;
+        app_local.layout.two_vertical = false;
+        app_local.layout.line_wrap = false;
+    }
+    // Single pane, both horizontal/vertical split sides, and wrapped text.
+    for (0..12) |scenario| {
+        const layout = scenario % 6;
+        const size_delta: i32 = @intCast(scenario / 6);
+        app_local.window.client_w = 480 + size_delta;
+        app_local.window.client_h = 320 + size_delta;
+        if (app_local.window.client_w != app_local.renderer.backSize().w or app_local.window.client_h != app_local.renderer.backSize().h) {
+            if (app_local.renderer.graphics) |graphics| _ = render.gdip.GdipDeleteGraphics(graphics);
+            app_local.renderer.graphics = null;
+            try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+        }
+        app_local.layout.panes.items = if (layout > 0 and layout < 5) &panes else &.{};
+        app_local.layout.active_pane = if (layout == 2 or layout == 4) 1 else 0;
+        app_local.layout.two_vertical = layout == 3 or layout == 4;
+        app_local.layout.line_wrap = layout == 5;
+        const area = paneRect(a, app_local.layout.active_pane);
+        app_local.layout.draw_x0 = area.x;
+        app_local.layout.draw_y0 = area.y;
+        app_local.layout.draw_w = area.w;
+        app_local.layout.draw_h = area.h;
+        app_local.workspace.editor.viewport.scroll_px = 0;
+        app_local.workspace.editor.viewport.scroll_line = 0;
+        // Warm number/text strips so cache-miss rasterization differences
+        // do not obscure framebuffer history or alpha accumulation bugs.
+        for (0..8) |_| try Snapshot.full(a);
+        for (positions, 0..) |px, frame| {
+            app_local.workspace.editor.viewport.scroll_px = 0;
+            app_local.workspace.editor.viewport.scroll_line = 0;
+            try Snapshot.full(a);
+            // Replay a continuous sequence without clearing between frames.
+            app_local.viewport.sb_dragging = true;
+            for (positions[0 .. frame + 1]) |step_px| {
+                app_local.workspace.editor.viewport.scroll_px = step_px;
+                app_local.workspace.editor.viewport.scroll_line = @intFromFloat(@floor(step_px / lineHeight(
+                    a,
+                )));
+                if (!scrollStepPaint(
+                    a,
+                )) try Snapshot.full(a);
+            }
+            // Repeated overdraw and the final fade-to-zero frame must both
+            // restore the text/highlights below the translucent scrollbar.
+            app_local.viewport.sb_dragging = frame % 2 == 0;
+            for (0..3) |_| {
+                if (!scrollbarOnlyPaint(
+                    a,
+                )) try Snapshot.full(a);
+            }
+            const actual = try Snapshot.read(alloc, a);
+            defer alloc.free(actual);
+            try Snapshot.full(a);
+            const expected = try Snapshot.read(alloc, a);
+            defer alloc.free(expected);
+            var differences: usize = 0;
+            for (actual, expected) |pa, pe| {
+                if (pa != pe) differences += 1;
+            }
+            if (differences > 0) {
+                // Report the region: a whole-frame spread points at paint state,
+                // a single band at the incremental path's geometry.
+                const bw3: usize = @intCast(app_local.renderer.backSize().w);
+                var minx: usize = 1 << 30;
+                var miny: usize = 1 << 30;
+                var maxx: usize = 0;
+                var maxy: usize = 0;
+                for (actual, 0..) |pa, idx3| {
+                    if (pa == expected[idx3]) continue;
+                    const xx = idx3 % bw3;
+                    const yy = idx3 / bw3;
+                    if (xx < minx) minx = xx;
+                    if (xx > maxx) maxx = xx;
+                    if (yy < miny) miny = yy;
+                    if (yy > maxy) maxy = yy;
+                }
+                std.debug.print("scenario={d}, scroll px={d:.1}: {d} px differ, bbox x[{d}..{d}] y[{d}..{d}]\n", .{ scenario, px, differences, minx, maxx, miny, maxy });
+            }
+            try std.testing.expectEqual(@as(usize, 0), differences);
+        }
+    }
+}
+
+test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
+    // The scroll fast path shifts the back buffer and redraws only the
+    // exposed band + scrollbar column; its output must be pixel-identical
+    // to a full recompose at the same position.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, ("const value = 123; // scrolling text and highlights\n\n" ** 60));
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    editor.anchor = 0;
+    editor.cursor = 80;
+    app_local.viewport.sb_dragging = true; // scrollbar visible deterministically
+    app_local.window.show_line_numbers = false; // ISOLATE: gutter digits off
+    defer app_local.viewport.sb_dragging = false;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+    const r = paneRect(a, 0);
+    app_local.layout.draw_x0 = r.x;
+    app_local.layout.draw_y0 = r.y;
+    app_local.layout.draw_w = r.w;
+    app_local.layout.draw_h = r.h;
+
+    const Snapshot2 = struct {
+        fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
+            app.renderer.flushGraphics();
+            platform.gdiFlush();
+            return app.renderer.readbackPixels(ma);
+        }
+        fn full(app: *App) !void {
+            try app.renderer.beginBackFrame();
+            app.renderer.beginFrame();
+            app.renderer.clear(app.theme.background);
+            app.renderer.fillRect(0, 0, @floatFromInt(app.window.client_w), titleBarH(), app.renderer.overlay_bg_brush);
+            app.renderer.fillRect(
+                0,
+                @as(f32, @floatFromInt(app.window.client_h)) - statusBarHeight(app),
+                @floatFromInt(app.window.client_w),
+                statusBarHeight(app),
+                app.renderer.overlay_bg_brush,
+            );
+            app.workspace.editor.viewport.scroll_yoff = activePaneYOff(app);
+            drawPaneBody(app, true);
+            app.painter.last_painted_px = app.workspace.editor.viewport.scroll_px;
+        }
+    };
+
+    // Whole-pixel deltas in both directions, wrap on and off. Each frame:
+    // paint a clean baseline at `prev`, then advance to `px` through the
+    // shift fast path and compare against a clean render at `px`.
+    const lh = lineHeight(a);
+    const steps = [_]f32{ 3, 5, 11, 26, 41, 68, 95, 60, 33, 12, 4, 0 };
+    for ([_]bool{ false, true }) |wrap_mode| {
+        app_local.layout.line_wrap = wrap_mode;
+        app_local.painter.strip_salt +%= 1; // wrap strips never share keys
+        var prev: f32 = 0;
+        for (steps) |px| {
+            const from = @as(i64, @intFromFloat(prev));
+            const to = @as(i64, @intFromFloat(@round(px * lh * 0.25)));
+            const target: f32 = @floatFromInt(to);
+            app_local.window.last_input_tick = platform.nowTicks(); // caret deterministically on
+            // baseline frame at `from`
+            app_local.workspace.editor.viewport.scroll_px = @floatFromInt(from);
+            app_local.workspace.editor.viewport.scroll_line = @intFromFloat(@floor(app_local.workspace.editor.viewport.scroll_px / lh));
+            app_local.workspace.editor.viewport.scroll_yoff = 0;
+            try Snapshot2.full(a);
+            // tween frame at `target` through the fast path
+            app_local.painter.scroll_frame_clean = true;
+            app_local.workspace.editor.viewport.scroll_px = target;
+            app_local.workspace.editor.viewport.scroll_line = @intFromFloat(@floor(target / lh));
+            app_local.workspace.editor.viewport.scroll_yoff = activePaneYOff(a);
+            const took_fast = scrollStepPaint(a);
+            const actual = try Snapshot2.read(alloc, a);
+            defer alloc.free(actual);
+            try Snapshot2.full(a);
+            const expected = try Snapshot2.read(alloc, a);
+            defer alloc.free(expected);
+            var differences: usize = 0;
+            var minx: usize = 1 << 30;
+            var miny: usize = 1 << 30;
+            var maxx: usize = 0;
+            var maxy: usize = 0;
+            const bw2: usize = @intCast(app_local.renderer.backSize().w);
+            for (actual, 0..) |pa, idx| {
+                if (pa != expected[idx]) {
+                    differences += 1;
+                    const dx = idx % bw2;
+                    const dy = idx / bw2;
+                    if (dx < minx) minx = dx;
+                    if (dx > maxx) maxx = dx;
+                    if (dy < miny) miny = dy;
+                    if (dy > maxy) maxy = dy;
+                }
+            }
+            if (differences > 0) {
+                std.debug.print("wrap={} from={d} to={d} fast={}: {d} px differ bbox x[{d}..{d}] y[{d}..{d}]\n", .{ wrap_mode, from, to, took_fast, differences, minx, maxx, miny, maxy });
+                var shown: usize = 0;
+                for (actual, 0..) |pa, idx| {
+                    if (pa != expected[idx] and shown < 6) {
+                        shown += 1;
+                        std.debug.print("  ({d},{d}): got {x:0>6} want {x:0>6}\n", .{ idx % bw2, idx / bw2, pa, expected[idx] });
+                    }
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 0), differences);
+            prev = target;
+        }
+    }
+}
+
+test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
+    // The c9 migration listed "DWrite solves font fallback (CJK/emoji)" as
+    // a goal, but the original port built the text format on the embedded-
+    // font-only collection with no fallback chain — Chinese rendered as
+    // tofu, exactly like GDI+. This locks the chain (probe) and the draw
+    // path (real ink) in place.
+    const alloc = std.testing.allocator;
+    const th = theme.Theme{};
+    var r: render.Renderer = .{};
+    try r.startup();
+    r.tryUpgradeToD2d();
+    defer r.shutdown();
+    // D2D-specific chain; skips when the backend is pinned to gdip.
+    if (r.backend != .d2d) return error.SkipZigTest;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
+    defer r.destroyBackBuffer();
+    try r.beginBackFrame();
+    try r.createMeasureContext(dc);
+    var font_name: [64:0]u16 = @splat(0);
+    const fn_len = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
+    font_name[fn_len] = 0;
+    try r.makeResources(@ptrCast(&font_name), th);
+
+    // Fallback chain: CJK and emoji map to a system font that HAS the
+    // glyph; Latin is covered by the embedded font and maps to nothing.
+    try std.testing.expect(render.fallbackGlyphAvailable(0x4E2D)); // 中
+    try std.testing.expect(render.fallbackGlyphAvailable(0x1F600)); // 😀
+    try std.testing.expect(!render.fallbackGlyphAvailable('A'));
+
+    // Draw path: a real 中 is a dense 4-stroke glyph (~200 ink px at 14pt);
+    // a tofu box outline would be far thinner. Emoji must be visible at
+    // all (outline present in the monochrome case).
+    const draws = [_][]const u8{ "中", "\u{1F600}" };
+    // 中 is a dense 4-stroke glyph (~106 ink px at 14pt/100% DPI); a hollow
+    // tofu box outline would be ~50. 80 separates them with margin on both
+    // sides.
+    const floors = [_]usize{ 80, 20 };
+    for (draws, floors) |text, floor| {
+        r.beginFrame();
+        r.clear(th.background);
+        r.drawText(text, 4, 4, r.white_brush);
+        const px = try r.readbackPixels(alloc);
+        defer alloc.free(px);
+        var ink: usize = 0;
+        for (px) |p| {
+            if ((p & 0x00FFFFFF) != (th.background & 0x00FFFFFF)) ink += 1;
+        }
+        if (ink <= floor) std.debug.print("draw {s}: ink={d} floor={d}\n", .{ text, ink, floor });
+        try std.testing.expect(ink > floor);
+    }
+
+    // Measurement picks up fallback advances (full-width CJK ≈ 1em each,
+    // well past half the line grid), so caret/column math stays honest.
+    const cjk_w = r.measureText("中文测试");
+    try std.testing.expect(cjk_w > 4.0 * r.line_height * 0.5);
+}
+
+test "d2d windowed swapchain present path works" {
+    // The completion criterion for the D2D backend: presentation through a
+    // flip-model swapchain (CopyResource canvas -> back buffer, then
+    // Present), not the full-frame CPU readback. Needs a real window,
+    // created but never shown.
+    const alloc = std.testing.allocator;
+    const th = theme.Theme{};
+    const inst = platform.moduleHandle();
+    var cls_buf: [64:0]u16 = @splat(0);
+    const cl = try std.unicode.utf8ToUtf16Le(cls_buf[0..], "focusZ_present_test");
+    cls_buf[cl] = 0;
+    const wc = w.WNDCLASSW{
+        .style = 0,
+        .lpfnWndProc = w.DefWindowProcW,
+        .hInstance = inst,
+        .hCursor = null,
+        .lpszClassName = @ptrCast(&cls_buf),
+        .hbrBackground = null,
+        .hIcon = null,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .lpszMenuName = null,
+    };
+    _ = platform.registerClass(&wc);
+    const hwnd = platform.createWindowEx(0, @ptrCast(&cls_buf), @ptrCast(&cls_buf), w.WS_OVERLAPPEDWINDOW, 0, 0, 340, 100, null, null, inst, null) orelse return error.Win32Failed;
+    defer platform.destroyWindowRaw(hwnd);
+
+    var r: render.Renderer = .{};
+    try r.startup();
+    r.tryUpgradeToD2d();
+    defer r.shutdown();
+    if (r.backend != .d2d) return error.SkipZigTest; // pinned to gdip
+    r.attachHwnd(hwnd);
+    const dc = platform.getDC(hwnd);
+    defer platform.releaseDC(hwnd, dc);
+    try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
+    defer r.destroyBackBuffer();
+    try std.testing.expect(r.swapchain != null); // windowed means swapchain
+    try r.createMeasureContext(dc);
+    var font_name: [64:0]u16 = @splat(0);
+    const fl = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
+    font_name[fl] = 0;
+    try r.makeResources(@ptrCast(&font_name), th);
+
+    // Two full cycles through the real present path (flip rotates the back
+    // buffer between them), then verify the canvas content survived.
+    var frame: usize = 0;
+    while (frame < 2) : (frame += 1) {
+        try r.beginBackFrame();
+        r.beginFrame();
+        r.clear(th.background);
+        r.drawText("swap", 4, 4, r.white_brush);
+        try std.testing.expect(r.present(dc, 320, 64));
+    }
+    const px = try r.readbackPixels(alloc);
+    defer alloc.free(px);
+    var ink: usize = 0;
+    for (px) |p| {
+        if ((p & 0x00FFFFFF) != (th.background & 0x00FFFFFF)) ink += 1;
+    }
+    if (ink <= 100) std.debug.print("swapchain frame: ink={d}\n", .{ink});
+    try std.testing.expect(ink > 100);
+}
+
+test "overlay and palette input fields accept clipboard paste" {
+    // Ctrl+V used to fall into the empty else of both the in-window overlay
+    // key router and the palette window's wndProc — paste was dead in every
+    // popup (Ctrl+F/H/G, Alt+X, Ctrl+P, Ctrl+Shift+F). Lock the field-level
+    // behavior in; this roundtrips through the REAL clipboard, so running
+    // the tests briefly replaces clipboard content.
+    const alloc = std.testing.allocator;
+    const em = @import("editor_manager.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+
+    // copy -> read roundtrip (context-free read is what the popups use)
+    em.clipboardCopy(a, "paste me");
+    const back = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
+    defer alloc.free(back);
+    try std.testing.expectEqualStrings("paste me", back);
+
+    // multi-line paste collapses CR/LF into spaces in single-line fields
+    em.clipboardCopy(a, "foo\r\nbar");
+    openOverlay(a, .find);
+    overlayPaste(a);
+    try std.testing.expectEqualStrings("foo bar", a.overlay.text[0..a.overlay.len]);
+
+    // replace overlay: field 1 edits the replacement, field 0 the pattern
+    openOverlay(a, .replace);
+    a.overlay.field = 1;
+    overlayPaste(a);
+    try std.testing.expectEqualStrings("foo bar", a.overlay.replace_text[0..a.overlay.replace_len]);
+    a.overlay.field = 0;
+    overlayPaste(a);
+    try std.testing.expectEqualStrings("foo bar", a.overlay.text[0..a.overlay.len]);
+
+    // go-to-line takes digits
+    em.clipboardCopy(a, "42");
+    openOverlay(a, .go_to_line);
+    overlayPaste(a);
+    try std.testing.expectEqualStrings("42", a.overlay.text[0..a.overlay.len]);
+
+    // the Y/N confirm prompt has no input field: paste is a no-op
+    em.clipboardCopy(a, "Y");
+    a.confirm.show();
+    openOverlay(a, .confirm);
+    overlayPaste(a);
+    try std.testing.expectEqual(@as(usize, 0), a.overlay.len);
+    a.confirm.close(.cancel);
+
+    // palette window input line (commands mode: no window/search, pure append)
+    var p: palette.Palette = .{};
+    p.app = a;
+    p.mode = .commands;
+    p.paste();
+    try std.testing.expectEqualStrings("Y", p.text_buf[0..p.text_len]);
+}
+
+test "copy never scrolls the viewport (half-visible caret line)" {
+    // User report: scrolled to the bottom with the last line half-visible,
+    // Ctrl+C jumped the view down to reveal the line fully. Copy mutates
+    // nothing and must never run the cursor-follow. Also locks in focus
+    // semantics: no selection copies the WHOLE line — which used to be
+    // unreachable (the keymap consumed Ctrl+C and did nothing without a
+    // selection).
+    const alloc = std.testing.allocator;
+    const command_mod = @import("actions.zig");
+    const em = @import("editor_manager.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n" ** 100);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+
+    // Caret on the last text row; the viewport shows it as the partial
+    // bottom row (rows = floor means the row after the last full one is
+    // always cut mid-height). Line-aligned scroll, the state clampScroll
+    // keeps — only the cursor-follow would move it.
+    const caret_line = buffer.lineCount() - 2; // "hello" row; -1 is the empty trailing row
+    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    editor.anchor = editor.cursor;
+    const rows = visibleRows(a);
+    const sl: usize = caret_line - rows + 1;
+    a.workspace.editor.viewport.scroll_line = sl;
+    clampScroll(a);
+    const settled_px = a.workspace.editor.viewport.scroll_px;
+    const settled_target = a.workspace.editor.viewport.scroll_px_target;
+    try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line); // setup: clamp keeps it
+
+    // no selection: whole-line copy, viewport must not move
+    command_mod.execute(a, .copy);
+    try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line);
+    try std.testing.expectEqual(settled_px, a.workspace.editor.viewport.scroll_px);
+    try std.testing.expectEqual(settled_target, a.workspace.editor.viewport.scroll_px_target);
+
+    // selection ending on the partial caret row: selection copied,
+    // viewport must not move
+    editor.anchor = buffer.lineColToByte(caret_line - 1, 0);
+    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    a.workspace.editor.viewport.scroll_line = sl;
+    clampScroll(a);
+    command_mod.execute(a, .copy);
+    try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line);
+    try std.testing.expectEqual(settled_px, a.workspace.editor.viewport.scroll_px);
+    try std.testing.expectEqual(settled_target, a.workspace.editor.viewport.scroll_px_target);
+    const sel = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
+    defer alloc.free(sel);
+    try std.testing.expect(std.mem.indexOf(u8, sel, "hello") != null);
+
+    // no selection on a text line copies the whole line (focus semantics)
+    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    editor.anchor = editor.cursor;
+    command_mod.execute(a, .copy);
+    const line = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
+    defer alloc.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, "hello") != null);
+}
+
+test "arrow-key cursor follow starts a tween that survives afterEdit" {
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    // Regression: afterEdit ran ensureCursorVisible(a, ) then clampScroll(a, );
+    // clampScroll -> syncScrollPx(a, ) cancelled the cursor-chasing tween and
+    // snapped px back to the stale app_local.workspace.editor.viewport.scroll_line, so holding Down moved the
+    // caret off-screen without the viewport ever scrolling.
+    var buffer = try Buffer.init(alloc, ("line of text\n") ** 200);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    defer {
+        app_local.layout.panes = .empty;
+        app_local.layout.active_pane = 0;
+        app_local.workspace.editor.viewport.scroll_anim_active = false;
+        app_local.workspace.editor.viewport.scroll_line = 0;
+        syncScrollPx(
+            a,
+        );
+        app_local.workspace.editor.viewport.scroll_x = 0;
+    }
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(
+        a,
+    );
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+    // Borrow a stack slot for app_local.workspace.file_paths.items (updateTitle reads
+    // items[app_local.workspace.active]): growing the global list with the testing allocator
+    // would flag its backing store as a test leak.
+    var paths = [_]?[]u8{null};
+    const saved_paths = app_local.workspace.file_paths.items;
+    defer app_local.workspace.file_paths.items = saved_paths;
+    app_local.workspace.file_paths.items = paths[0..];
+
+    app_local.workspace.editor.viewport.scroll_line = 0;
+    syncScrollPx(
+        a,
+    );
+    const rows = visibleRows(
+        a,
+    );
+    try std.testing.expect(rows < buffer.lineCount()); // viewport smaller than file
+    const below = rows + 3; // a few rows past the last visible line
+    editor.cursor = buffer.lineColToByte(below, 0);
+    editor.anchor = editor.cursor;
+
+    afterEdit(a, null);
+
+    // The follow tween must still be alive with the caret row as the last
+    // visible row — not cancelled and rewound to the old scroll position.
+    try std.testing.expect(app_local.workspace.editor.viewport.scroll_anim_active);
+    const want_target = @as(f32, @floatFromInt(below - rows + 1)) * lineHeight(
+        a,
+    );
+    try std.testing.expectEqual(want_target, app_local.workspace.editor.viewport.scroll_px_target);
+}
+
+test "startup load path keeps the trailing empty row (real file)" {
+    // Regression (user report): after launching with the file on the command
+    // line, scrolling to the end stopped one line short; reopening via Ctrl+P
+    // fixed it — the two paths disagreed about the trailing empty row.
+    const alloc = std.testing.allocator;
+    var wbuf: [1024:0]u16 = @splat(0);
+    const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], "src/paint.zig");
+    wbuf[n] = 0;
+    const content = try file_io.loadFile(alloc, @ptrCast(&wbuf));
+    defer alloc.free(content);
+    try std.testing.expect(content.len > 0);
+    try std.testing.expectEqual(@as(u8, '\n'), content[content.len - 1]);
+    const norm = stripCrlf(content);
+    var buf = try Buffer.init(alloc, content[0..norm.len]);
+    defer buf.deinit();
+    // 行数 = 磁盘换行数 + 1（文件以换行结尾时，buffer 模型保留尾部空行）。
+    // 断言按读到的内容推导，不再硬编码 1127：这条回归与源文件行数无关，硬编码
+    // 会让任何对 src/paint.zig 的增删（P3/P4 会动这个文件）变成假红。
+    var newlines: usize = 0;
+    for (content[0..norm.len]) |ch| {
+        if (ch == '\n') newlines += 1;
+    }
+    try std.testing.expectEqual(newlines + 1, buf.lineCount());
+}
+
+test "last line is fully visible at max scroll" {
+    // Regression (user report): scrolling to the end clipped the last line
+    // and left the SECOND-to-last as the bottom-most fully visible row.
+    // visibleRows counted the full pane height, but rows start at padTop, so
+    // it assumed one more row fits than the pane really shows.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, ("bottom line\n") ** 100);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    // Fractional line height like real DPI scaling (14pt * 1.2 * 200%).
+    app_local.renderer.line_height = 33.6;
+    app_local.renderer.dpi_scale = 2.0;
+
+    // Wheel/drag both clamp through these; scroll far past the end.
+    a.workspace.editor.viewport.scroll_line = 1_000_000;
+    a.workspace.editor.viewport.scroll_px = 1e9;
+    a.workspace.editor.viewport.scroll_px_target = 1e9;
+    clampScroll(
+        a,
+    );
+
+    const rows = visibleRows(
+        a,
+    );
+    const r = paneRect(a, 0);
+    try std.testing.expectEqual(buffer.lineCount() -| rows, a.workspace.editor.viewport.scroll_line);
+    // The bottom-most visible row must end INSIDE the pane.
+    const last_row_bottom = padTop(a) + @as(f32, @floatFromInt(rows)) * lineHeight(
+        a,
+    );
+    try std.testing.expect(last_row_bottom <= r.h + 0.01);
+    // And the max pixel scroll must reveal the final line's bottom edge.
+    const max_px = maxScrollPx(
+        a,
+    );
+    const content_bottom = padTop(a) + @as(f32, @floatFromInt(buffer.lineCount())) * lineHeight(
+        a,
+    );
+    try std.testing.expect(max_px + r.h >= content_bottom - 0.01);
+}
+
+test "replace all swaps every occurrence and is undoable" {
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "alpha beta gamma alpha\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+
+    // Ctrl+H flow: find field -> committed needle, replace field -> repl
+    const needle = "alpha";
+    const repl = "omega";
+    @memcpy(a.overlay.find_text[0..needle.len], needle);
+    a.overlay.find_len = needle.len;
+    @memcpy(a.overlay.replace_text[0..repl.len], repl);
+    a.overlay.replace_len = repl.len;
+
+    replaceAll(
+        a,
+    );
+    var got: [64]u8 = undefined;
+    const n1 = buffer.copyRange(0, buffer.len, &got).len;
+    try std.testing.expectEqualStrings("omega beta gamma omega\n", got[0..n1]);
+    try std.testing.expect(editor.dirty);
+
+    // one undo group: a single Ctrl+Z reverts the whole replace-all
+    try editor.undo();
+    const n2 = buffer.copyRange(0, buffer.len, &got).len;
+    try std.testing.expectEqualStrings("alpha beta gamma alpha\n", got[0..n2]);
+}
+
+test "click column mapping accounts for the pane origin" {
+    // A click in the RIGHT pane must measure its column from that pane's
+    // text origin (paneRect.x + gutter + pad); without r.x the caret always
+    // landed at end-of-line in every non-first pane.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = std.heap.page_allocator;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes = .empty;
+        app_local.layout.active_pane = 0;
+    }
+    var buffer = try Buffer.init(alloc, "abcdefabcdefabcdef\n" ** 40);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    var panes = [_]Pane{
+        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+    };
+    app_local.layout.panes.items = &panes;
+    app_local.layout.active_pane = 1; // right pane (r.x = client_w/2)
+
+    const r = paneRect(a, 1);
+    const gutter = gutterWidth(
+        a,
+    );
+    const pad = padLeft(
+        a,
+    );
+    const line_len: usize = "abcdefabcdefabcdef".len;
+
+    // click at the very start of the right pane's text -> col 0
+    {
+        const ht = widgets.editors.hitTest(a, @intFromFloat(r.x + gutter + pad + 1.0), @intFromFloat(r.y + 4.0));
+        try std.testing.expectEqual(@as(usize, 0), ht.line);
+        try std.testing.expect(ht.col <= 1);
+    }
+    // click ~3 chars in -> col around 3 (never end-of-line)
+    {
+        const ht = widgets.editors.hitTest(a, @intFromFloat(r.x + gutter + pad + app_local.viewport.char_advance * 3.0 + 2.0), @intFromFloat(r.y + 4.0));
+        try std.testing.expect(ht.col >= 2 and ht.col <= 4);
+    }
+    // sanity: the same click x WITHOUT the pane offset (left pane semantics)
+    // used to map past the whole line
+    try std.testing.expect(line_len > 4);
+}
+
+test "clicking back to a pane after split shows its own scroll, not the other's" {
+    // User repro: split right -> wheel right -> click left + wheel -> click
+    // back right: the right pane showed the LEFT pane's view until scrolled.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = std.heap.page_allocator; // render caches
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes = .empty;
+        app_local.layout.active_pane = 0;
+        app_local.layout.two_vertical = false;
+    }
+    var buffer = try Buffer.init(alloc, "line number 000 of the file\n" ** 200);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    // manager arrays grow via a.allocator (splitPane), so seed/free them with
+    // the same allocator (page); the buffer/editor live on this stack frame.
+    const m_alloc = app_local.allocator;
+    try app_local.workspace.buffers.append(m_alloc, &buffer);
+    try app_local.workspace.editors.append(m_alloc, &editor);
+    try app_local.workspace.file_paths.append(m_alloc, null); // parallel-array invariant
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(m_alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(m_alloc);
+        app_local.workspace.file_paths.clearRetainingCapacity();
+        app_local.workspace.file_paths.deinit(m_alloc);
+        app_local.workspace.scroll_lines.clearRetainingCapacity();
+        app_local.workspace.scroll_lines.deinit(m_alloc);
+        app_local.workspace.had_crlf.clearRetainingCapacity();
+        app_local.workspace.had_crlf.deinit(m_alloc);
+        app_local.workspace.file_mtimes.clearRetainingCapacity();
+        app_local.workspace.file_mtimes.deinit(m_alloc);
+    }
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+
+    var panes_storage: [4]Pane = undefined;
+    panes_storage[0] = .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 };
+    app_local.layout.panes.items = panes_storage[0..1];
+    defer app_local.layout.panes = .empty;
+
+    const Snap = struct {
+        fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
+            app.renderer.flushGraphics();
+            platform.gdiFlush();
+            return app.renderer.readbackPixels(ma);
+        }
+        fn full(app: *App, hdc: w.HDC) void {
+            app.painter.need_full = true;
+            app.painter.invalidated = false;
+            app.painter.inc_pending = .none;
+            paint(app, hdc);
+        }
+        fn wheel(app: *App, hdc: w.HDC, notches: i32) void {
+            // Retarget and force-complete: the tween runs on real time
+            // (qpcNow), which a test loop cannot advance — emulate the
+            // user's final frame (tween landed, one incremental paint).
+            var k: i32 = 0;
+            while (k < notches) : (k += 1) {
+                startScrollTween(app, app.workspace.editor.viewport.scroll_px_target + 120.0); // wheel down: target -= negative delta
+                app.workspace.editor.viewport.scroll_px = app.workspace.editor.viewport.scroll_px_target;
+                app.workspace.editor.viewport.scroll_line = @intFromFloat(@max(0.0, @floor(app.workspace.editor.viewport.scroll_px / lineHeight(app))));
+                app.workspace.editor.viewport.scroll_anim_active = false;
+                app.painter.invalidated = true;
+                app.painter.inc_pending = .scroll;
+                paint(app, hdc);
+            }
+        }
+    };
+
+    // 1) split right through the REAL command path: focus duplicates the
+    // editor (independent viewport) over the same buffer
+    splitPane(a, false);
+    try std.testing.expectEqual(@as(usize, 2), a.layout.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), a.layout.active_pane);
+    Snap.full(a, mem_dc);
+
+    // 2) wheel the RIGHT pane — TWEEN FRAMES ONLY (no full paints between)
+    Snap.wheel(a, mem_dc, 3);
+    const right_scroll = a.workspace.editor.viewport.scroll_line;
+    try std.testing.expect(right_scroll > 0);
+
+    // 3) click LEFT (activate + full), wheel LEFT
+    activatePane(a, 0);
+    Snap.full(a, mem_dc);
+    Snap.wheel(a, mem_dc, 2);
+    const left_scroll = a.workspace.editor.viewport.scroll_line;
+    try std.testing.expect(left_scroll > 0);
+
+    // 4) click back RIGHT (activate + full) — exactly WM_LBUTTONDOWN
+    activatePane(a, 1);
+    Snap.full(a, mem_dc);
+
+    const actual = try Snap.read(alloc, a);
+    defer alloc.free(actual);
+
+    // candidate A: clean render with each pane at ITS OWN scroll (correct)
+    Snap.full(a, mem_dc);
+    const correct = try Snap.read(alloc, a);
+    defer alloc.free(correct);
+
+    // guard: the render must match a clean paint with each pane at ITS OWN
+    // editor's viewport (split = independent editors, focus semantics).
+    const bw: usize = @intCast(app_local.renderer.backSize().w);
+    var diff_correct: usize = 0;
+    for (actual, 0..) |pa, idx| {
+        if (idx % bw < bw / 2) continue; // left pane not under test
+        if (pa != correct[idx]) diff_correct += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), diff_correct);
+}
+
+test "wheel-scrolling the active pane in a two-pane layout repaints it" {
+    // Regression (user report): after splitting, wheel-scrolling the new
+    // (right) pane left the display stale until a click forced a full paint.
+    // This drives the exact production sequence — two panes, right active,
+    // wheel tween advanced by timer ticks through the real paint() dispatch —
+    // and compares BOTH panes against a clean full render.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    // paint() drives the real dispatcher, whose caches allocate with the
+    // App allocator and live for the process lifetime — an arena-style
+    // allocator keeps the leak checker out of the render cache's business.
+    const cache_alloc = std.heap.page_allocator;
+    app_local.allocator = cache_alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes = .empty;
+        app_local.layout.active_pane = 0;
+        app_local.layout.two_vertical = false;
+    }
+    var buffer_l = try Buffer.init(alloc, ("LEFT left left left left\n") ** 120);
+    defer buffer_l.deinit();
+    var editor_l = Editor.init(alloc, &buffer_l);
+    defer editor_l.deinit();
+    var buffer_r = try Buffer.init(alloc, ("RIGHT right right right\n") ** 120);
+    defer buffer_r.deinit();
+    var editor_r = Editor.init(alloc, &buffer_r);
+    defer editor_r.deinit();
+    app_local.workspace.buffer = &buffer_r;
+    app_local.workspace.editor = &editor_r;
+    try app_local.workspace.buffers.append(alloc, &buffer_l);
+    try app_local.workspace.buffers.append(alloc, &buffer_r);
+    try app_local.workspace.editors.append(alloc, &editor_l);
+    try app_local.workspace.editors.append(alloc, &editor_r);
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(alloc);
+    }
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    // two side-by-side panes over the same buffer; the right one is active
+    var panes = [_]Pane{
+        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 1, .scroll_line = 0, .scroll_x = 0 },
+    };
+    app_local.layout.panes.items = &panes;
+    app_local.layout.active_pane = 1;
+
+    const Snap = struct {
+        fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
+            app.renderer.flushGraphics();
+            platform.gdiFlush();
+            return app.renderer.readbackPixels(ma);
+        }
+        fn clean(app: *App, hdc: w.HDC) void {
+            // a full render at the CURRENT state, exactly like paintFullFrame
+            app.painter.need_full = true;
+            app.painter.invalidated = false;
+            app.painter.inc_pending = .none;
+            paint(app, hdc);
+        }
+    };
+
+    // Baseline: full paint at the starting scroll (as after any real
+    // invalidation — e.g. the mouse-move proximity handler).
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+
+    // Wheel down over the active (right) pane: tween + timer-driven frames
+    // through the REAL paint dispatch, exactly like WM_TIMER does.
+    startScrollTween(a, app_local.workspace.editor.viewport.scroll_px_target - 120.0);
+    var guard: usize = 0;
+    while (app_local.workspace.editor.viewport.scroll_anim_active and guard < 100) : (guard += 1) {
+        _ = updateScrollTween(a);
+        app_local.painter.invalidated = true;
+        app_local.painter.inc_pending = .scroll;
+        paint(a, mem_dc);
+    }
+    try std.testing.expect(!app_local.workspace.editor.viewport.scroll_anim_active); // tween completed
+    try std.testing.expect(app_local.workspace.editor.viewport.scroll_px_target < 120.0 + 1.0); // actually scrolled
+
+    // The frame pump draws one final frame after the tween lands (WM_TIMER
+    // keeps ticking until busy clears) — the loop above may exit with the
+    // last fractional step still unrendered.
+    app_local.painter.invalidated = true;
+    app_local.painter.inc_pending = .scroll;
+    paint(a, mem_dc);
+
+    // Warm the strip cache with one throwaway full render: the first (cold)
+    // render's directly-drawn lines differ from later cache-hit blits by
+    // sub-pixel AA, so both sides of the comparison must be cache-warm.
+    Snap.clean(a, mem_dc);
+
+    const actual = try Snap.read(alloc, a);
+    defer alloc.free(actual);
+    Snap.clean(a, mem_dc);
+    const expected = try Snap.read(alloc, a);
+    defer alloc.free(expected);
+
+    var diff_left: usize = 0;
+    var diff_right: usize = 0;
+    const bw: usize = @intCast(app_local.renderer.backSize().w);
+    for (actual, 0..) |pa, idx| {
+        if (pa != expected[idx]) {
+            if (idx % bw < bw / 2) diff_left += 1 else diff_right += 1;
+        }
+    }
+    if (diff_left > 0 or diff_right > 0) {
+        var min_y: usize = 99999;
+        var max_y: usize = 0;
+        var min_x: usize = 99999;
+        var max_x: usize = 0;
+        for (actual, 0..) |pa, idx| {
+            if (pa != expected[idx] and idx % bw < bw / 2) {
+                const yy = idx / bw;
+                const xx = idx % bw;
+                if (yy < min_y) min_y = yy;
+                if (yy > max_y) max_y = yy;
+                if (xx < min_x) min_x = xx;
+                if (xx > max_x) max_x = xx;
+            }
+        }
+        std.debug.print("two-pane wheel: left pane {d} px differ (bbox x[{d}..{d}] y[{d}..{d}]), right pane {d}\n", .{ diff_left, min_x, max_x, min_y, max_y, diff_right });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diff_left);
+    try std.testing.expectEqual(@as(usize, 0), diff_right);
+}
+
+// ---- theme/tokenizer end-to-end (also covers the live-preview path) ----
+// Live theme preview re-runs makeResources() on every arrow key, so this test
+// switches themes repeatedly on the same Renderer and checks that each token
+// kind really paints with its code_* theme color.
+
+test "token kinds paint with their theme colors across theme switches" {
+    const nord_src =
+        \\[25]
+        \\[colors]
+        \\background0: 000000FF
+        \\code_default: ECEFF4FF
+        \\code_keyword: 81A1C1FF
+        \\code_type: 8FBCBBFF
+        \\code_function: 88C0D0FF
+        \\code_number: D699B5FF
+        \\code_comment: EBCB8BFF
+        \\
+    ;
+    const light_src =
+        \\[25]
+        \\[colors]
+        \\background0: FFFFFFFF
+        \\code_default: 181818FF
+        \\code_keyword: 0000FFFF
+        \\code_type: 008000FF
+        \\code_function: 800080FF
+        \\code_number: FF0000FF
+        \\code_comment: 416529FF
+        \\
+    ;
+    const line = "const Foo = bar(1); // note";
+
+    const wpx: i32 = 480;
+    const hpx: i32 = 48;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const mem = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem);
+    const bmp = platform.createCompatibleBitmap(dc, wpx, hpx);
+    defer platform.deleteObject(bmp);
+    const old_obj = platform.selectObject(mem, bmp);
+    defer _ = platform.selectObject(mem, old_obj);
+
+    var r: render.Renderer = .{};
+    try r.startup();
+    r.tryUpgradeToD2d();
+    defer r.shutdown();
+    try r.createForHdc(mem);
+    try r.createMeasureContext(dc);
+
+    const Probe = struct {
+        fn probe(rend: *render.Renderer, mem_dc: w.HDC, bmp_: anytype, old_: anytype, w_: i32, h_: i32, text: []const u8, bg: u32) ![]u32 {
+            rend.beginFrame();
+            rend.clear(bg);
+            var toks: [64]highlight.Token = undefined;
+            const n = highlight.tokenizeLine(text, &toks);
+            var x: f32 = 4;
+            for (toks[0..n]) |tok| {
+                const seg = text[tok.start .. tok.start + tok.len];
+                rend.drawText(seg, x, 4, rend.tokenBrush(tok.kind));
+                x += rend.measureText(seg);
+            }
+            _ = render.gdip.GdipFlush(rend.graphics, render.gdip.FlushIntentionSync);
+            platform.gdiFlush();
+            const px = try std.testing.allocator.alloc(u32, @intCast(w_ * h_));
+            errdefer std.testing.allocator.free(px);
+            var info: w.BITMAPINFO = std.mem.zeroes(w.BITMAPINFO);
+            info.bmiHeader.biSize = @sizeOf(w.BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = w_;
+            info.bmiHeader.biHeight = -h_;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = w.BI_RGB;
+            // GetDIBits requires the bitmap to be deselected first.
+            _ = platform.selectObject(mem_dc, old_);
+            defer _ = platform.selectObject(mem_dc, bmp_);
+            if (platform.getDIBits(mem_dc, bmp_, 0, @intCast(h_), px.ptr, &info, w.DIB_RGB_COLORS) != h_)
+                return error.ReadbackFailed;
+            for (px) |*p| p.* &= 0x00FFFFFF; // DDB alpha byte is undefined
+            return px;
+        }
+        fn count(px: []const u32, argb: u32) usize {
+            var n: usize = 0;
+            for (px) |p| {
+                if (p == (argb & 0x00FFFFFF)) n += 1;
+            }
+            return n;
+        }
+    };
+
+    // nord: keyword 81A1C1, type 8FBCBB, function 88C0D0, number D699B5,
+    // comment EBCB8B - every kind must leave solid pixels behind.
+    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme.parse(nord_src).?);
+    {
+        const px = try Probe.probe(&r, mem, bmp, old_obj, wpx, hpx, line, 0xFF000000);
+        defer std.testing.allocator.free(px);
+        for ([_]u32{ 0xFF81A1C1, 0xFF8FBCBB, 0xFF88C0D0, 0xFFD699B5, 0xFFEBCB8B }) |want| {
+            try std.testing.expect(Probe.count(px, want) > 0);
+        }
+    }
+    // Switch themes on the same renderer (exactly what live preview does per
+    // keystroke): the new colors must appear and nord's must be gone.
+    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme.parse(light_src).?);
+    {
+        const px = try Probe.probe(&r, mem, bmp, old_obj, wpx, hpx, line, 0xFFFFFFFF);
+        defer std.testing.allocator.free(px);
+        for ([_]u32{ 0xFF0000FF, 0xFF008000, 0xFF800080, 0xFFFF0000, 0xFF416529 }) |want| {
+            try std.testing.expect(Probe.count(px, want) > 0);
+        }
+        try std.testing.expectEqual(@as(usize, 0), Probe.count(px, 0xFF81A1C1));
+        try std.testing.expectEqual(@as(usize, 0), Probe.count(px, 0xFF8FBCBB));
+    }
+}

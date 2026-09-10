@@ -12,6 +12,9 @@
 
   Whitelist: EMPTY from the end of P4 on - palette.zig and notify.zig now call the
              platform layer like everything else, so nothing may hide behind it.
+  Test scaffold (P5): src/test_render.zig builds its own offscreen DCs and reads the
+             pixels back, so it is a boundary file next to src/render* - the pixel
+             suite is what proves the backends, and it needs the raw objects.
   Metrics:   per-file line counts, main.zig lines, whitelist hit counts (curve only).
 
   Usage:
@@ -58,8 +61,10 @@ foreach ($f in $files) {
   # Core boundaries: raw declarations (c.zig), the platform layer, the file-system
   # boundary (file_io.zig - plan 4.1 keeps it) and the process/pipe boundary
   # (build.zig, focus build_system_windows.jai's counterpart).
+  # P5: the render-test scaffold (offscreen DCs + pixel readback) is a boundary too.
   $isCore = ($rel -eq 'src/c.zig') -or ($rel -like 'src/platform/*') -or
-            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build.zig')
+            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build.zig') -or
+            ($rel -eq 'src/test_render.zig')
   $isWhitelisted = $wl -contains $f.Name
   $isRenderBackend = ($rel -like 'src/render*')
   if ($isCore) {

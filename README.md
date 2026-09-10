@@ -1,5 +1,42 @@
 # focusZ (Zig + GDI+)
 
+## 四层架构落地（2026-09-10，P2b-2 / P3 / P4 / P5）
+
+focus 的四层封装在本批次全部就位：**平台层 `src/platform/`**（P1：窗口/消息/系统服务 + 29 个同形
+薄封装）、**事件层 `src/input/`**（P2：消息→事件→键位表/动作）、**组件层 `src/widgets/`**（P4）、
+**渲染器**抽小为 `src/render/{text,strips}.zig`（P3），像素测试脚手架另立 `src/test_render.zig`（P5）。
+每层边界见下文「四层边界」。
+
+- **P2b-2 事件层派发**（`37a33b8`）：wndProc 只做「输入消息 → `input.translate` → `input.push`」，
+  主循环每帧 `beginFrame → 抽干 → widgets/键位派发 → endFrame`（顺序不可换：beginFrame 清上帧
+  派生位，push 在其后）；`keymap.zig` 的 1022 行 switch 整体迁到 `actions.zig::execute`，
+  修饰键判定读 `a.input.mods` 而非 `GetKeyState`；`main.zig` 的 Win32 输入调用清零（hard-A 0）。
+- **P4 组件层**（`51fb195`）：`src/widgets/mod.zig` 提供 `ActiveWidget`/`activeWidget`/`dispatch`/
+  `update`/`hotAt`（focus `main.jai:298` 语义：活动组件先于全局键位表）；overlay（含鼠标列表
+  点击/框外关闭）、build_panel（仅面板可见时的面板内事件）、palette（保留独立窗口 + `Scope.palette`
+  默认键位表，字符输入与 Ctrl+V 仍自处理）、notify（只 update + draw）、editors（`main.hitTest`
+  迁移，**命中数学逐行不变**）；`overlay.kind == .confirm` 泛型化为 `GenericConfirmDialog`；
+  palette/notify 的 raw 调用清零，check_layers 白名单清空。
+- **P3 渲染器缩小拆分**（`90d5898`）：抽出 `src/render/text.zig`（字体集合 / DWrite 回退构建 /
+  测量缓存 / UTF-16 / `fallbackGlyphAvailable`）与 `src/render/strips.zig`（strip 条目 / 每帧预算 /
+  gen 失效 / `drawStrip`）；**双后端与 frame/back buffer/present/shiftFrame 不动**，不可变项
+  （shiftFrame 经 aux 的两段区域拷贝、`frame_bmp` 身份恒定、strip 用第二个 device context、
+  clip 用 ALIASED、设备丢失连续 3 次失败回落 GDI+、增量滚动快速路径判定）全部保持；
+  render.zig **2042 → 1471 行**（新增 text.zig 456 / strips.zig 227，用 `anytype` 接收 Renderer
+  以避免 `src/render/**` 回指 render.zig 的 import 环）。
+- **P5 像素测试迁移 + 分层判据归零**（本批次）：`main.zig` 的 14 个像素/后端测试整体迁到新建的
+  `src/test_render.zig`（`build.zig` 的 `test-render` 根改指它；该文件回指 `main.zig`，
+  输入帧测试仍在本套件内运行）；`tools/check_layers.ps1` 给 `src/test_render.zig` 加测试脚手架
+  例外（可直接建离屏 DC 读像素），于是 **hard-A / hard-B / hard-C 首次全 0**，
+  `check_layers.ps1`（严格模式）不再需要 `-Baseline` 就能 PASS。`main.zig` 1839 → 724 行。
+
+**验收（每阶段同一套命令）**：`zig build`；`zig build test` **68/68**；`zig build test-render`
+**71/71**（D2D）；`FOCUSZ_BACKEND=gdip zig build test-render` **69 pass + 2 skip**；
+`zig fmt --check src` 干净；A6 受控对比（`tools/_regctl.ps1` + `imgdiff.ps1 -Ignore 125,55,40,70`
+对 `tools/baseline/ctl_*_a.png`）smoke 仅 caret 区 1210 px（PASS），typing/overlay/build/split/fonts/wheel
+全 **IDENTICAL**；帧耗时（wheel down）p50 10.13ms / p95 16.69ms / max 37.36ms（P0 基线
+16.51 / 16.91 / 79.75）。**未覆盖**：中文输入法实机打字（需人工交互）。
+
 ## F8 死分支删除 + 构建面板文案修正（2026-09-10，P2b-1）
 
 **F8 是死代码 + 文案自相矛盾**：`main.zig` 的 legacy 键分支里有一个 `VK_F8 → 切换构建面板`，
@@ -568,15 +605,46 @@ focus 原项目是 Jai 语言。本仓库是 Zig 0.16.0 重写。0.16 相比 0.1
 
 ## 架构映射（focus -> 本项目）
 
-| focus (Jai) | 本项目 (Zig) |
-|---|---|
-| `first.jai` | `src/main.zig` |
-| `src/draw.jai` + `modules/Simp` | `src/render.zig` (GDI+ flat API) |
-| `modules/Window_Creation` + `modules/Input` | `src/win32.zig` + wndProc |
-| `src/buffer.jai` | M1 待做（gap buffer / piece table） |
-| `src/history.jai` | M1 待做（undo/redo 命令栈） |
-| `src/langs/*.jai` | ✅ `highlight.zig`（共享 C/Zig 风格 tokenizer，15 种 Token_Kind，未按语言细分） |
-| `config/*.focus-theme` | ✅ `themes/`（focus 的 28 套主题原样复制，命令面板 choose_theme 切换） |
+四层封装（对应 focus 的 platform / Input / widgets / Simp+draw）：
+
+| focus (Jai) | 本项目 (Zig) | 说明 |
+|---|---|---|
+| `first.jai` / `src/main.jai` | `src/main.zig` | 入口 + 消息泵 + 帧循环（P5 后 724 行） |
+| `src/platform/*`（`platform_windows.jai`、`Window_Creation`、`file.jai`…） | **`src/platform/`**（`mod.zig` + `windows.zig`） | 平台层：窗口/消息、系统服务（剪贴板/文件元数据/DWM/光标/进程/计时/环境）、147 处薄封装；`src/c.zig` 是唯一 raw 绑定 |
+| `modules/Input`（`input.jai`） | **`src/input/`**（`event.zig` + `windows.zig` + `input.zig` + `keymap.zig`） | 事件层：Win32 消息 -> 事件表 -> 帧内队列 -> 键位表（`Scope` + 和弦状态机）-> `commands.CommandId`；动作实现 `actions.zig::execute` |
+| `src/widgets/*.jai`（`editors.jai`、`generic_confirm_dialog.jai`…） | **`src/widgets/`**（`mod.zig` + `editors.zig` + `dialog.zig` + `build_panel.zig`）+ `overlay.zig` / `palette.zig` / `notify.zig` | 组件层：活动组件判定 + `dispatch` / `update` / `hotAt`；palette/notify 各持独立 Renderer、永不升级 D2D |
+| `src/draw.jai`（`draw_rect` / `draw_rounded_rect` / `draw_text` / `draw_scrollbar`…） | **`paint.zig`**（+ 共享图元 `drawRect` / `drawRoundedRect` / `drawBorder` / `drawButton` / `drawTextInput` / `drawScrollbar`） | 绘制语义层：窗格/行号/光标/选区/状态栏/滚动条，全部经 Renderer 的后端无关入口 |
+| `modules/Simp`（GL 即时渲染）+ FreeType | **`src/render.zig` + `src/render/text.zig` + `src/render/strips.zig`** | 渲染器：GDI+ 与 D2D/DWrite 双后端、后备缓冲/present/shiftFrame、字体回退与测量缓存、行条带缓存 |
+| `src/buffer.jai` / `src/history.jai` | ✅ `buffer.zig`（gap buffer + 块和行索引）/ `editor.zig`（undo/redo 命令栈） | M1 已做 |
+| `src/langs/*.jai` | ✅ `highlight.zig` + `langs_data.zig` | 共享 C/Zig 风格 tokenizer，15 种 `TokenKind`，33 种语言关键字表 |
+| `config/*.focus-theme` / `default.focus-config` | ✅ `themes/`（28 套原样复制）/ `config.zig` | `choose_theme` 面板切换主题；`[[settings]]` / `[[keymap]]` / `[[build commands]]` 解析 |
+| `build_system*.jai` | ✅ `src/build.zig` + `build_panel.zig` | 后台线程 + Job Object + 命名管道，构建输出实时上屏 |
+
+### 四层边界（可执行判据：`tools/check_layers.ps1`）
+
+自下而上四层，**只允许向上调用**：下层不得 import 上层（hard-C），raw Win32 / 图形调用只许出现在
+边界文件里（hard-A / hard-B）。`src/render/**` 不回指 `render.zig`（新抽出的两个模块以 `anytype`
+接收 Renderer），因此渲染器内部也没有 import 环。
+
+1. **平台层 `src/platform/`** —— 唯一允许调用 Win32 的地方（`mod.zig` 是与 OS 无关的门面，
+   `windows.zig` 是 147 处 `w.<fn>(` 的实现，`src/c.zig` 是唯一 raw cImport 绑定）。上层文件里
+   不允许出现 `w.<fn>(` 调用（常量/类型引用豁免：它们是数据/布局，不是行为）。
+2. **事件层 `src/input/`** —— 只依赖平台层：`windows.zig`（消息 -> `Event`）、`input.zig`
+   （帧内队列 + 派生位）、`keymap.zig`（纯函数 `mapEventToAction`：用户配置键位优先于默认表，
+   和弦状态机 `Ctrl+Alt+W/S/X/D`）。键位表只产出 `commands.CommandId`，不认识 `App`。
+3. **组件层 `src/widgets/`** —— 组件先于全局键位表（`dispatch`），面板内事件由组件自己处理；
+   palette / notify 是**独立 OS 窗口**（各自持有 Renderer、永不升级 D2D、`createForHdc` 遇 D2D 态
+   先 `revertToGdip`），且只经平台层薄封装调用系统服务。
+4. **渲染器 `src/render.zig` + `src/render/`** —— 图形调用的唯一实现地：`gdip.<fn>(` 只许出现在
+   `src/c.zig`、`src/platform/**`、`src/render*` 与 `src/test_render.zig`（测试脚手架例外，见
+   P5）。`paint.zig` 属绘制语义层，只用后端无关入口（`fillRect` / `fillRoundRectArgb` /
+   `drawText` / `drawStrip`…）。
+
+判据现状（P5 后）：**hard-A 0 调用 / hard-B 0 调用 / hard-C 无上向 import**，严格模式
+`tools/check_layers.ps1`（不带 `-Baseline`）直接 PASS。允许的边界文件：`src/c.zig`、
+`src/platform/**`、`src/file_io.zig`（文件系统）、`src/build.zig`（进程/管道）、
+`src/test_render.zig`（像素测试脚手架）。
+
 
 ## 里程碑路线
 
