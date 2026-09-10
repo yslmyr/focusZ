@@ -1,6 +1,6 @@
 // theme list, live preview, persistence.
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
@@ -14,7 +14,7 @@ const langs_data = @import("langs_data.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
@@ -39,7 +39,7 @@ pub fn rebuildRendererResources(a: *App) void {
 /// Path of a file next to the executable's directory tree (config files).
 pub fn configFilePath(alloc: std.mem.Allocator, rel: []const u8) ?[]u8 {
     var buf: [1024]u16 = undefined;
-    const n = w.GetModuleFileNameW(null, &buf, buf.len);
+    const n = platform.getModuleFileName(null, &buf, buf.len);
     if (n == 0) return null;
     const exe_w = buf[0..n];
     const exe8 = file_io.utf16ToUtf8Alloc(alloc, exe_w) catch return null;
@@ -127,11 +127,11 @@ pub fn saveThemePref(path: []const u8) void {
     var wname: [64:0]u16 = @splat(0);
     const wn = std.unicode.utf8ToUtf16Le(wname[0..], "focused.theme") catch return;
     wname[wn] = 0;
-    const handle = w.CreateFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+    const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
     if (handle == w.INVALID_HANDLE_VALUE) return;
-    defer _ = w.CloseHandle(handle);
+    defer _ = platform.closeHandle(handle);
     var written: u32 = 0;
-    _ = w.WriteFile(handle, path.ptr, @intCast(path.len), &written, null);
+    _ = platform.writeHandle(handle, path.ptr, @intCast(path.len), &written, null);
 }
 
 /// Startup: set app.theme from focused.theme. Parse-only by design — the

@@ -1,7 +1,7 @@
 // paint pipeline: back buffer, panes, strips, status/overlay rendering
 // (focus draw.jai); state lives in App (app.zig).
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const Editor = @import("editor.zig").Editor;
 const file_io = @import("file_io.zig");
@@ -16,7 +16,7 @@ const langs_data = @import("langs_data.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");

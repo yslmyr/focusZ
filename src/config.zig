@@ -16,6 +16,7 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 
 pub const KeyBinding = struct {
     vk: u32,

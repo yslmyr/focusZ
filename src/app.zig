@@ -4,7 +4,7 @@
 // the former ~102 scattered `g_*` globals. Each sub-struct keeps its
 // cluster's invariants in one place (see the per-cluster comments).
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const theme_mod = @import("theme.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -15,7 +15,7 @@ const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
 const config_mod = @import("config.zig");
 
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 /// Bumped on every delivery so the title bar always answers "which build?".

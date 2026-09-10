@@ -11,6 +11,7 @@
 // snapshot of the workspace instead of re-reading files per keystroke.
 const std = @import("std");
 const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
@@ -188,7 +189,7 @@ pub const Palette = struct {
         self.regex_search = false;
 
         var ow: w.RECT = undefined;
-        _ = w.GetWindowRect(self.owner, &ow);
+        _ = platform.getWindowRect(self.owner, &ow);
         const scale = self.renderer.dpi_scale;
         const width: i32 = @intFromFloat(@min(@as(f32, @floatFromInt(ow.right - ow.left)) * 0.72, 760.0 * scale));
         // input row + list rows (+ options footer for search)
@@ -211,8 +212,8 @@ pub const Palette = struct {
         const mrg: i32 = @intFromFloat(shadow_margin * scale);
 
         _ = w.ShowWindow(self.hwnd, w.SW_SHOWNOACTIVATE);
-        _ = w.SetWindowPos(self.hwnd, w.HWND_TOP, x - mrg, y - mrg, width + 2 * mrg, height + 2 * mrg, w.SWP_SHOWWINDOW);
-        _ = w.SetFocus(self.hwnd);
+        _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x - mrg, y - mrg, width + 2 * mrg, height + 2 * mrg, w.SWP_SHOWWINDOW);
+        _ = platform.setFocus(self.hwnd);
         self.visible = true;
         _ = w.InvalidateRect(self.hwnd, null, 1);
         _ = w.UpdateWindow(self.hwnd);
@@ -244,8 +245,8 @@ pub const Palette = struct {
         if (self.owner != null) {
             const focus_now = w.GetFocus();
             if (focus_owner or focus_now == null or focus_now == self.hwnd) {
-                _ = w.SetForegroundWindow(self.owner);
-                _ = w.SetFocus(self.owner);
+                _ = platform.setForegroundWindow(self.owner);
+                _ = platform.setFocus(self.owner);
             }
         }
     }
@@ -544,7 +545,7 @@ pub const Palette = struct {
                 .hwndTrack = self.hwnd,
                 .dwHoverTime = 0,
             };
-            if (w.TrackMouseEvent(&tme) != 0) self.tracking_leave = true;
+            if (platform.trackMouseEvent(&tme) != 0) self.tracking_leave = true;
         }
         const new_hover = self.rowAt(self.last_mouse_x, self.last_mouse_y);
         if (new_hover != self.hover_idx) {
@@ -616,7 +617,7 @@ pub const Palette = struct {
                         self.clampScroll();
                         if (self.mode == .themes) self.previewSelected();
                     }
-                    _ = w.SetCapture(h);
+                    _ = platform.setCapture(h);
                     if (self.hwnd != null) _ = w.InvalidateRect(h, null, 1);
                 }
                 return 0;
@@ -625,7 +626,7 @@ pub const Palette = struct {
                 // focus: releasing over the SAME row commits it.
                 const mx: i32 = @intCast(lparam & 0xFFFF);
                 const my: i32 = @intCast((lparam >> 16) & 0xFFFF);
-                _ = w.ReleaseCapture();
+                _ = platform.releaseCapture();
                 if (self.press_idx != null) {
                     const pressed = self.press_idx;
                     self.press_idx = null;
@@ -712,7 +713,7 @@ pub const Palette = struct {
                     'V' => {
                         // Paste into the input line; without this the key
                         // fell into the empty else and did nothing.
-                        if (w.GetKeyState(w.VK_CONTROL) < 0) self.paste();
+                        if (platform.getKeyState(w.VK_CONTROL) < 0) self.paste();
                     },
                     else => {},
                 }

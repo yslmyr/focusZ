@@ -60,6 +60,14 @@
 | P0b（旧判据 v1：前缀计数） | 15 文件 / 1021 命中 | — | none | 2478 |
 | **P1a** | **12 文件 / 223 调用** | 1 文件 / 2 调用（main.zig 测试里的 GdipFlush） | none | **2412** |
 | **P1b** | **6 文件 / 109 调用** | 1 文件 / 2 调用（同左，留 P3） | none | 2412 |
+| **P1c** | **1 文件 / 47 调用**（仅 `main.zig`：输入调用属 P2 事件层、像素测试脚手架属 P5） | 1 文件 / 2 调用（main 测试） | none | 2415 |
+
+P1c 的手段：platform 追加 29 个**同形薄封装**（`createFileW/closeHandle/readFile/writeHandle/findFirstFile/
+findNextFile/findClose/getCurrentDirectory/getFileAttributes/setFocus/postMessage/screenToClient/
+setWindowPos/trackMouseEvent/setCapture/getKeyState/deleteFile/shellExecute/getModuleFileName` …），
+调用点只改前缀、逻辑零改动；随后全库批量迁移 15 个文件，`src/win32.zig` 退役删除（raw 声明改由
+`const w = @import("c.zig").w;` 直接引入）。当前允许边界：`c.zig`、`platform/windows.zig`=108、
+`build.zig`=16（进程/管道）、`file_io.zig`=6（文件系统）、白名单 `palette.zig`=37 / `notify.zig`=25（P4 清零）。
 
 P1b 后的允许边界（计划 §4.1 明确保留的实现文件）：`src/c.zig`、`src/platform/windows.zig`=80 调用、
 `src/file_io.zig`=26（文件系统）、`src/build.zig`=36（进程/管道，对应 focus `build_system_windows.jai`）；
@@ -123,6 +131,12 @@ P1a 明细（hard-A 调用数）：`main.zig`=68、`build.zig`=36、`file_io.zig
 | build（Ctrl+B + F5） | IDENTICAL | 通过 |
 | split（Ctrl+Alt+X→Right） | IDENTICAL | 通过 |
 | smoke | 1210 px caret 区 | `-Ignore 125,55,40,70` → PASS |
+
+**P1c 复验**（薄封装批量迁移 + win32.zig 退役后，同驱动重采 6 个场景）：
+
+| 场景 | 基线 a vs P1c | 判定 |
+|---|---|---|
+| smoke / wheel / overlay / build / split / typing | 全部 **IDENTICAL** | 通过（本次连 caret 相位都对齐） |
 > caret 说明：块状光标闪烁周期 5s，理论上两次运行相位可能不同（实测差异形态是一块 21x54 的 caret 区域）。受控驱动固定时序下实测为 IDENTICAL；若将来出现闪烁相位差，用 `-Ignore` 框住 caret 列即可（不要放宽到整行）。
 
 ## 6. 基线截图清单（`tools/baseline/`）

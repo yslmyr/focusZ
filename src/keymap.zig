@@ -1,6 +1,6 @@
 // focus default keymap + command dispatch; state lives in App (app.zig).
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
@@ -16,7 +16,7 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const cursor_history = app_mod.cursor_history;
 const closed_max = app_mod.closed_max;
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
@@ -355,12 +355,12 @@ pub fn openPaletteFiles(a: *App) void {
 }
 
 pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void {
-    const shift = w.GetKeyState(w.VK_SHIFT) < 0;
+    const shift = platform.getKeyState(w.VK_SHIFT) < 0;
     switch (cmd) {
         .do_nothing => {},
 
         // ---- app / workspace ----
-        .quit => w.PostQuitMessage(0),
+        .quit => platform.postQuitMessage(0),
         .open_another_editor_instance => {
             platform.spawnSelf();
         },
@@ -916,7 +916,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
             var wbuf: [1024:0]u16 = @splat(0);
             const n = std.unicode.utf8ToUtf16Le(wbuf[0..], dir) catch return;
             wbuf[n] = 0;
-            _ = w.ShellExecuteW(hwnd, null, @ptrCast(&wbuf), null, null, 1);
+            _ = platform.shellExecute(hwnd, null, @ptrCast(&wbuf), null, null, 1);
         },
         .move_current_file => {
             const path = a.workspace.file_paths.items[a.workspace.active] orelse return;
@@ -938,7 +938,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
                 _ = saved_active;
                 return;
             };
-            _ = w.DeleteFileW(@ptrCast(&wbuf));
+            _ = platform.deleteFile(@ptrCast(&wbuf));
             a.workspace.file_paths.items[a.workspace.active] = a.allocator.dupe(u8, picked) catch saved_path;
             updateTitle(a, hwnd);
         },
@@ -947,7 +947,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
             var wbuf: [1024:0]u16 = @splat(0);
             const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
             wbuf[n] = 0;
-            _ = w.DeleteFileW(@ptrCast(&wbuf));
+            _ = platform.deleteFile(@ptrCast(&wbuf));
             a.workspace.file_paths.items[a.workspace.active] = null;
             updateTitle(a, hwnd);
         },

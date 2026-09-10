@@ -3,7 +3,7 @@
 // WM_APP_BUILD_OUTPUT, WM_APP_BUILD_DONE finalizes (summary, error parse,
 // notification), and the kill command terminates the job object.
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
@@ -16,7 +16,8 @@ const langs_data = @import("langs_data.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
-const w = win32.w;
+const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;

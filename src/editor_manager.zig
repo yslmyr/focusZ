@@ -1,6 +1,6 @@
 // buffer/editor lifecycle, session, clipboard (focus editors.jai).
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
@@ -20,7 +20,7 @@ const cursor_history = app_mod.cursor_history;
 const closed_max = app_mod.closed_max;
 const build_stamp = app_mod.build_stamp;
 const WM_APP_LOAD_DONE = app_mod.WM_APP_LOAD_DONE;
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
@@ -196,12 +196,12 @@ pub fn asyncLoadThread(a: *App) void {
     const content = loadFileRawPageAlloc(&a.loader.path);
     a.loader.content = content;
     a.loader.done.store(true, .release);
-    _ = w.PostMessageW(a.window.hwnd, WM_APP_LOAD_DONE, 0, 0);
+    _ = platform.postMessage(a.window.hwnd, WM_APP_LOAD_DONE, 0, 0);
 }
 
 pub fn loadFileRawPageAlloc(path_w: [*:0]const u16) ?[]u8 {
     const alloc = std.heap.page_allocator;
-    const handle = w.CreateFileW(
+    const handle = platform.createFileW(
         path_w,
         w.GENERIC_READ,
         w.FILE_SHARE_READ,
@@ -211,10 +211,10 @@ pub fn loadFileRawPageAlloc(path_w: [*:0]const u16) ?[]u8 {
         null,
     );
     if (handle == w.INVALID_HANDLE_VALUE) return null;
-    defer _ = w.CloseHandle(handle);
+    defer _ = platform.closeHandle(handle);
 
     var size: w.LARGE_INTEGER = undefined;
-    if (w.GetFileSizeEx(handle, &size) == 0) return null;
+    if (platform.getFileSizeEx(handle, &size) == 0) return null;
     const len: usize = @intCast(size.QuadPart);
 
     const buf = alloc.alloc(u8, len + 1) catch return null;
@@ -222,7 +222,7 @@ pub fn loadFileRawPageAlloc(path_w: [*:0]const u16) ?[]u8 {
     while (read_total < len) {
         var n: u32 = 0;
         const chunk: u32 = @intCast(@min(len - read_total, std.math.maxInt(u32)));
-        if (w.ReadFile(handle, buf.ptr + read_total, chunk, &n, null) == 0) {
+        if (platform.readFile(handle, buf.ptr + read_total, chunk, &n, null) == 0) {
             alloc.free(buf);
             return null;
         }
@@ -550,11 +550,11 @@ pub fn saveSession(a: *App) void {
     var wname: [64:0]u16 = @splat(0);
     const wn = std.unicode.utf8ToUtf16Le(wname[0..], "focused.session") catch return;
     wname[wn] = 0;
-    const handle = w.CreateFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+    const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
     if (handle == w.INVALID_HANDLE_VALUE) return;
-    defer _ = w.CloseHandle(handle);
+    defer _ = platform.closeHandle(handle);
     var written: u32 = 0;
-    _ = w.WriteFile(handle, buf.ptr, @intCast(n), &written, null);
+    _ = platform.writeHandle(handle, buf.ptr, @intCast(n), &written, null);
 }
 
 pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u8, active: usize } {
@@ -696,7 +696,7 @@ pub fn promptSaveAs(a: *App) ?[]u8 {
     ofn.nMaxFile = file_buf.len;
     ofn.lpstrFilter = &filter;
     ofn.Flags = 0x2; // OFN_OVERWRITEPROMPT
-    if (w.GetSaveFileNameW(&ofn) == 0) return null; // cancelled
+    if (platform.getSaveFileNameW(&ofn) == 0) return null; // cancelled
     var flen: usize = 0;
     while (flen < file_buf.len and file_buf[flen] != 0) flen += 1;
     return file_io.utf16ToUtf8Alloc(a.allocator, file_buf[0..flen]) catch null;

@@ -1,6 +1,6 @@
 // command-bar overlay widgets (go-to-line / find / confirm).
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
@@ -15,7 +15,7 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const OverlayKind = app_mod.OverlayKind;
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");

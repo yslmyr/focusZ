@@ -1,7 +1,7 @@
 // Focus editor re-implementation (Zig 0.16 + GDI+)
 // editing core: cursor, selection, undo/redo, file load/save.
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -16,7 +16,7 @@ const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
 
-const w = win32.w;
+const w = @import("c.zig").w;
 
 const app_mod = @import("app.zig");
 const config = @import("config.zig");
@@ -391,7 +391,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 1;
         },
         w.WM_CHAR => {
-            a.window.last_input_tick = w.GetTickCount64();
+            a.window.last_input_tick = platform.nowTicks();
             const cp: u16 = @intCast(wparam & 0xFFFF);
             if (a.overlay.kind == .confirm) {
                 // The Ctrl+W keystroke itself echoes a control char (0x17)
@@ -455,7 +455,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         w.WM_KEYDOWN => {
-            a.window.last_input_tick = w.GetTickCount64();
+            a.window.last_input_tick = platform.nowTicks();
             const vk: u32 = @intCast(wparam);
             if (a.overlay.kind != .none) {
                 var cmd_count: usize = 0;
@@ -485,7 +485,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                     },
                     'A' => {
                         // Alt+A in the replace overlay = replace all
-                        if (a.overlay.kind == .replace and w.GetKeyState(w.VK_MENU) < 0) {
+                        if (a.overlay.kind == .replace and platform.getKeyState(w.VK_MENU) < 0) {
                             commitFindText(
                                 a,
                             );
@@ -502,16 +502,16 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                         // Paste into the active overlay input field. Without
                         // this the key fell through to the (masked) buffer
                         // paste below and did nothing at all.
-                        if (w.GetKeyState(w.VK_CONTROL) < 0) overlayPaste(a);
+                        if (platform.getKeyState(w.VK_CONTROL) < 0) overlayPaste(a);
                     },
                     else => {},
                 }
                 invalidate(a, hwnd);
                 return 0;
             }
-            const shift = w.GetKeyState(w.VK_SHIFT) < 0;
-            const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
-            const alt = w.GetKeyState(w.VK_MENU) < 0;
+            const shift = platform.getKeyState(w.VK_SHIFT) < 0;
+            const ctrl = platform.getKeyState(w.VK_CONTROL) < 0;
+            const alt = platform.getKeyState(w.VK_MENU) < 0;
             // focus default keymap (config/default.focus-config) first; the
             // legacy switch below only handles what focus leaves unbound.
             if (focusKeymap(a, hwnd, vk, ctrl, alt, shift)) return 0;
@@ -752,8 +752,8 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             const vk: u32 = @intCast(wparam);
             const alt = (lparam & (1 << 29)) != 0; // bit 29: ALT was down
             {
-                const shift = w.GetKeyState(w.VK_SHIFT) < 0;
-                const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
+                const shift = platform.getKeyState(w.VK_SHIFT) < 0;
+                const ctrl = platform.getKeyState(w.VK_CONTROL) < 0;
                 if (focusKeymap(a, hwnd, vk, ctrl, alt, shift)) return 0;
             }
             if (alt and a.overlay.kind == .none) {
@@ -768,7 +768,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                         return 0;
                     },
                     'I' => {
-                        if (w.GetKeyState(w.VK_SHIFT) < 0) {
+                        if (platform.getKeyState(w.VK_SHIFT) < 0) {
                             a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer);
                             invalidate(a, hwnd);
                             return 0;
@@ -799,7 +799,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return w.DefWindowProcW(hwnd, msg, wparam, lparam);
         },
         w.WM_LBUTTONDBLCLK => {
-            a.window.last_input_tick = w.GetTickCount64();
+            a.window.last_input_tick = platform.nowTicks();
             const x: i32 = @intCast(lparam & 0xFFFF);
             const y: i32 = @intCast((lparam >> 16) & 0xFFFF);
             const ht = hitTest(a, x, y);
@@ -823,7 +823,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         w.WM_LBUTTONDOWN => {
-            a.window.last_input_tick = w.GetTickCount64();
+            a.window.last_input_tick = platform.nowTicks();
             const x: i32 = @intCast(lparam & 0xFFFF);
             const y: i32 = @intCast((lparam >> 16) & 0xFFFF);
             // activate the pane that was clicked
@@ -836,7 +836,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             }
             if (inScrollbar(a, x, y)) {
                 a.viewport.sb_dragging = true;
-                _ = w.SetCapture(hwnd);
+                _ = platform.setCapture(hwnd);
                 // focus: grab the thumb where it was clicked; clicking the
                 // track outside the thumb jumps (thumb centered at cursor).
                 // Both fy2 and sc2.ty are ABSOLUTE client-space y.
@@ -860,7 +860,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                 return 0;
             }
             a.window.mouse_dragging = true;
-            _ = w.SetCapture(hwnd);
+            _ = platform.setCapture(hwnd);
             const ht = hitTest(a, x, y);
             a.workspace.editor.clearExtraCursors();
             a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
@@ -876,7 +876,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                     .hwndTrack = hwnd,
                     .dwHoverTime = 0,
                 };
-                if (w.TrackMouseEvent(&tme) != 0) a.window.tracking_mouse = true;
+                if (platform.trackMouseEvent(&tme) != 0) a.window.tracking_mouse = true;
             }
             if (a.viewport.sb_dragging) {
                 const sy: i32 = @intCast((lparam >> 16) & 0xFFFF);
@@ -905,7 +905,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                 }
             }
             if (a.window.mouse_dragging) {
-                a.window.last_input_tick = w.GetTickCount64();
+                a.window.last_input_tick = platform.nowTicks();
                 const x: i32 = @intCast(lparam & 0xFFFF);
                 const y: i32 = @intCast((lparam >> 16) & 0xFFFF);
                 const ht = hitTest(a, x, y);
@@ -923,7 +923,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         w.WM_LBUTTONUP => {
             a.window.mouse_dragging = false;
             a.viewport.sb_dragging = false;
-            _ = w.ReleaseCapture();
+            _ = platform.releaseCapture();
             invalidate(a, hwnd);
             return 0;
         },
@@ -948,7 +948,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // down) must not go through @intCast to i16 (overflow panic).
             const raw_delta: u16 = @intCast((wparam >> 16) & 0xFFFF);
             const delta: i16 = @bitCast(raw_delta);
-            if (w.GetKeyState(w.VK_SHIFT) < 0) {
+            if (platform.getKeyState(w.VK_SHIFT) < 0) {
                 // Shift+wheel = horizontal scroll
                 a.workspace.editor.viewport.scroll_x -= @as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale;
                 if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
@@ -970,7 +970,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                 const sx: i16 = @bitCast(@as(u16, @intCast(lparam & 0xFFFF)));
                 const sy: i16 = @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF)));
                 var pt = w.POINT{ .x = sx, .y = sy };
-                _ = w.ScreenToClient(hwnd, &pt);
+                _ = platform.screenToClient(hwnd, &pt);
                 const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
                 if (hovered != a.layout.active_pane) {
                     activatePane(a, hovered);
@@ -1135,7 +1135,7 @@ fn openConOut() w.HANDLE {
     const FILE_SHARE_WRITE: u32 = 0x00000002;
     const OPEN_EXISTING: u32 = 3;
     var name: [8:0]u16 = .{ 'C', 'O', 'N', 'O', 'U', 'T', '$', 0 };
-    return w.CreateFileW(@ptrCast(&name), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, 0, null);
+    return platform.createFileW(@ptrCast(&name), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, 0, null);
 }
 
 pub fn main() !void {
@@ -1599,7 +1599,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
             const from = @as(i64, @intFromFloat(prev));
             const to = @as(i64, @intFromFloat(@round(px * lh * 0.25)));
             const target: f32 = @floatFromInt(to);
-            app_local.window.last_input_tick = w.GetTickCount64(); // caret deterministically on
+            app_local.window.last_input_tick = platform.nowTicks(); // caret deterministically on
             // baseline frame at `from`
             app_local.workspace.editor.viewport.scroll_px = @floatFromInt(from);
             app_local.workspace.editor.viewport.scroll_line = @intFromFloat(@floor(app_local.workspace.editor.viewport.scroll_px / lh));

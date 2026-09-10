@@ -1,6 +1,6 @@
 // finder / workspace search (focus's finder model).
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
@@ -15,7 +15,8 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const SearchFile = app_mod.SearchFile;
-const w = win32.w;
+const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -274,8 +275,8 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
     openFile(a, res.file) catch {};
     // belt & braces: re-assert activation AND focus on the editor
     if (a.window.hwnd != null) {
-        _ = w.SetForegroundWindow(a.window.hwnd);
-        _ = w.SetFocus(a.window.hwnd);
+        _ = platform.setForegroundWindow(a.window.hwnd);
+        _ = platform.setFocus(a.window.hwnd);
     }
     const line = @min(res.line -| 1, a.workspace.buffer.lineCount() -| 1);
     a.workspace.editor.clearExtraCursors();
@@ -290,7 +291,7 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
         a,
     );
     if (a.window.hwnd != null) {
-        _ = w.SetFocus(a.window.hwnd);
+        _ = platform.setFocus(a.window.hwnd);
         afterEdit(a, a.window.hwnd); // updates title + repaints
     }
 }
@@ -332,7 +333,7 @@ pub fn refreshFileList(a: *App) !void {
         }
         // 2) cwd fallback
         if (root_len == 0) {
-            const n = w.GetCurrentDirectoryW(1024, @ptrCast(&root_w));
+            const n = platform.getCurrentDirectory(1024, @ptrCast(&root_w));
             if (n == 0) return error.GetCwdFailed;
             root_len = n;
         }
@@ -386,7 +387,7 @@ pub fn dirOfPath(path: []const u8, wbuf: *[1024]u16) usize {
     const is_abs = path.len >= 3 and path[1] == ':' or (path.len >= 1 and (path[0] == '\\' or path[0] == '/'));
     if (!is_abs) {
         // cwd + sep + dirname(part)
-        const n = w.GetCurrentDirectoryW(1022, @ptrCast(wbuf));
+        const n = platform.getCurrentDirectory(1022, @ptrCast(wbuf));
         if (n == 0) return 0;
         var total: usize = n;
         // strip the filename, keep the dir part
@@ -433,7 +434,7 @@ pub fn hasProjectMarker(wbuf: *[1024]u16, len: usize) bool {
             m += 1;
         }
         probe[m] = 0;
-        const attrs = w.GetFileAttributesW(@ptrCast(&probe));
+        const attrs = platform.getFileAttributes(@ptrCast(&probe));
         if (attrs != w.INVALID_FILE_ATTRIBUTES) return true;
     }
     return false;
@@ -468,7 +469,7 @@ pub fn openProjectPalette(a: *App) void {
         }
     }
     if (root_len == 0) {
-        const n = w.GetCurrentDirectoryW(1024, @ptrCast(&root_w));
+        const n = platform.getCurrentDirectory(1024, @ptrCast(&root_w));
         root_len = if (n == 0) 0 else n;
     }
     if (root_len == 0) return;
@@ -489,9 +490,9 @@ pub fn openProjectPalette(a: *App) void {
     find_w[plen + 2] = 0;
 
     var fd: w.WIN32_FIND_DATAW = undefined;
-    const h = w.FindFirstFileW(@ptrCast(&find_w), &fd);
+    const h = platform.findFirstFile(@ptrCast(&find_w), &fd);
     if (h == w.INVALID_HANDLE_VALUE) return;
-    defer _ = w.FindClose(h);
+    defer _ = platform.findClose(h);
     while (true) {
         const name = fd.cFileName[0..wcsLen2(&fd.cFileName)];
         const is_dir = (fd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -506,7 +507,7 @@ pub fn openProjectPalette(a: *App) void {
                 appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch {};
             }
         }
-        if (w.FindNextFileW(h, &fd) == 0) break;
+        if (platform.findNextFile(h, &fd) == 0) break;
     }
 
     // re-opening the project palette leaked the previous list every time.

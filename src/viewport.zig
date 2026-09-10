@@ -3,13 +3,13 @@
 // proximity/hold/fade scrollbar opacity, pane rectangles and text metrics.
 // All state lives in App (app.zig); every entry point threads `a: *App`.
 const std = @import("std");
-const win32 = @import("win32.zig");
+
 const render = @import("render.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const Pane = app_mod.Pane;
-const w = win32.w;
+const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 pub const PaneRect = struct { x: f32, y: f32, w: f32, h: f32 };

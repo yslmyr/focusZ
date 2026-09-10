@@ -436,3 +436,121 @@ pub fn writeFile(path: [*:0]const u16, bytes: []const u8) bool {
     _ = w.WriteFile(h, bytes.ptr, @intCast(bytes.len), &written, null);
     return written == bytes.len;
 }
+
+// ---- thin, same-shape wrappers (P1c) ----
+// These keep the call sites' logic identical - only the "w." prefix becomes
+// "platform." - so the migration cannot change behaviour. Anything carrying real
+// logic (clipboard, save dialog flow, fullscreen, file metadata, DPI) is a real
+// function above, not a wrapper.
+
+pub fn createFileW(path: [*:0]const u16, access: u32, share: u32, sa: ?*w.SECURITY_ATTRIBUTES, disposition: u32, flags: u32, template: w.HANDLE) w.HANDLE {
+    return w.CreateFileW(path, access, share, sa, disposition, flags, template);
+}
+
+pub fn closeHandle(h: w.HANDLE) w.BOOL {
+    return w.CloseHandle(h);
+}
+
+pub fn getFileSizeEx(h: w.HANDLE, size: *w.LARGE_INTEGER) w.BOOL {
+    return w.GetFileSizeEx(h, size);
+}
+
+pub fn readFile(h: w.HANDLE, buf: [*]u8, n: u32, got: *w.DWORD, overlapped: ?*w.OVERLAPPED) w.BOOL {
+    return w.ReadFile(h, buf, n, got, overlapped);
+}
+
+pub fn writeHandle(h: w.HANDLE, buf: [*]const u8, n: u32, written: *w.DWORD, overlapped: ?*w.OVERLAPPED) w.BOOL {
+    return w.WriteFile(h, buf, n, written, overlapped);
+}
+
+pub fn getSaveFileNameW(ofn: *w.OPENFILENAMEW) w.BOOL {
+    return w.GetSaveFileNameW(ofn);
+}
+
+pub fn getCurrentDirectory(len: u32, buf: [*]u16) u32 {
+    return w.GetCurrentDirectoryW(len, buf);
+}
+
+pub fn getFileAttributes(path: [*:0]const u16) u32 {
+    return w.GetFileAttributesW(path);
+}
+
+pub fn findFirstFile(path: [*:0]const u16, fd: *w.WIN32_FIND_DATAW) w.HANDLE {
+    return w.FindFirstFileW(path, fd);
+}
+
+pub fn findNextFile(h: w.HANDLE, fd: *w.WIN32_FIND_DATAW) w.BOOL {
+    return w.FindNextFileW(h, fd);
+}
+
+pub fn findClose(h: w.HANDLE) w.BOOL {
+    return w.FindClose(h);
+}
+
+pub fn setForegroundWindow(h: Handle) w.BOOL {
+    return w.SetForegroundWindow(h);
+}
+
+pub fn setFocus(h: Handle) Handle {
+    return w.SetFocus(h);
+}
+
+pub fn getModuleFileName(h: w.HINSTANCE, buf: [*]u16, len: u32) u32 {
+    return w.GetModuleFileNameW(h, buf, len);
+}
+
+pub fn getKeyState(vk: i32) i16 {
+    return w.GetKeyState(vk);
+}
+
+pub fn postQuitMessage(code: i32) void {
+    w.PostQuitMessage(code);
+}
+
+pub fn deleteFile(path: [*:0]const u16) w.BOOL {
+    return w.DeleteFileW(path);
+}
+
+pub fn shellExecute(owner: w.HWND, op: ?[*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: i32) w.HINSTANCE {
+    return w.ShellExecuteW(owner, op, file, params, dir, show);
+}
+
+pub fn trackMouseEvent(tme: *w.TRACKMOUSEEVENT) w.BOOL {
+    return w.TrackMouseEvent(tme);
+}
+
+pub fn setCapture(h: Handle) Handle {
+    return w.SetCapture(h);
+}
+
+pub fn releaseCapture() w.BOOL {
+    return w.ReleaseCapture();
+}
+
+pub fn postMessage(h: Handle, code: u32, wparam: usize, lparam: isize) w.BOOL {
+    return w.PostMessageW(h, code, @intCast(wparam), @intCast(lparam));
+}
+
+pub fn screenToClient(h: Handle, pt: *w.POINT) w.BOOL {
+    return w.ScreenToClient(h, pt);
+}
+
+pub fn setWindowPos(h: Handle, after: Handle, x: i32, y: i32, cx: i32, cy: i32, flags: u32) w.BOOL {
+    return w.SetWindowPos(h, after, x, y, cx, cy, flags);
+}
+
+pub fn getWindowRect(h: Handle, r: *w.RECT) w.BOOL {
+    return w.GetWindowRect(h, r);
+}
+
+pub fn getWindowLongW(h: Handle, index: i32) i32 {
+    return w.GetWindowLongW(h, index);
+}
+
+pub fn setWindowLongW(h: Handle, index: i32, value: i32) i32 {
+    return w.SetWindowLongW(h, index, value);
+}
+
+pub fn setWindowText(h: Handle, text: [*:0]const u16) w.BOOL {
+    return w.SetWindowTextW(h, text);
+}

@@ -6,6 +6,7 @@
 // the fade (the palette uses the same SetTimer + UpdateLayeredWindow model).
 const std = @import("std");
 const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const app_mod = @import("app.zig");
 
@@ -92,7 +93,7 @@ pub const Notify = struct {
         const n = @min(text.len, msg_cap);
         @memcpy(self.texts[i][0..n], text[0..n]);
         self.lens[i] = n;
-        self.shown_at[i] = w.GetTickCount64();
+        self.shown_at[i] = platform.nowTicks();
         self.count += 1;
         self.layout();
         _ = w.ShowWindow(self.hwnd, w.SW_SHOWNOACTIVATE);
@@ -110,7 +111,7 @@ pub const Notify = struct {
     /// Position the popup over the owner's bottom-center, sized to content.
     fn layout(self: *Notify) void {
         var ow: w.RECT = undefined;
-        _ = w.GetWindowRect(self.owner, &ow);
+        _ = platform.getWindowRect(self.owner, &ow);
         const scale = self.renderer.dpi_scale;
         const lh = self.renderer.line_height;
         const row_h = lh + 8.0 * scale;
@@ -125,13 +126,13 @@ pub const Notify = struct {
         const x = ow.left + @divTrunc(ow.right - ow.left - width, 2);
         const y = ow.bottom - h - @as(i32, @intFromFloat(44.0 * scale));
         // (create() already sets WS_EX_TOPMOST; HWND_TOP suffices here.)
-        _ = w.SetWindowPos(self.hwnd, w.HWND_TOP, x, y, width, h, w.SWP_NOACTIVATE | w.SWP_SHOWWINDOW);
+        _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x, y, width, h, w.SWP_NOACTIVATE | w.SWP_SHOWWINDOW);
     }
 
     /// Tick the fade state machine; returns true while anything is visible.
     fn tick(self: *Notify) bool {
         if (self.count == 0) return false;
-        const now = w.GetTickCount64();
+        const now = platform.nowTicks();
         var i: usize = 0;
         while (i < self.count) {
             if (now -| self.shown_at[i] > hold_ms + fade_ms) {
@@ -164,7 +165,7 @@ pub const Notify = struct {
 
     /// Overall alpha: 255 during the hold, easing to 0 through the fade.
     fn alphaNow(self: *Notify) u8 {
-        const now = w.GetTickCount64();
+        const now = platform.nowTicks();
         var a: u64 = 255;
         for (self.shown_at[0..self.count]) |t0| {
             const age = now -| t0;

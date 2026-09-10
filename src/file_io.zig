@@ -5,12 +5,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
 const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 
 pub const FileError = error{ OpenFailed, ReadFailed, WriteFailed, SizeFailed, OutOfMemory };
 
 /// Read an entire file into a freshly allocated UTF-8 buffer.
 pub fn loadFile(allocator: Allocator, path_w: [*:0]const u16) FileError![]u8 {
-    const handle = w.CreateFileW(
+    const handle = platform.createFileW(
         path_w,
         w.GENERIC_READ,
         w.FILE_SHARE_READ,
@@ -20,10 +21,10 @@ pub fn loadFile(allocator: Allocator, path_w: [*:0]const u16) FileError![]u8 {
         null,
     );
     if (handle == w.INVALID_HANDLE_VALUE) return error.OpenFailed;
-    defer _ = w.CloseHandle(handle);
+    defer _ = platform.closeHandle(handle);
 
     var size: w.LARGE_INTEGER = undefined;
-    if (w.GetFileSizeEx(handle, &size) == 0) return error.SizeFailed;
+    if (platform.getFileSizeEx(handle, &size) == 0) return error.SizeFailed;
     const len: usize = @intCast(size.QuadPart);
 
     const buf = allocator.alloc(u8, len + 1) catch return error.OutOfMemory;
@@ -31,7 +32,7 @@ pub fn loadFile(allocator: Allocator, path_w: [*:0]const u16) FileError![]u8 {
     while (read_total < len) {
         var n: u32 = 0;
         const chunk: u32 = @intCast(@min(len - read_total, std.math.maxInt(u32)));
-        if (w.ReadFile(handle, buf.ptr + read_total, chunk, &n, null) == 0) {
+        if (platform.readFile(handle, buf.ptr + read_total, chunk, &n, null) == 0) {
             allocator.free(buf);
             return error.ReadFailed;
         }
@@ -73,7 +74,7 @@ pub fn saveBuffer(buffer: *const Buffer, path_w: [*:0]const u16, crlf: bool) Fil
     @memcpy(tmp_w[path_len .. path_len + suffix.len], &suffix);
     tmp_w[path_len + suffix.len] = 0;
 
-    const handle = w.CreateFileW(
+    const handle = platform.createFileW(
         @ptrCast(&tmp_w),
         w.GENERIC_WRITE,
         0,
@@ -85,7 +86,7 @@ pub fn saveBuffer(buffer: *const Buffer, path_w: [*:0]const u16, crlf: bool) Fil
     if (handle == w.INVALID_HANDLE_VALUE) return error.OpenFailed;
     var handle_open = true;
     defer if (handle_open) {
-        _ = w.CloseHandle(handle);
+        _ = platform.closeHandle(handle);
     };
 
     var chunk_buf: [64 * 1024]u8 = undefined;
@@ -112,10 +113,10 @@ pub fn saveBuffer(buffer: *const Buffer, path_w: [*:0]const u16, crlf: bool) Fil
             break :blk xform[0..m];
         };
         var written: u32 = 0;
-        if (w.WriteFile(handle, data.ptr, @intCast(data.len), &written, null) == 0 or written != data.len) {
-            _ = w.CloseHandle(handle);
+        if (platform.writeHandle(handle, data.ptr, @intCast(data.len), &written, null) == 0 or written != data.len) {
+            _ = platform.closeHandle(handle);
             handle_open = false;
-            _ = w.DeleteFileW(@ptrCast(&tmp_w));
+            _ = platform.deleteFile(@ptrCast(&tmp_w));
             return error.WriteFailed;
         }
         // Advance over the SOURCE bytes consumed. `data.len` includes the
@@ -126,15 +127,15 @@ pub fn saveBuffer(buffer: *const Buffer, path_w: [*:0]const u16, crlf: bool) Fil
     }
     // Force the data to disk BEFORE replacing the original.
     if (w.FlushFileBuffers(handle) == 0) {
-        _ = w.CloseHandle(handle);
+        _ = platform.closeHandle(handle);
         handle_open = false;
-        _ = w.DeleteFileW(@ptrCast(&tmp_w));
+        _ = platform.deleteFile(@ptrCast(&tmp_w));
         return error.WriteFailed;
     }
-    _ = w.CloseHandle(handle);
+    _ = platform.closeHandle(handle);
     handle_open = false;
     if (w.MoveFileExW(@ptrCast(&tmp_w), path_w, w.MOVEFILE_REPLACE_EXISTING) == 0) {
-        _ = w.DeleteFileW(@ptrCast(&tmp_w));
+        _ = platform.deleteFile(@ptrCast(&tmp_w));
         return error.WriteFailed;
     }
 }
@@ -196,9 +197,9 @@ pub fn listFilesRecursive(allocator: Allocator, root_w: [*:0]const u16, depth: u
     pat_buf[root_len + 2] = 0;
 
     var find_data: w.WIN32_FIND_DATAW = undefined;
-    const handle = w.FindFirstFileW(@ptrCast(pat_buf.ptr), &find_data);
+    const handle = platform.findFirstFile(@ptrCast(pat_buf.ptr), &find_data);
     if (handle == w.INVALID_HANDLE_VALUE) return list.toOwnedSlice(allocator);
-    defer _ = w.FindClose(handle);
+    defer _ = platform.findClose(handle);
 
     while (true) {
         const name = find_data.cFileName[0..wcsLen(&find_data.cFileName)];
@@ -229,7 +230,7 @@ pub fn listFilesRecursive(allocator: Allocator, root_w: [*:0]const u16, depth: u
             allocator.free(child);
         }
 
-        if (w.FindNextFileW(handle, &find_data) == 0) break;
+        if (platform.findNextFile(handle, &find_data) == 0) break;
     }
     return list.toOwnedSlice(allocator);
 }
@@ -438,8 +439,8 @@ test "saveBuffer is byte-exact and CRLF round-trips" {
         b[n] = 0;
         break :blk b;
     };
-    defer _ = w.DeleteFileW(@ptrCast(&name));
-    defer _ = w.DeleteFileW(@ptrCast(&wide));
+    defer _ = platform.deleteFile(@ptrCast(&name));
+    defer _ = platform.deleteFile(@ptrCast(&wide));
 
     var buf = try Buffer.init(a, "a" ++ "\n" ++ "b" ++ "\n");
     defer buf.deinit();
@@ -459,7 +460,7 @@ test "saveBuffer is byte-exact and CRLF round-trips" {
     var tmpname: [24:0]u16 = @splat(0);
     const tn = std.unicode.utf8ToUtf16Le(tmpname[0..], "zig_tst.wide.tmp") catch unreachable;
     tmpname[tn] = 0;
-    const h = w.CreateFileW(@ptrCast(&tmpname), w.GENERIC_READ, 0, null, w.OPEN_EXISTING, 0, null);
+    const h = platform.createFileW(@ptrCast(&tmpname), w.GENERIC_READ, 0, null, w.OPEN_EXISTING, 0, null);
     try std.testing.expect(h == w.INVALID_HANDLE_VALUE); // must not exist
 }
 
@@ -474,7 +475,7 @@ test "H3 regression: >64KB CRLF save crosses chunk boundaries intact" {
         b[n] = 0;
         break :blk b;
     };
-    defer _ = w.DeleteFileW(@ptrCast(&name));
+    defer _ = platform.deleteFile(@ptrCast(&name));
 
     const content = try a.alloc(u8, 100_000);
     defer a.free(content);

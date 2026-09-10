@@ -14,6 +14,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const w = @import("c.zig").w;
+const platform = @import("platform/mod.zig");
 
 /// Posted by the build thread when output is pending (WM_APP+1 is taken by
 /// the async file loader).
@@ -234,9 +235,9 @@ fn createPipePair(inbound: bool, inherit_client: bool) !PipePair {
         if (inbound) null else &sa,
     );
     if (server == w.INVALID_HANDLE_VALUE) return error.PipeCreateFailed;
-    errdefer _ = w.CloseHandle(server);
+    errdefer _ = platform.closeHandle(server);
     const client_access: u32 = if (inbound) w.GENERIC_WRITE else w.GENERIC_READ;
-    const client = w.CreateFileW(
+    const client = platform.createFileW(
         @ptrCast(name_buf[0..].ptr),
         client_access,
         0,
@@ -294,12 +295,12 @@ fn spawnChild(work: *ThreadWork, command: []const u8, working_dir: []const u8) !
         &ji,
         @sizeOf(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
     ) == 0) {
-        _ = w.CloseHandle(job);
+        _ = platform.closeHandle(job);
         return error.JobFailed;
     }
 
     if (w.CreateProcessW(null, @ptrCast(&cl_buf), null, null, 1, w.CREATE_NO_WINDOW, null, dir_ptr, &si, &pi) == 0) {
-        _ = w.CloseHandle(job);
+        _ = platform.closeHandle(job);
         return error.SpawnFailed;
     }
     if (w.AssignProcessToJobObject(job, pi.hProcess) == 0) {
@@ -308,9 +309,9 @@ fn spawnChild(work: *ThreadWork, command: []const u8, working_dir: []const u8) !
     }
     // Close our copies of the child-side ends: EOF arrives when the child
     // (and anything it spawned, once the job is dead) closes them.
-    _ = w.CloseHandle(out.child);
-    _ = w.CloseHandle(stdin.child);
-    _ = w.CloseHandle(stdin.ours);
+    _ = platform.closeHandle(out.child);
+    _ = platform.closeHandle(stdin.child);
+    _ = platform.closeHandle(stdin.ours);
 
     work.lock();
     work.hproc = pi.hProcess;
@@ -330,20 +331,20 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
         work.launch_failed = true;
         return .launch_failed;
     };
-    defer _ = w.CloseHandle(spawned.hproc);
-    defer _ = w.CloseHandle(spawned.hthread);
+    defer _ = platform.closeHandle(spawned.hproc);
+    defer _ = platform.closeHandle(spawned.hthread);
     defer {
         work.lock();
         work.hproc = null;
         work.hjob = null;
         work.unlock();
-        _ = w.CloseHandle(spawned.hjob); // KILL_ON_JOB_CLOSE: nothing survives us
+        _ = platform.closeHandle(spawned.hjob); // KILL_ON_JOB_CLOSE: nothing survives us
     }
 
-    const start = w.GetTickCount64();
+    const start = platform.nowTicks();
     const deadline: u64 = if (timeout_ms > 0) start + @as(u64, @intCast(timeout_ms)) else 0;
     const ev = w.CreateEventW(null, 0, 0, null);
-    defer _ = w.CloseHandle(ev);
+    defer _ = platform.closeHandle(ev);
 
     var result: PhaseResult = .exited;
     read_loop: while (true) {
@@ -353,7 +354,7 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
         var got: u32 = 0;
         var completed = false;
 
-        const rok = w.ReadFile(spawned.out_read, &buf, @intCast(buf.len), &got, &ovl);
+        const rok = platform.readFile(spawned.out_read, &buf, @intCast(buf.len), &got, &ovl);
         if (rok != 0) {
             completed = true; // synchronous completion (data already buffered)
         } else if (w.GetLastError() != w.ERROR_IO_PENDING) {
@@ -374,7 +375,7 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                     requestKill(work);
                     continue; // wait for the EOF this kill produces
                 }
-                if (deadline != 0 and w.GetTickCount64() >= deadline) {
+                if (deadline != 0 and platform.nowTicks() >= deadline) {
                     requestKill(work);
                     result = .timed_out;
                     continue; // EOF will arrive once the tree is dead
@@ -385,7 +386,7 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
         if (completed) {
             if (got == 0) break; // EOF
             emitChunk(work, buf[0..got]);
-            _ = w.PostMessageW(work.hwnd, WM_APP_BUILD_OUTPUT, 0, 0);
+            _ = platform.postMessage(work.hwnd, WM_APP_BUILD_OUTPUT, 0, 0);
         }
     }
 
@@ -405,7 +406,7 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
 /// (only on success) the run phase. Posts WM_APP_BUILD_DONE as its LAST act —
 /// the UI thread joins and frees `work` on receipt.
 pub fn threadMain(work: *ThreadWork) void {
-    const t0 = w.GetTickCount64();
+    const t0 = platform.nowTicks();
 
     if (work.build_command.len > 0) {
         var hdr: [4200]u8 = undefined;
@@ -413,8 +414,8 @@ pub fn threadMain(work: *ThreadWork) void {
         emit(work, h);
         const res = runMonitored(work, work.build_command, work.build_working_dir, work.timeout_ms, &work.build_exit_code);
         if (res != .exited or work.build_exit_code != 0) {
-            work.elapsed_ms = w.GetTickCount64() - t0;
-            _ = w.PostMessageW(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
+            work.elapsed_ms = platform.nowTicks() - t0;
+            _ = platform.postMessage(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
             return;
         }
     }
@@ -424,8 +425,8 @@ pub fn threadMain(work: *ThreadWork) void {
         emit(work, h);
         _ = runMonitored(work, work.run_command, work.run_working_dir, -1, &work.run_exit_code);
     }
-    work.elapsed_ms = w.GetTickCount64() - t0;
-    _ = w.PostMessageW(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
+    work.elapsed_ms = platform.nowTicks() - t0;
+    _ = platform.postMessage(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
 }
 
 pub const BuildError = struct {
