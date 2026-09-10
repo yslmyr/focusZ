@@ -24,7 +24,7 @@ const PaneRect = viewport.PaneRect;
 const afterEdit = @import("editor_manager.zig").afterEdit;
 const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
-const executeCommand = @import("keymap.zig").executeCommand;
+const executeCommand = @import("actions.zig").executeCommand;
 const invalidate = @import("paint.zig").invalidate;
 const lineContentBig = @import("paint.zig").lineContentBig;
 const openFile = @import("editor_manager.zig").openFile;
@@ -167,7 +167,7 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
             closeOverlay(
                 a,
             );
-            executeCommand(a, hwnd, cmd);
+            executeCommand(a, cmd);
         },
         .confirm => {
             // Enter defaults to the SAFE choice: cancel the close.

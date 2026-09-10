@@ -1,4 +1,12 @@
-// focus default keymap + command dispatch; state lives in App (app.zig).
+// Command execution (focus's handle_common_editor_action + editors_common_action
+// table): ONE entry point, `execute(a, action)`, for every command the editor
+// can run - the keymap (src/input/keymap.zig), the palette (Alt+X), the
+// overlay command bar and the config-loaded bindings all funnel through it.
+//
+// Moved out of src/keymap.zig in P2b-2: the event layer does not import
+// app.zig (hard-C), so the action tables live in the event layer while the
+// action IMPLEMENTATIONS live here.
+
 const std = @import("std");
 
 const render = @import("render.zig");
@@ -65,10 +73,11 @@ const splitPane = @import("editor_manager.zig").splitPane;
 const stripCrlf = @import("editor_manager.zig").stripCrlf;
 const updateTitle = @import("editor_manager.zig").updateTitle;
 const visibleRows = @import("viewport.zig").visibleRows;
+
 /// Palette callbacks: the palette passes its App pointer to every host
 /// callback, so these are plain functions again (no context plumbing).
 pub fn paletteCommand(a: *App, cmd: commands.Command) void {
-    executeFocusCommand(a, a.window.hwnd, cmd.id);
+    execute(a, cmd.id);
 }
 
 pub fn paletteOpenFile(a: *App, path: []const u8) void {
@@ -86,266 +95,6 @@ pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
     }
 }
 
-/// Handle one WM_KEYDOWN against focus's default bindings; returns true when
-/// consumed. Chord prefixes arm `app.overlay.chord`, the next key resolves it.
-pub fn focusKeymap(a: *App, hwnd: w.HWND, vk: u32, ctrl: bool, alt: bool, shift: bool) bool {
-    // User bindings from focus-config ([[keymap]]) take priority over the
-    // hard-coded focus defaults; scanned newest-first so later config files
-    // (project overrides global) win, matching focus's first-match-wins.
-    {
-        var i = a.key_bindings.len;
-        while (i > 0) {
-            i -= 1;
-            const b = a.key_bindings[i];
-            if (b.vk == vk and b.ctrl == ctrl and b.alt == alt and b.shift == shift) {
-                executeFocusCommand(a, hwnd, b.action);
-                return true;
-            }
-        }
-    }
-    // key_binding entries inside [[build commands]] (focus:
-    // add_keymap_for_build_command — bound build commands run directly)
-    {
-        var i = a.build_bindings.len;
-        while (i > 0) {
-            i -= 1;
-            const bb = a.build_bindings[i];
-            const combo = bb.combo;
-            if (combo.vk == vk and combo.ctrl == ctrl and combo.alt == alt and combo.shift == shift) {
-                runBuildIndex(a, hwnd, bb.index);
-                return true;
-            }
-        }
-    }
-    const C = commands.CommandId;
-
-    if (a.overlay.chord != .none) {
-        const armed = a.overlay.chord;
-        a.overlay.chord = .none;
-        const cmd: ?C = switch (armed) {
-            .close_pane => switch (vk) {
-                w.VK_LEFT => .close_left_pane,
-                w.VK_RIGHT => .close_right_pane,
-                w.VK_UP => .close_top_pane,
-                w.VK_DOWN => .close_bottom_pane,
-                else => null,
-            },
-            .move_editor => switch (vk) {
-                w.VK_LEFT => .move_editor_left,
-                w.VK_RIGHT => .move_editor_right,
-                w.VK_UP => .move_editor_top,
-                w.VK_DOWN => .move_editor_bottom,
-                w.VK_RETURN => .keep_editor,
-                else => null,
-            },
-            .split => switch (vk) {
-                w.VK_LEFT => .split_left,
-                w.VK_RIGHT => .split_right,
-                w.VK_UP => .split_top,
-                w.VK_DOWN => .split_bottom,
-                else => null,
-            },
-            .duplicate => switch (vk) {
-                w.VK_LEFT => .duplicate_editor_left,
-                w.VK_RIGHT => .duplicate_editor_right,
-                w.VK_UP => .duplicate_editor_top,
-                w.VK_DOWN => .duplicate_editor_bottom,
-                else => null,
-            },
-            .none => null,
-        };
-        if (cmd) |c| {
-            executeFocusCommand(a, hwnd, c);
-            return true;
-        }
-        return false;
-    }
-
-    if (ctrl and alt) {
-        if (shift) {
-            // Ctrl-Alt-Shift-Arrows: switch panes
-            const c: ?C = switch (vk) {
-                w.VK_LEFT => .switch_to_left_pane,
-                w.VK_RIGHT => .switch_to_right_pane,
-                w.VK_UP => .switch_to_top_pane,
-                w.VK_DOWN => .switch_to_bottom_pane,
-                else => null,
-            };
-            if (c) |cc| {
-                executeFocusCommand(a, hwnd, cc);
-                return true;
-            }
-            return false;
-        }
-        const c: ?C = switch (vk) {
-            'W' => blk: {
-                a.overlay.chord = .close_pane;
-                break :blk null;
-            },
-            'S' => blk: {
-                a.overlay.chord = .move_editor;
-                break :blk null;
-            },
-            'X' => blk: {
-                a.overlay.chord = .split;
-                break :blk null;
-            },
-            'D' => blk: {
-                a.overlay.chord = .duplicate;
-                break :blk null;
-            },
-            'P' => .switch_to_project,
-            'A' => .select_all_occurrences,
-            w.VK_UP => .scroll_viewport_up,
-            w.VK_DOWN => .scroll_viewport_down,
-            w.VK_LEFT => .scroll_viewport_left,
-            w.VK_RIGHT => .scroll_viewport_right,
-            'N' => .open_another_editor_instance,
-            else => null,
-        };
-        if (c) |cc| {
-            executeFocusCommand(a, hwnd, cc);
-            return true;
-        }
-        return a.overlay.chord != .none; // prefix armed: consumed
-    }
-
-    if (ctrl and !alt) {
-        const c: ?C = if (shift) switch (vk) {
-            'Z' => .redo,
-            'S' => .save_as,
-            'F' => .search_in_project,
-            'D' => .duplicate_lines,
-            'J' => .join_lines_no_spaces_in_between,
-            'A' => .select_all_occurrences,
-            'O' => .navigate_to_file_from_root,
-            'P' => .show_commands,
-            'W' => .close_pane,
-            'L' => .toggle_expand,
-            'T' => .reopen_closed_editor,
-            'N' => .create_new_file_in_side_pane,
-            VK_OEM_COMMA => .duplicate_editor,
-            w.VK_RETURN => .new_line_above_without_breaking,
-            w.VK_TAB => .focus_previous_ui_element,
-            else => null,
-        } else switch (vk) {
-            'X' => .cut,
-            'C' => .copy,
-            'V' => .paste,
-            'Z' => .undo,
-            'Y' => .move_selection_to_next_word,
-            'A' => .select_all,
-            'S' => .save,
-            'W' => .close_editor,
-            'K' => .cut_to_end_of_line,
-            'D' => .select_word_or_create_another_cursor,
-            'R' => .revert_select_word_or_create_another_cursor,
-            'F' => .search_in_buffer,
-            'H' => .replace_in_buffer,
-            'G' => .go_to_line,
-            'P' => .open_file_by_name,
-            'O' => .navigate_to_file,
-            'N' => .create_new_file,
-            'J' => .join_lines,
-            'U' => .change_case_cycle,
-            'L' => .select_line,
-            'M' => .jump_to_matching_bracket,
-            'B' => .toggle_build_panel,
-            'T' => .reopen_closed_editor,
-            VK_OEM_2 => .toggle_comment,
-            VK_OEM_4 => .unindent,
-            VK_OEM_6 => .indent,
-            VK_OEM_PLUS => .increase_font_size,
-            VK_OEM_MINUS => .decrease_font_size,
-            '0' => .reset_font_size_to_default,
-            '1' => .switch_to_pane_1,
-            '2' => .switch_to_pane_2,
-            '3' => .switch_to_pane_3,
-            '4' => .switch_to_pane_4,
-            w.VK_HOME => .jump_to_file_start,
-            w.VK_END => .jump_to_file_end,
-            w.VK_TAB => .switch_between_open_files,
-            w.VK_PRIOR => .go_to_previous_buffer,
-            w.VK_NEXT => .go_to_next_buffer,
-            w.VK_BACK => .delete_left_by_character_type_fast,
-            w.VK_DELETE => .delete_right_by_character_type_fast,
-            w.VK_RETURN => .new_line_below_without_breaking,
-            else => null,
-        };
-        if (c) |cc| {
-            executeFocusCommand(a, hwnd, cc);
-            return true;
-        }
-        return false;
-    }
-
-    if (alt and !ctrl) {
-        if (shift) {
-            const c: ?C = switch (vk) {
-                'I' => .add_cursors_to_line_ends,
-                'L' => .toggle_line_numbers,
-                w.VK_UP => .create_cursor_above,
-                w.VK_DOWN => .create_cursor_below,
-                'W' => .close_other_panes,
-                'N' => .open_another_editor_instance,
-                else => null,
-            };
-            if (c) |cc| {
-                executeFocusCommand(a, hwnd, cc);
-                return true;
-            }
-            return false;
-        }
-        const c: ?C = switch (vk) {
-            'X' => .show_commands,
-            'F' => .search_in_buffer_dropdown_mode,
-            0x73 => .quit, // VK_F4
-            'A' => .align_cursors,
-            'V' => .move_cursor_to_viewport_center,
-            'Z' => .toggle_line_wrap,
-            'K' => .scroll_viewport_up,
-            'J' => .scroll_viewport_down,
-            'E' => .scroll_viewport_up_fast,
-            'D' => .scroll_viewport_down_fast,
-            'H' => .scroll_viewport_left,
-            'L' => .scroll_viewport_right,
-            w.VK_PRIOR => .scroll_viewport_up_fast,
-            w.VK_NEXT => .scroll_viewport_down_fast,
-            VK_OEM_MINUS => .cursor_go_back,
-            VK_OEM_PLUS => .cursor_go_forward,
-            else => null,
-        };
-        if (c) |cc| {
-            executeFocusCommand(a, hwnd, cc);
-            return true;
-        }
-        return false;
-    }
-
-    // no modifiers
-    const c: ?C = switch (vk) {
-        w.VK_F11 => .toggle_fullscreen,
-        w.VK_F8 => .go_to_next_build_error,
-        w.VK_RETURN => .open_entry,
-        w.VK_TAB => .focus_next_ui_element,
-        w.VK_DELETE => .delete_right_char,
-        else => null,
-    };
-    if (shift and vk == w.VK_F8) {
-        executeFocusCommand(a, hwnd, .go_to_previous_build_error);
-        return true;
-    }
-    if (c) |cc| {
-        executeFocusCommand(a, hwnd, cc);
-        return true;
-    }
-    return false;
-}
-
-pub fn executeCommand(a: *App, hwnd: w.HWND, cmd: commands.Command) void {
-    executeFocusCommand(a, hwnd, cmd.id);
-}
-
 pub fn openPaletteFiles(a: *App) void {
     refreshFileList(
         a,
@@ -354,9 +103,19 @@ pub fn openPaletteFiles(a: *App) void {
     a.palette.open(.files);
 }
 
-pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void {
-    const shift = platform.getKeyState(w.VK_SHIFT) < 0;
-    switch (cmd) {
+/// Run a command bar / palette command (commands.CommandId wrapper).
+pub fn executeCommand(a: *App, cmd: commands.Command) void {
+    execute(a, cmd.id);
+}
+
+pub fn execute(a: *App, action: commands.CommandId) void {
+    const hwnd = a.window.hwnd;
+    // Shift comes from the event that triggered the command (P2b-2): the
+    // dispatcher installs the triggering event's modifiers on a.input before
+    // calling in, so a batched press/release pair cannot leak the wrong shift
+    // state into the command.
+    const shift = a.input.mods.shift;
+    switch (action) {
         .do_nothing => {},
 
         // ---- app / workspace ----
@@ -393,7 +152,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         },
         .choose_language => a.palette.open(.languages),
         .open_projects_directory, .open_global_config, .open_project_config, .show_default_config => {
-            const rel: []const u8 = switch (cmd) {
+            const rel: []const u8 = switch (action) {
                 .open_projects_directory => "projects",
                 .open_global_config => "global.focus-config",
                 .open_project_config => "focus-config",
@@ -568,7 +327,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         .delete_left_by_character_type, .delete_left_by_character_type_fast, .delete_left_through_word, .delete_left_through_word_throttled => {
             const start = a.workspace.editor.cursor;
             const wcmd = .move_left_through_word;
-            executeFocusCommand(a, hwnd, wcmd);
+            execute(a, wcmd);
             if (a.workspace.editor.cursor < start) a.workspace.editor.deleteRangePublic(a.workspace.editor.cursor, start) catch {};
         },
         .delete_right_char => {
@@ -580,7 +339,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         },
         .delete_right_by_character_type, .delete_right_by_character_type_fast, .delete_right_through_word, .delete_right_through_word_throttled => {
             const start = a.workspace.editor.cursor;
-            executeFocusCommand(a, hwnd, .move_right_through_word);
+            execute(a, .move_right_through_word);
             if (a.workspace.editor.cursor > start) a.workspace.editor.deleteRangePublic(start, a.workspace.editor.cursor) catch {};
         },
         .delete_to_start_of_line => a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {},
@@ -753,7 +512,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         .sort_lines => a.workspace.editor.sortLines(a.workspace.buffer) catch {},
         .indent_or_go_to_next_tabstop => a.workspace.editor.insertText("    ") catch {},
         .unindent, .indent => {
-            const do_indent = cmd == .indent;
+            const do_indent = action == .indent;
             if (do_indent) {
                 a.workspace.editor.indentLines(a.workspace.buffer) catch {};
             } else {
@@ -784,13 +543,13 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
             const rows = visibleRows(
                 a,
             );
-            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| (if (cmd == .scroll_viewport_up_fast) rows else 1));
+            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| (if (action == .scroll_viewport_up_fast) rows else 1));
         },
         .scroll_viewport_down, .scroll_viewport_down_fast => {
             const rows = visibleRows(
                 a,
             );
-            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + (if (cmd == .scroll_viewport_down_fast) rows else 1));
+            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + (if (action == .scroll_viewport_down_fast) rows else 1));
         },
         .scroll_viewport_left => {
             a.workspace.editor.viewport.scroll_x = @max(a.workspace.editor.viewport.scroll_x - 40.0 * a.renderer.dpi_scale, 0);
@@ -818,7 +577,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         .new_line_below_without_breaking => a.workspace.editor.newLineBelow(a.workspace.buffer) catch {},
         .new_line_above_without_breaking => a.workspace.editor.newLineAbove(a.workspace.buffer) catch {},
         .create_new_file, .create_new_file_in_side_pane => {
-            if (cmd == .create_new_file_in_side_pane) splitPane(a, false);
+            if (action == .create_new_file_in_side_pane) splitPane(a, false);
             openFile(a, "") catch {};
         },
         .cursor_go_back => {
@@ -956,7 +715,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
         .split_left, .split_right => splitPane(a, false),
         .split_top, .split_bottom => splitPane(a, true),
         .duplicate_editor, .duplicate_editor_left, .duplicate_editor_right, .duplicate_editor_top, .duplicate_editor_bottom => {
-            splitPane(a, cmd == .duplicate_editor_top or cmd == .duplicate_editor_bottom);
+            splitPane(a, action == .duplicate_editor_top or action == .duplicate_editor_bottom);
             a.layout.panes.items[a.layout.panes.items.len - 1].editor_idx = a.workspace.active;
             activatePane(a, a.layout.panes.items.len - 1);
         },
@@ -994,7 +753,7 @@ pub fn executeFocusCommand(a: *App, hwnd: w.HWND, cmd: commands.CommandId) void 
             // These act on the open search dialog (focus); forward the
             // corresponding Alt-hotkey to the palette window.
             if (a.palette.visible and a.palette.mode == .search) {
-                const key: w.WPARAM = switch (cmd) {
+                const key: w.WPARAM = switch (action) {
                     .toggle_case_sensitive => 'C',
                     .toggle_whole_word => 'W',
                     else => 'R',

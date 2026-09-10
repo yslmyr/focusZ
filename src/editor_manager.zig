@@ -668,8 +668,10 @@ pub fn cleanupGlobals(a: *App) void {
     }
     if (a.build_commands.len > 0) alloc.free(a.build_commands);
     a.build_commands = &.{};
-    if (a.build_bindings.len > 0) alloc.free(a.build_bindings);
-    a.build_bindings = &.{};
+    if (a.keymap.build.len > 0) alloc.free(@constCast(a.keymap.build));
+    a.keymap.build = &.{};
+    if (a.keymap.user.len > 0) alloc.free(@constCast(a.keymap.user));
+    a.keymap.user = &.{};
     if (a.layout.project_root) |pr| {
         alloc.free(pr);
         a.layout.project_root = null;

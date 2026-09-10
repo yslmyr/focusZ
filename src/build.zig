@@ -21,12 +21,10 @@ const platform = @import("platform/mod.zig");
 pub const WM_APP_BUILD_OUTPUT = w.WM_APP + 2;
 pub const WM_APP_BUILD_DONE = w.WM_APP + 3;
 
-pub const KeyCombo = struct {
-    vk: u32,
-    ctrl: bool = false,
-    shift: bool = false,
-    alt: bool = false,
-};
+/// A parsed key combination. The types live in the event layer
+/// (input/keymap.zig) so config.zig and the key tables share one definition:
+/// user bindings and build-command bindings are matched by the same code.
+pub const KeyCombo = @import("input/keymap.zig").KeyCombo;
 
 /// One [[build commands]] entry (focus: Build_Command). Empty strings mean
 /// unset. A command with no build_command and no run_command is skipped by
@@ -46,10 +44,7 @@ pub const BuildCommandCfg = struct {
 /// [[build commands]] sub-section (focus: add_keymap_for_build_command).
 /// `index` refers to App.build_commands; 0 is also used for the synthesized
 /// defaults-only command when no named sections exist.
-pub const BuildKeyBinding = struct {
-    combo: KeyCombo,
-    index: usize,
-};
+pub const BuildKeyBinding = @import("input/keymap.zig").BuildBinding;
 
 /// Shared between the UI thread and the build thread. The thread owns the
 /// process handles and appends output; the UI thread reads `pending` (under

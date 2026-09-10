@@ -1,0 +1,509 @@
+//! Key tables + the chord state machine (plan 4.2.3), mirroring focus's
+//! src/keymap.jai: Key_Combo { key_code, mods, ignore } and
+//! Key_Mapping { key_sequence, action }, reduced to single-combo mappings plus
+//! the explicit chord prefixes focusZ already had (Ctrl+Alt+W/S/X/D).
+//!
+//! Layering: this file lives in the event layer, so it imports NO app.zig /
+//! paint.zig / widgets (tools/check_layers.ps1 hard-C). The user bindings from
+//! focus-config are therefore handed in as slices ON the Keymap value
+//! (App.keymap) instead of being read through a *App parameter:
+//! mapEventToAction is a pure function of (keymap, scope, event) - no OS call,
+//! no window, no rendering, fully unit-testable without a message pump.
+//!
+//! The default tables are data (KeyMapping rows), not branches. Only the
+//! "no modifiers" rows ignore Shift (focus's unmodified table: Shift+Enter
+//! still opens the entry, Shift+F11 still toggles fullscreen); every other row
+//! matches its modifier set exactly, which is what keeps Ctrl+Shift+W (close
+//! pane) and Ctrl+W (close editor) apart.
+const std = @import("std");
+const event = @import("event.zig");
+const commands = @import("../commands.zig");
+
+pub const KeyCode = event.KeyCode;
+pub const Mods = event.Mods;
+pub const Event = event.Event;
+
+/// Which component gets an event first (focus splits its keymaps the same way:
+/// editors / open_file_dialog / search_dialog / build).
+pub const Scope = enum { editors, build, palette, dialog };
+
+/// One key combination. `key` addresses the OS-neutral KeyCode, `vk` the raw
+/// virtual key (user bindings from focus-config are spelled in VK_* terms); a
+/// combo with vk != 0 matches on vk, otherwise on key.
+pub const KeyCombo = struct {
+    key: KeyCode = .unknown,
+    vk: u32 = 0,
+    ctrl: bool = false,
+    alt: bool = false,
+    shift: bool = false,
+    /// The Shift bit is not part of the match (focus's default table for
+    /// unmodified keys: Shift+Enter still opens the entry).
+    shift_agnostic: bool = false,
+};
+
+/// focus's Key_Mapping: one combo -> one command.
+pub const KeyMapping = struct {
+    combo: KeyCombo,
+    action: commands.CommandId,
+};
+
+/// Chord prefixes (Ctrl+Alt+W/S/X/D): the prefix runs no command itself, it
+/// arms the state machine and the NEXT key resolves it.
+pub const ChordPrefix = enum { none, close_pane, move_editor, split, duplicate };
+
+/// One `[[keymap]]` line from focus-config (config.zig aliases this type, so
+/// the parsed list needs no conversion). Matched on the raw virtual key with
+/// all three modifiers exact, newest binding first.
+pub const UserBinding = struct {
+    vk: u32,
+    ctrl: bool = false,
+    shift: bool = false,
+    alt: bool = false,
+    action: commands.CommandId,
+};
+
+/// A `key_binding:` inside `[[build commands]]` (build.zig aliases this type):
+/// the bound build command runs directly instead of a CommandId.
+pub const BuildBinding = struct {
+    combo: KeyCombo,
+    index: usize,
+};
+
+/// What one event resolved to. `consumed` mirrors the old
+/// `focusKeymap(...) bool` contract (the key must not reach the legacy
+/// fall-through switch); `chord` is the state machine's next state.
+pub const Decision = struct {
+    action: ?commands.CommandId = null,
+    build_index: ?usize = null,
+    chord: ChordPrefix = .none,
+    consumed: bool = false,
+};
+
+// ---- table constructors (kept tiny so a binding reads as one row) ----
+
+fn plain(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .shift_agnostic = true }, .action = action };
+}
+fn ctrl(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .ctrl = true }, .action = action };
+}
+fn ctrlShift(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .ctrl = true, .shift = true }, .action = action };
+}
+fn alt(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .alt = true }, .action = action };
+}
+fn altShift(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .alt = true, .shift = true }, .action = action };
+}
+fn ctrlAlt(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .ctrl = true, .alt = true }, .action = action };
+}
+fn ctrlAltShift(key: KeyCode, action: commands.CommandId) KeyMapping {
+    return .{ .combo = .{ .key = key, .ctrl = true, .alt = true, .shift = true }, .action = action };
+}
+
+/// Ctrl+Alt+<letter> prefixes: armed, never executed directly.
+const ChordArm = struct { combo: KeyCombo, chord: ChordPrefix };
+const chord_arms = [_]ChordArm{
+    .{ .combo = .{ .key = KeyCode.fromAscii('W'), .ctrl = true, .alt = true }, .chord = .close_pane },
+    .{ .combo = .{ .key = KeyCode.fromAscii('S'), .ctrl = true, .alt = true }, .chord = .move_editor },
+    .{ .combo = .{ .key = KeyCode.fromAscii('X'), .ctrl = true, .alt = true }, .chord = .split },
+    .{ .combo = .{ .key = KeyCode.fromAscii('D'), .ctrl = true, .alt = true }, .chord = .duplicate },
+};
+
+fn chordAction(prefix: ChordPrefix, key: KeyCode) ?commands.CommandId {
+    return switch (prefix) {
+        .close_pane => switch (key) {
+            .arrow_left => .close_left_pane,
+            .arrow_right => .close_right_pane,
+            .arrow_up => .close_top_pane,
+            .arrow_down => .close_bottom_pane,
+            else => null,
+        },
+        .move_editor => switch (key) {
+            .arrow_left => .move_editor_left,
+            .arrow_right => .move_editor_right,
+            .arrow_up => .move_editor_top,
+            .arrow_down => .move_editor_bottom,
+            .enter => .keep_editor,
+            else => null,
+        },
+        .split => switch (key) {
+            .arrow_left => .split_left,
+            .arrow_right => .split_right,
+            .arrow_up => .split_top,
+            .arrow_down => .split_bottom,
+            else => null,
+        },
+        .duplicate => switch (key) {
+            .arrow_left => .duplicate_editor_left,
+            .arrow_right => .duplicate_editor_right,
+            .arrow_up => .duplicate_editor_top,
+            .arrow_down => .duplicate_editor_bottom,
+            else => null,
+        },
+        .none => null,
+    };
+}
+
+// ---- default tables ----
+
+/// The editors scope: focus's config/default.focus-config keymap. Order matters
+/// only for Shift+F8 (must beat the Shift-agnostic plain F8 row).
+pub const editors_defaults = [_]KeyMapping{
+    // Ctrl+Alt+Shift+Arrows: switch panes
+    ctrlAltShift(.arrow_left, .switch_to_left_pane),
+    ctrlAltShift(.arrow_right, .switch_to_right_pane),
+    ctrlAltShift(.arrow_up, .switch_to_top_pane),
+    ctrlAltShift(.arrow_down, .switch_to_bottom_pane),
+    // Ctrl+Alt: project / occurrences / viewport scroll / new instance
+    ctrlAlt(@as(KeyCode, @enumFromInt('P')), .switch_to_project),
+    ctrlAlt(@as(KeyCode, @enumFromInt('A')), .select_all_occurrences),
+    ctrlAlt(.arrow_up, .scroll_viewport_up),
+    ctrlAlt(.arrow_down, .scroll_viewport_down),
+    ctrlAlt(.arrow_left, .scroll_viewport_left),
+    ctrlAlt(.arrow_right, .scroll_viewport_right),
+    ctrlAlt(@as(KeyCode, @enumFromInt('N')), .open_another_editor_instance),
+    // Ctrl+Shift
+    ctrlShift(@as(KeyCode, @enumFromInt('Z')), .redo),
+    ctrlShift(@as(KeyCode, @enumFromInt('S')), .save_as),
+    ctrlShift(@as(KeyCode, @enumFromInt('F')), .search_in_project),
+    ctrlShift(@as(KeyCode, @enumFromInt('D')), .duplicate_lines),
+    ctrlShift(@as(KeyCode, @enumFromInt('J')), .join_lines_no_spaces_in_between),
+    ctrlShift(@as(KeyCode, @enumFromInt('A')), .select_all_occurrences),
+    ctrlShift(@as(KeyCode, @enumFromInt('O')), .navigate_to_file_from_root),
+    ctrlShift(@as(KeyCode, @enumFromInt('P')), .show_commands),
+    ctrlShift(@as(KeyCode, @enumFromInt('W')), .close_pane),
+    ctrlShift(@as(KeyCode, @enumFromInt('L')), .toggle_expand),
+    ctrlShift(@as(KeyCode, @enumFromInt('T')), .reopen_closed_editor),
+    ctrlShift(@as(KeyCode, @enumFromInt('N')), .create_new_file_in_side_pane),
+    ctrlShift(.oem_comma, .duplicate_editor),
+    ctrlShift(.enter, .new_line_above_without_breaking),
+    ctrlShift(.tab, .focus_previous_ui_element),
+    // Ctrl
+    ctrl(@as(KeyCode, @enumFromInt('X')), .cut),
+    ctrl(@as(KeyCode, @enumFromInt('C')), .copy),
+    ctrl(@as(KeyCode, @enumFromInt('V')), .paste),
+    ctrl(@as(KeyCode, @enumFromInt('Z')), .undo),
+    ctrl(@as(KeyCode, @enumFromInt('Y')), .move_selection_to_next_word),
+    ctrl(@as(KeyCode, @enumFromInt('A')), .select_all),
+    ctrl(@as(KeyCode, @enumFromInt('S')), .save),
+    ctrl(@as(KeyCode, @enumFromInt('W')), .close_editor),
+    ctrl(@as(KeyCode, @enumFromInt('K')), .cut_to_end_of_line),
+    ctrl(@as(KeyCode, @enumFromInt('D')), .select_word_or_create_another_cursor),
+    ctrl(@as(KeyCode, @enumFromInt('R')), .revert_select_word_or_create_another_cursor),
+    ctrl(@as(KeyCode, @enumFromInt('F')), .search_in_buffer),
+    ctrl(@as(KeyCode, @enumFromInt('H')), .replace_in_buffer),
+    ctrl(@as(KeyCode, @enumFromInt('G')), .go_to_line),
+    ctrl(@as(KeyCode, @enumFromInt('P')), .open_file_by_name),
+    ctrl(@as(KeyCode, @enumFromInt('O')), .navigate_to_file),
+    ctrl(@as(KeyCode, @enumFromInt('N')), .create_new_file),
+    ctrl(@as(KeyCode, @enumFromInt('J')), .join_lines),
+    ctrl(@as(KeyCode, @enumFromInt('U')), .change_case_cycle),
+    ctrl(@as(KeyCode, @enumFromInt('L')), .select_line),
+    ctrl(@as(KeyCode, @enumFromInt('M')), .jump_to_matching_bracket),
+    ctrl(@as(KeyCode, @enumFromInt('B')), .toggle_build_panel),
+    ctrl(@as(KeyCode, @enumFromInt('T')), .reopen_closed_editor),
+    ctrl(.oem_2, .toggle_comment),
+    ctrl(.oem_4, .unindent),
+    ctrl(.oem_6, .indent),
+    ctrl(.oem_plus, .increase_font_size),
+    ctrl(.oem_minus, .decrease_font_size),
+    ctrl(@as(KeyCode, @enumFromInt('0')), .reset_font_size_to_default),
+    ctrl(@as(KeyCode, @enumFromInt('1')), .switch_to_pane_1),
+    ctrl(@as(KeyCode, @enumFromInt('2')), .switch_to_pane_2),
+    ctrl(@as(KeyCode, @enumFromInt('3')), .switch_to_pane_3),
+    ctrl(@as(KeyCode, @enumFromInt('4')), .switch_to_pane_4),
+    ctrl(.home, .jump_to_file_start),
+    ctrl(.end, .jump_to_file_end),
+    ctrl(.tab, .switch_between_open_files),
+    ctrl(.page_up, .go_to_previous_buffer),
+    ctrl(.page_down, .go_to_next_buffer),
+    ctrl(.backspace, .delete_left_by_character_type_fast),
+    ctrl(.delete, .delete_right_by_character_type_fast),
+    ctrl(.enter, .new_line_below_without_breaking),
+    // Alt+Shift
+    altShift(@as(KeyCode, @enumFromInt('I')), .add_cursors_to_line_ends),
+    altShift(@as(KeyCode, @enumFromInt('L')), .toggle_line_numbers),
+    altShift(.arrow_up, .create_cursor_above),
+    altShift(.arrow_down, .create_cursor_below),
+    altShift(@as(KeyCode, @enumFromInt('W')), .close_other_panes),
+    altShift(@as(KeyCode, @enumFromInt('N')), .open_another_editor_instance),
+    // Alt
+    alt(@as(KeyCode, @enumFromInt('X')), .show_commands),
+    alt(@as(KeyCode, @enumFromInt('F')), .search_in_buffer_dropdown_mode),
+    alt(.f4, .quit),
+    alt(@as(KeyCode, @enumFromInt('A')), .align_cursors),
+    alt(@as(KeyCode, @enumFromInt('V')), .move_cursor_to_viewport_center),
+    alt(@as(KeyCode, @enumFromInt('Z')), .toggle_line_wrap),
+    alt(@as(KeyCode, @enumFromInt('K')), .scroll_viewport_up),
+    alt(@as(KeyCode, @enumFromInt('J')), .scroll_viewport_down),
+    alt(@as(KeyCode, @enumFromInt('E')), .scroll_viewport_up_fast),
+    alt(@as(KeyCode, @enumFromInt('D')), .scroll_viewport_down_fast),
+    alt(@as(KeyCode, @enumFromInt('H')), .scroll_viewport_left),
+    alt(@as(KeyCode, @enumFromInt('L')), .scroll_viewport_right),
+    alt(.page_up, .scroll_viewport_up_fast),
+    alt(.page_down, .scroll_viewport_down_fast),
+    alt(.oem_minus, .cursor_go_back),
+    alt(.oem_plus, .cursor_go_forward),
+    // no modifiers (Shift deliberately ignored, except Shift+F8 first)
+    .{ .combo = .{ .key = .f8, .shift = true }, .action = .go_to_previous_build_error },
+    plain(.f11, .toggle_fullscreen),
+    plain(.f8, .go_to_next_build_error),
+    plain(.enter, .open_entry),
+    plain(.tab, .focus_next_ui_element),
+    plain(.delete, .delete_right_char),
+};
+
+/// Palette scope (focus's search_dialog / open_file_dialog keymaps). The
+/// palette window keeps character input and Ctrl+V for itself; everything
+/// listed here is a row so the palette proc maps events instead of switching
+/// on raw virtual keys.
+pub const palette_defaults = [_]KeyMapping{
+    plain(.escape, .escape),
+    plain(.enter, .open_entry),
+    plain(.backspace, .delete_left_char),
+    plain(.arrow_up, .move_up),
+    plain(.arrow_down, .move_down),
+    plain(.page_up, .move_up_one_page),
+    plain(.page_down, .move_down_one_page),
+    plain(.tab, .focus_next_ui_element),
+    alt(@as(KeyCode, @enumFromInt('C')), .toggle_case_sensitive),
+    alt(@as(KeyCode, @enumFromInt('W')), .toggle_whole_word),
+    alt(@as(KeyCode, @enumFromInt('R')), .toggle_regex_search),
+};
+
+/// Dialog scope (generic confirm/choice dialogs): Enter answers with the safe
+/// default, Esc cancels; the Y/N answer themselves arrive as TEXT_INPUT and
+/// stay with the dialog.
+pub const dialog_defaults = [_]KeyMapping{
+    plain(.escape, .escape),
+    plain(.enter, .open_entry),
+    plain(.tab, .focus_next_ui_element),
+};
+
+pub fn defaultsFor(scope: Scope) []const KeyMapping {
+    return switch (scope) {
+        .editors => &editors_defaults,
+        .palette => &palette_defaults,
+        .dialog => &dialog_defaults,
+        .build => &.{},
+    };
+}
+
+fn comboMatches(c: KeyCombo, ev: Event) bool {
+    if (c.ctrl != ev.mods.ctrl or c.alt != ev.mods.alt) return false;
+    if (!c.shift_agnostic and c.shift != ev.mods.shift) return false;
+    if (c.vk != 0) return c.vk == ev.vk;
+    return c.key == ev.key;
+}
+
+fn tableLookup(table: []const KeyMapping, ev: Event) ?commands.CommandId {
+    for (table) |m| {
+        if (comboMatches(m.combo, ev)) return m.action;
+    }
+    return null;
+}
+
+pub const Keymap = struct {
+    /// focus-config [[keymap]] bindings; scanned newest-first so a later file
+    /// (project config) wins, matching focus's first-match-wins.
+    user: []const UserBinding = &.{},
+    /// focus-config [[build commands]] key_binding entries.
+    build: []const BuildBinding = &.{},
+    /// Armed chord prefix, waiting for its second key.
+    chord: ChordPrefix = .none,
+
+    /// Map one event to a command. Pure: no OS call, no window, no rendering -
+    /// the only state touched is the chord machine this value owns.
+    pub fn mapEventToAction(self: *Keymap, scope: Scope, ev: Event) Decision {
+        var out = Decision{ .chord = self.chord };
+        if (ev.kind != .keyboard or !ev.pressed) return out;
+        switch (scope) {
+            .editors => {
+                // User focus-config bindings win over the hard-coded defaults
+                // (focus: first matching combination wins).
+                var i = self.user.len;
+                while (i > 0) {
+                    i -= 1;
+                    const b = self.user[i];
+                    if (b.vk == ev.vk and b.ctrl == ev.mods.ctrl and b.alt == ev.mods.alt and b.shift == ev.mods.shift) {
+                        out.action = b.action;
+                        out.consumed = true;
+                        return out;
+                    }
+                }
+                // [[build commands]] key_binding: a bound build command runs
+                // directly (focus: add_keymap_for_build_command).
+                if (self.matchBuild(ev)) |idx| {
+                    out.build_index = idx;
+                    out.consumed = true;
+                    return out;
+                }
+                // An armed chord prefix consumes the key EITHER WAY: an
+                // unresolved second key never falls back into the tables (the
+                // old focusKeymap returned false right here), it just leaves
+                // the key to the legacy fall-through switch.
+                if (self.chord != .none) {
+                    const armed = self.chord;
+                    self.chord = .none;
+                    out.chord = .none;
+                    if (chordAction(armed, ev.key)) |action| {
+                        out.action = action;
+                        out.consumed = true;
+                    }
+                    return out;
+                }
+                for (chord_arms) |arm| {
+                    if (comboMatches(arm.combo, ev)) {
+                        self.chord = arm.chord;
+                        out.chord = arm.chord;
+                        out.consumed = true;
+                        return out;
+                    }
+                }
+                if (tableLookup(&editors_defaults, ev)) |action| {
+                    out.action = action;
+                    out.consumed = true;
+                }
+                return out;
+            },
+            .build => {
+                if (self.matchBuild(ev)) |idx| {
+                    out.build_index = idx;
+                    out.consumed = true;
+                }
+                return out;
+            },
+            .palette, .dialog => {
+                if (tableLookup(defaultsFor(scope), ev)) |action| {
+                    out.action = action;
+                    out.consumed = true;
+                }
+                return out;
+            },
+        }
+    }
+
+    fn matchBuild(self: *const Keymap, ev: Event) ?usize {
+        var i = self.build.len;
+        while (i > 0) {
+            i -= 1;
+            if (comboMatches(self.build[i].combo, ev)) return self.build[i].index;
+        }
+        return null;
+    }
+};
+
+/// Test helper: an event with the given key/mods (and the raw vk when the
+/// caller set one on the seed event).
+fn press(ev: Event, kc: KeyCode, mods: Mods) Event {
+    var e = ev;
+    e.kind = .keyboard;
+    e.key = kc;
+    e.pressed = true;
+    e.mods = mods;
+    return e;
+}
+
+test "default table maps the focus defaults, Shift+F8 beats plain F8" {
+    const t = std.testing;
+    var km = Keymap{};
+    const ctrl_x = press(.{}, KeyCode.fromAscii('X'), .{ .ctrl = true });
+    try t.expectEqual(commands.CommandId.cut, km.mapEventToAction(.editors, ctrl_x).action.?);
+    const ctrl_shift_w = press(.{}, KeyCode.fromAscii('W'), .{ .ctrl = true, .shift = true });
+    try t.expectEqual(commands.CommandId.close_pane, km.mapEventToAction(.editors, ctrl_shift_w).action.?);
+    const ctrl_w = press(.{}, KeyCode.fromAscii('W'), .{ .ctrl = true });
+    try t.expectEqual(commands.CommandId.close_editor, km.mapEventToAction(.editors, ctrl_w).action.?);
+    // the plain table ignores Shift (focus: Shift+Enter still opens)
+    const shift_enter = press(.{}, .enter, .{ .shift = true });
+    try t.expectEqual(commands.CommandId.open_entry, km.mapEventToAction(.editors, shift_enter).action.?);
+    const shift_f8 = press(.{}, .f8, .{ .shift = true });
+    try t.expectEqual(commands.CommandId.go_to_previous_build_error, km.mapEventToAction(.editors, shift_f8).action.?);
+    const f8 = press(.{}, .f8, .{});
+    try t.expectEqual(commands.CommandId.go_to_next_build_error, km.mapEventToAction(.editors, f8).action.?);
+    // an unbound combination is not consumed
+    const plain_q = press(.{}, KeyCode.fromAscii('Q'), .{});
+    try t.expect(!km.mapEventToAction(.editors, plain_q).consumed);
+    // key releases never run commands
+    var up = ctrl_x;
+    up.pressed = false;
+    try t.expect(!km.mapEventToAction(.editors, up).consumed);
+}
+
+test "user config bindings win over the default table" {
+    const t = std.testing;
+    const bindings = [_]UserBinding{
+        .{ .vk = 'X', .ctrl = true, .action = .duplicate_lines },
+    };
+    var km = Keymap{ .user = &bindings };
+    const ctrl_x = press(.{ .vk = 'X' }, KeyCode.fromAscii('X'), .{ .ctrl = true });
+    try t.expectEqual(commands.CommandId.duplicate_lines, km.mapEventToAction(.editors, ctrl_x).action.?);
+    // ... but only for the exact modifier set: Ctrl+Shift+X has no default
+    // binding, so it stays unbound and falls to the legacy switch
+    const ctrl_shift_x = press(.{ .vk = 'X' }, KeyCode.fromAscii('X'), .{ .ctrl = true, .shift = true });
+    try t.expect(!km.mapEventToAction(.editors, ctrl_shift_x).consumed);
+    // newest binding wins between two entries for the same combo
+    const two = [_]UserBinding{
+        .{ .vk = 'X', .ctrl = true, .action = .duplicate_lines },
+        .{ .vk = 'X', .ctrl = true, .action = .sort_lines },
+    };
+    var km2 = Keymap{ .user = &two };
+    try t.expectEqual(commands.CommandId.sort_lines, km2.mapEventToAction(.editors, ctrl_x).action.?);
+}
+
+test "chord prefixes arm and resolve, unresolved keys clear the chord" {
+    const t = std.testing;
+    var km = Keymap{};
+    const ctrl_alt_x = press(.{}, KeyCode.fromAscii('X'), .{ .ctrl = true, .alt = true });
+    const armed = km.mapEventToAction(.editors, ctrl_alt_x);
+    try t.expect(armed.consumed); // prefix consumed even though it runs nothing
+    try t.expectEqual(@as(?commands.CommandId, null), armed.action);
+    try t.expectEqual(ChordPrefix.split, armed.chord);
+    try t.expectEqual(ChordPrefix.split, km.chord);
+    // the second key resolves and disarms
+    const right = press(.{}, .arrow_right, .{});
+    const resolved = km.mapEventToAction(.editors, right);
+    try t.expectEqual(commands.CommandId.split_right, resolved.action.?);
+    try t.expectEqual(ChordPrefix.none, resolved.chord);
+
+    // an unrelated second key clears the chord and does NOT fall through:
+    // Ctrl+Alt+W then Ctrl+Z stays unbound (the legacy switch gets the key).
+    _ = km.mapEventToAction(.editors, ctrl_alt_x);
+    const ctrl_z = press(.{}, KeyCode.fromAscii('Z'), .{ .ctrl = true });
+    const unresolved = km.mapEventToAction(.editors, ctrl_z);
+    try t.expect(!unresolved.consumed);
+    try t.expectEqual(@as(?commands.CommandId, null), unresolved.action);
+    try t.expectEqual(ChordPrefix.none, km.chord);
+    // keep_editor is Enter on the move chord
+    _ = km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('S'), .{ .ctrl = true, .alt = true }));
+    try t.expectEqual(commands.CommandId.keep_editor, km.mapEventToAction(.editors, press(.{}, .enter, .{})).action.?);
+}
+
+test "build key bindings run build commands, palette and dialog scopes are separate" {
+    const t = std.testing;
+    const combos = [_]BuildBinding{
+        .{ .combo = .{ .vk = 0x76, .ctrl = true }, .index = 2 }, // Ctrl-F7
+    };
+    var km = Keymap{ .build = &combos };
+    const ctrl_f7 = press(.{ .vk = 0x76 }, .f7, .{ .ctrl = true });
+    const d = km.mapEventToAction(.editors, ctrl_f7);
+    try t.expect(d.consumed);
+    try t.expectEqual(@as(?usize, 2), d.build_index);
+    // the build scope consults only the build bindings
+    try t.expect(km.mapEventToAction(.build, ctrl_f7).consumed);
+    try t.expectEqual(@as(?commands.CommandId, null), km.mapEventToAction(.build, press(.{ .vk = 'X' }, KeyCode.fromAscii('X'), .{ .ctrl = true })).action);
+    // palette scope: Esc/Enter/Backspace/Up/Down/PgUp/PgDn/Tab + Alt-C/W/R
+    try t.expectEqual(commands.CommandId.escape, km.mapEventToAction(.palette, press(.{}, .escape, .{})).action.?);
+    try t.expectEqual(commands.CommandId.open_entry, km.mapEventToAction(.palette, press(.{}, .enter, .{})).action.?);
+    try t.expectEqual(commands.CommandId.delete_left_char, km.mapEventToAction(.palette, press(.{}, .backspace, .{})).action.?);
+    try t.expectEqual(commands.CommandId.move_up, km.mapEventToAction(.palette, press(.{}, .arrow_up, .{})).action.?);
+    try t.expectEqual(commands.CommandId.move_down_one_page, km.mapEventToAction(.palette, press(.{}, .page_down, .{})).action.?);
+    try t.expectEqual(commands.CommandId.toggle_whole_word, km.mapEventToAction(.palette, press(.{}, KeyCode.fromAscii('W'), .{ .alt = true })).action.?);
+    // ... and a palette key does not leak the editors bindings
+    try t.expect(!km.mapEventToAction(.palette, press(.{}, KeyCode.fromAscii('B'), .{ .ctrl = true })).consumed);
+    // dialog scope: Esc cancels, Enter takes the default answer
+    try t.expectEqual(commands.CommandId.escape, km.mapEventToAction(.dialog, press(.{}, .escape, .{})).action.?);
+    try t.expectEqual(commands.CommandId.open_entry, km.mapEventToAction(.dialog, press(.{}, .enter, .{})).action.?);
+}

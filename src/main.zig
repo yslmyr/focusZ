@@ -47,7 +47,9 @@ const findNextMatch = @import("overlay.zig").findNextMatch;
 const replaceAll = @import("overlay.zig").replaceAll;
 const commitFindText = @import("overlay.zig").commitFindText;
 const finishAsyncLoad = @import("editor_manager.zig").finishAsyncLoad;
-const focusKeymap = @import("keymap.zig").focusKeymap;
+const actions = @import("actions.zig");
+const input_mod = @import("input/input.zig");
+const keymap_mod = @import("input/keymap.zig");
 const freeSearchCache = @import("search.zig").freeSearchCache;
 const gotoBuildError = @import("build_panel.zig").gotoBuildError;
 const handleAutoClose = @import("editor_manager.zig").handleAutoClose;
@@ -68,15 +70,16 @@ const overlayPaste = @import("overlay.zig").overlayPaste;
 const overlayCommit = @import("overlay.zig").overlayCommit;
 const paint = @import("paint.zig").paint;
 const paintFullFrame = @import("paint.zig").paintFullFrame;
-const paletteChooseLanguage = @import("keymap.zig").paletteChooseLanguage;
-const paletteCommand = @import("keymap.zig").paletteCommand;
-const paletteOpenFile = @import("keymap.zig").paletteOpenFile;
+const paletteChooseLanguage = @import("actions.zig").paletteChooseLanguage;
+const paletteCommand = @import("actions.zig").paletteCommand;
+const paletteOpenFile = @import("actions.zig").paletteOpenFile;
 const previewThemeFile = @import("theme_manager.zig").previewThemeFile;
 const drainBuildOutput = @import("build_panel.zig").drainBuildOutput;
 const finishBuild = @import("build_panel.zig").finishBuild;
 const shutdownBuild = @import("build_panel.zig").shutdownBuild;
 const refreshFileList = @import("search.zig").refreshFileList;
 const runBuild = @import("build_panel.zig").runBuild;
+const runBuildIndex = @import("build_panel.zig").runBuildIndex;
 const runSearch = @import("search.zig").runSearch;
 const saveFile = @import("editor_manager.zig").saveFile;
 const saveSession = @import("editor_manager.zig").saveSession;
@@ -390,610 +393,13 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // skipping the default erase removes one flicker source.
             return 1;
         },
-        w.WM_CHAR => {
-            a.window.last_input_tick = platform.nowTicks();
-            const cp: u16 = @intCast(wparam & 0xFFFF);
-            if (a.overlay.kind == .confirm) {
-                // The Ctrl+W keystroke itself echoes a control char (0x17)
-                // as WM_CHAR right after the overlay opens — control chars
-                // must not answer the question.
-                if (cp < 0x20) return 0;
-                const ch = std.ascii.toUpper(@intCast(cp & 0xFF));
-                if (ch == 'Y') {
-                    a.overlay.kind = .none;
-                    closeBuffer(a, hwnd);
-                } else {
-                    a.overlay.kind = .none;
-                    a.overlay.pending_close = false;
-                    invalidate(a, hwnd);
-                }
-                return 0;
-            }
-            if (a.overlay.kind != .none) {
-                // Overlay input: the replace overlay's second field edits
-                // the replacement text instead of the find pattern.
-                const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
-                if (cp >= 0x20 and cp != 0x7F) {
-                    var buf: [4]u8 = undefined;
-                    if (wmCharToUtf8(a, cp, &buf)) |s| {
-                        if (into_replace and a.overlay.replace_len + s.len < a.overlay.replace_text.len) {
-                            @memcpy(a.overlay.replace_text[a.overlay.replace_len..][0..s.len], s);
-                            a.overlay.replace_len += s.len;
-                        } else if (!into_replace and a.overlay.len + s.len < a.overlay.text.len) {
-                            @memcpy(a.overlay.text[a.overlay.len..][0..s.len], s);
-                            a.overlay.len += s.len;
-                            a.overlay.select = 0;
-                        }
-                        invalidate(a, hwnd);
-                    }
-                }
-                return 0;
-            }
-            // Tab inserts one indent unit (Tab used to be swallowed —
-            // Ctrl+Tab switched buffers, plain Tab did nothing at all).
-            if (cp == 0x09) {
-                a.workspace.editor.insertText(a.tab_size_spaces()) catch {};
-                afterEdit(a, hwnd);
-                return 0;
-            }
-            // Ignore control chars except backspace/tab/newline (handled in WM_KEYDOWN
-            // for backspace; here we allow tab and printable chars).
-            if (cp >= 0x20 and cp != 0x7F) {
-                var buf: [4]u8 = undefined;
-                if (wmCharToUtf8(a, cp, &buf)) |s| {
-                    // focus: auto-close brackets/quotes + surround selection
-                    if (handleAutoClose(a, hwnd, s)) {
-                        afterEdit(a, hwnd);
-                        return 0;
-                    }
-                    a.workspace.editor.insertText(s) catch |e| {
-                        std.debug.print("insertText failed: {}\n", .{e});
-                    };
-                    afterEdit(a, hwnd);
-                }
-            }
-            return 0;
-        },
-        w.WM_KEYDOWN => {
-            a.window.last_input_tick = platform.nowTicks();
-            const vk: u32 = @intCast(wparam);
-            if (a.overlay.kind != .none) {
-                var cmd_count: usize = 0;
-                var cmd_list: [16]commands.Command = undefined;
-                if (a.overlay.kind == .commands) cmd_count = filteredCommands(a, &cmd_list);
-                var file_count: usize = 0;
-                var file_list: [128][]const u8 = undefined;
-                if (a.overlay.kind == .files) file_count = filteredFiles(a, &file_list);
-                const list_count = @max(cmd_count, file_count);
-                switch (vk) {
-                    w.VK_ESCAPE => closeOverlay(
-                        a,
-                    ),
-                    w.VK_RETURN => overlayCommit(a, hwnd),
-                    w.VK_BACK => overlayBackspace(
-                        a,
-                    ),
-                    w.VK_TAB => {
-                        if (a.overlay.kind == .replace) a.overlay.field ^= 1;
-                    },
-                    w.VK_PRIOR, w.VK_NEXT => {},
-                    w.VK_UP => {
-                        if (a.overlay.select > 0) a.overlay.select -= 1;
-                    },
-                    w.VK_DOWN => {
-                        if (a.overlay.select + 1 < list_count) a.overlay.select += 1;
-                    },
-                    'A' => {
-                        // Alt+A in the replace overlay = replace all
-                        if (a.overlay.kind == .replace and platform.getKeyState(w.VK_MENU) < 0) {
-                            commitFindText(
-                                a,
-                            );
-                            replaceAll(
-                                a,
-                            );
-                            closeOverlay(
-                                a,
-                            );
-                            afterEdit(a, hwnd);
-                        }
-                    },
-                    'V' => {
-                        // Paste into the active overlay input field. Without
-                        // this the key fell through to the (masked) buffer
-                        // paste below and did nothing at all.
-                        if (platform.getKeyState(w.VK_CONTROL) < 0) overlayPaste(a);
-                    },
-                    else => {},
-                }
-                invalidate(a, hwnd);
-                return 0;
-            }
-            const shift = platform.getKeyState(w.VK_SHIFT) < 0;
-            const ctrl = platform.getKeyState(w.VK_CONTROL) < 0;
-            const alt = platform.getKeyState(w.VK_MENU) < 0;
-            // focus default keymap (config/default.focus-config) first; the
-            // legacy switch below only handles what focus leaves unbound.
-            if (focusKeymap(a, hwnd, vk, ctrl, alt, shift)) return 0;
-            var handled = true;
-            switch (vk) {
-                w.VK_HOME => a.workspace.editor.moveHome(shift),
-                w.VK_END => a.workspace.editor.moveEnd(shift),
-                w.VK_BACK => {
-                    if (ctrl) {
-                        a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {};
-                    } else if (a.workspace.editor.cursorCount() > 1) {
-                        a.workspace.editor.backspaceMulti() catch {};
-                    } else {
-                        a.workspace.editor.backspace() catch {};
-                    }
-                },
-                w.VK_DELETE => {
-                    if (ctrl) {
-                        a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {};
-                    } else if (a.workspace.editor.cursorCount() > 1) {
-                        a.workspace.editor.deleteForwardMulti() catch {};
-                    } else {
-                        a.workspace.editor.deleteForward() catch {};
-                    }
-                },
-                w.VK_RETURN => {
-                    if (ctrl) {
-                        a.workspace.editor.newLineBelow(a.workspace.buffer) catch {};
-                    } else {
-                        a.workspace.editor.insertNewlineAutoIndent(a.workspace.buffer) catch {};
-                    }
-                },
-                'A' => {
-                    if (ctrl) a.workspace.editor.selectAll() else handled = false;
-                },
-                'C' => {
-                    // Copy mutates nothing: leave handled=false so the
-                    // shared afterEdit (ensureCursorVisible) never runs —
-                    // otherwise a copy on a half-visible last line snaps
-                    // the viewport down to reveal it fully. Cut keeps
-                    // afterEdit: it is a real edit.
-                    if (ctrl) doCopy(
-                        a,
-                    );
-                    handled = false;
-                },
-                'D' => {
-                    if (ctrl and shift) {
-                        a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
-                    } else if (ctrl) {
-                        a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {};
-                    } else handled = false;
-                },
-                'J' => {
-                    if (ctrl) a.workspace.editor.joinLines(a.workspace.buffer) catch {} else handled = false;
-                },
-                'L' => {
-                    if (ctrl) a.workspace.editor.selectLine(a.workspace.buffer) else handled = false;
-                },
-                'U' => {
-                    if (ctrl) a.workspace.editor.changeCaseCycle(a.workspace.buffer) catch {} else handled = false;
-                },
-                0xDD => { // Ctrl-] indent
-                    if (ctrl) a.workspace.editor.indentLines(a.workspace.buffer) catch {} else handled = false;
-                },
-                0xDB => { // Ctrl-[ unindent
-                    if (ctrl) a.workspace.editor.unindentLines(a.workspace.buffer) catch {} else handled = false;
-                },
-                0xBF => { // Ctrl-/ toggle comment
-                    if (ctrl) a.workspace.editor.toggleComment(a.workspace.buffer) catch {} else handled = false;
-                },
-                'X' => {
-                    if (ctrl) doCut(a, hwnd) else handled = false;
-                },
-                'V' => {
-                    if (ctrl) doPaste(a, hwnd) else handled = false;
-                },
-                'S' => {
-                    if (ctrl) saveFile(
-                        a,
-                    ) catch {} else handled = false;
-                },
-                'G' => {
-                    if (ctrl) openOverlay(a, .go_to_line) else handled = false;
-                },
-                'F' => {
-                    if (ctrl and shift) {
-                        openSearchPalette(
-                            a,
-                        );
-                    } else if (ctrl) {
-                        openOverlay(a, .find);
-                    } else handled = false;
-                },
-                'P' => {
-                    if (ctrl and alt) {
-                        openProjectPalette(
-                            a,
-                        );
-                    } else if (ctrl) {
-                        refreshFileList(
-                            a,
-                        ) catch {};
-                        a.palette.file_list = a.search.file_list;
-                        a.palette.open(.files);
-                    } else handled = false;
-                },
-                'W' => {
-                    if (ctrl and shift) {
-                        closeActivePane(
-                            a,
-                        );
-                        afterEdit(a, hwnd);
-                    } else if (ctrl) {
-                        if (a.workspace.editor.dirty) {
-                            a.overlay.pending_close = true;
-                            openOverlay(a, .confirm);
-                        } else {
-                            closeBuffer(a, hwnd);
-                        }
-                    } else handled = false;
-                },
-                w.VK_PRIOR => {
-                    if (ctrl) {
-                        activateBuffer(a, (a.workspace.active + a.workspace.buffers.items.len - 1) % a.workspace.buffers.items.len);
-                        afterEdit(a, hwnd);
-                    } else {
-                        // focus: PageUp moves the cursor up a page while the
-                        // viewport glides after it (same relative row), so the
-                        // cursor-chasing tween scrolls instead of yanking back.
-                        const rows = visibleRows(
-                            a,
-                        );
-                        const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-                        const nl = lc0.line -| rows;
-                        a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
-                        if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
-                        scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
-                        invalidate(a, hwnd);
-                    }
-                },
-                w.VK_NEXT => {
-                    if (ctrl) {
-                        activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
-                        afterEdit(a, hwnd);
-                    } else {
-                        // focus: PageDown moves the cursor down a page while
-                        // the viewport glides after it (same relative row).
-                        const rows = visibleRows(
-                            a,
-                        );
-                        const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-                        const nl = @min(lc0.line + rows, a.workspace.buffer.lineCount() - 1);
-                        a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
-                        if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
-                        scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
-                        invalidate(a, hwnd);
-                    }
-                },
-                w.VK_TAB => {
-                    if (ctrl) {
-                        activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
-                        afterEdit(a, hwnd);
-                    } else handled = false;
-                },
-                w.VK_F3 => {
-                    findNextMatch(
-                        a,
-                    );
-                },
-                w.VK_ESCAPE => {
-                    if (a.workspace.editor.cursorCount() > 1) {
-                        a.workspace.editor.clearExtraCursors();
-                        invalidate(a, hwnd);
-                    }
-                },
-                w.VK_LEFT => {
-                    if (ctrl and alt and shift) {
-                        activatePane(a, a.layout.active_pane -| 1);
-                    } else if (ctrl and alt) {
-                        splitPane(a, false);
-                    } else a.workspace.editor.moveLeft(shift);
-                },
-                w.VK_RIGHT => {
-                    if (ctrl and alt and shift) {
-                        activatePane(a, @min(a.layout.active_pane + 1, paneCount(
-                            a,
-                        ) - 1));
-                    } else if (ctrl and alt) {
-                        splitPane(a, false);
-                    } else a.workspace.editor.moveRight(shift);
-                },
-                w.VK_UP => {
-                    if (ctrl and alt and shift) {
-                        activatePane(a, a.layout.active_pane -| 2);
-                    } else if (ctrl and alt) {
-                        splitPane(a, true);
-                    } else if (ctrl and shift) {
-                        a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
-                    } else a.workspace.editor.moveUp(shift);
-                },
-                w.VK_DOWN => {
-                    if (ctrl and alt and shift) {
-                        activatePane(a, @min(a.layout.active_pane + 2, paneCount(
-                            a,
-                        ) - 1));
-                    } else if (ctrl and alt) {
-                        splitPane(a, true);
-                    } else if (ctrl and shift) {
-                        a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
-                    } else a.workspace.editor.moveDown(shift);
-                },
-                w.VK_F5 => runBuild(a, hwnd),
-                // NOTE: there used to be a VK_F8 branch here toggling the build
-                // panel. It was dead code: keymap.zig maps F8 to
-                // go_to_next_build_error and consumes the key first, so this
-                // branch was unreachable (proved by tools/_f8_probe.ps1: pressing
-                // F8 never hides the panel). focus's default config binds
-                // Ctrl-B = toggle_build_panel, F8 = next error, Shift-F8 = prev,
-                // which is what the keymap already implements - so the branch is
-                // deleted rather than kept as a second, contradictory binding.
-                w.VK_F4 => gotoBuildError(a, hwnd, !shift),
-                'Z' => {
-                    if (ctrl) a.workspace.editor.undo() catch {} else handled = false;
-                },
-                'Y' => {
-                    if (ctrl) a.workspace.editor.redo() catch {} else handled = false;
-                },
-                else => handled = false,
-            }
-            if (handled) afterEdit(a, hwnd);
-            return 0;
-        },
-        w.WM_SYSKEYDOWN => {
-            // Alt-combos arrive as system keys, not WM_KEYDOWN. Route them
-            // through the focus keymap FIRST so real Alt chords (Alt+A align,
-            // Alt+Shift+L line numbers, Alt+K/J viewport, Alt+OEM_± history,
-            // ...) behave exactly like their WM_KEYDOWN counterparts.
-            const vk: u32 = @intCast(wparam);
-            const alt = (lparam & (1 << 29)) != 0; // bit 29: ALT was down
-            {
-                const shift = platform.getKeyState(w.VK_SHIFT) < 0;
-                const ctrl = platform.getKeyState(w.VK_CONTROL) < 0;
-                if (focusKeymap(a, hwnd, vk, ctrl, alt, shift)) return 0;
-            }
-            if (alt and a.overlay.kind == .none) {
-                switch (vk) {
-                    'X' => {
-                        a.palette.open(.commands);
-                        return 0;
-                    },
-                    'D' => {
-                        a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
-                        afterEdit(a, hwnd);
-                        return 0;
-                    },
-                    'I' => {
-                        if (platform.getKeyState(w.VK_SHIFT) < 0) {
-                            a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer);
-                            invalidate(a, hwnd);
-                            return 0;
-                        }
-                    },
-                    'Z' => {
-                        a.layout.line_wrap = !a.layout.line_wrap;
-                        a.painter.strip_salt +%= 0x9E3779B97F4A7C15; // wrap layout changed: new strip keys
-                        clampScroll(
-                            a,
-                        );
-                        invalidate(a, hwnd);
-                        return 0;
-                    },
-                    w.VK_UP => {
-                        a.workspace.editor.moveLines(a.workspace.buffer, true) catch {};
-                        afterEdit(a, hwnd);
-                        return 0;
-                    },
-                    w.VK_DOWN => {
-                        a.workspace.editor.moveLines(a.workspace.buffer, false) catch {};
-                        afterEdit(a, hwnd);
-                        return 0;
-                    },
-                    else => {},
-                }
-            }
-            return w.DefWindowProcW(hwnd, msg, wparam, lparam);
-        },
-        w.WM_LBUTTONDBLCLK => {
-            a.window.last_input_tick = platform.nowTicks();
-            const x: i32 = @intCast(lparam & 0xFFFF);
-            const y: i32 = @intCast((lparam >> 16) & 0xFFFF);
-            const ht = hitTest(a, x, y);
-            const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-            // expand to the [A-Za-z0-9_]* run around the click
-            const isWord = struct {
-                fn f(ch: u8) bool {
-                    return std.ascii.isAlphanumeric(ch) or ch == '_';
-                }
-            }.f;
-            var s = pos;
-            while (s > 0 and isWord(a.workspace.buffer.prevCharSlice(s))) s = a.workspace.buffer.prevChar(s);
-            var e = pos;
-            while (e < a.workspace.buffer.len and isWord(a.workspace.buffer.atByte(e))) e = a.workspace.buffer.nextChar(e);
-            if (e > s) {
-                a.workspace.editor.clearExtraCursors();
-                a.workspace.editor.anchor = s;
-                a.workspace.editor.cursor = e;
-                invalidate(a, hwnd);
-            }
-            return 0;
-        },
-        w.WM_LBUTTONDOWN => {
-            a.window.last_input_tick = platform.nowTicks();
-            const x: i32 = @intCast(lparam & 0xFFFF);
-            const y: i32 = @intCast((lparam >> 16) & 0xFFFF);
-            // activate the pane that was clicked
-            const pr = paneRect(a, paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y))));
-            _ = pr;
-            const clicked = paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y)));
-            if (clicked != a.layout.active_pane) {
-                activatePane(a, clicked);
-                updateTitle(a, hwnd);
-            }
-            if (inScrollbar(a, x, y)) {
-                a.viewport.sb_dragging = true;
-                _ = platform.setCapture(hwnd);
-                // focus: grab the thumb where it was clicked; clicking the
-                // track outside the thumb jumps (thumb centered at cursor).
-                // Both fy2 and sc2.ty are ABSOLUTE client-space y.
-                const fr = paneRect(a, a.layout.active_pane);
-                const fy2 = @as(f32, @floatFromInt(y));
-                const content_h2 = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(
-                    a,
-                );
-                if (content_h2 > fr.h and fr.h > 0) {
-                    const sc2 = sbThumbGeom(a, fr.y, fr.h, a.workspace.editor.viewport.scroll_px);
-                    if (fy2 >= sc2.ty and fy2 <= sc2.ty + sc2.th) {
-                        a.viewport.sb_grab_off = fy2 - sc2.ty;
-                    } else {
-                        a.viewport.sb_grab_off = 0;
-                    }
-                } else {
-                    a.viewport.sb_grab_off = 0;
-                }
-                scrollFromTrackY(a, y);
-                invalidate(a, hwnd);
-                return 0;
-            }
-            a.window.mouse_dragging = true;
-            _ = platform.setCapture(hwnd);
-            const ht = hitTest(a, x, y);
-            a.workspace.editor.clearExtraCursors();
-            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-            a.workspace.editor.anchor = a.workspace.editor.cursor;
-            invalidate(a, hwnd);
-            return 0;
-        },
-        w.WM_MOUSEMOVE => {
-            if (!a.window.tracking_mouse) {
-                var tme = w.TRACKMOUSEEVENT{
-                    .cbSize = @sizeOf(w.TRACKMOUSEEVENT),
-                    .dwFlags = w.TME_LEAVE,
-                    .hwndTrack = hwnd,
-                    .dwHoverTime = 0,
-                };
-                if (platform.trackMouseEvent(&tme) != 0) a.window.tracking_mouse = true;
-            }
-            if (a.viewport.sb_dragging) {
-                const sy: i32 = @intCast((lparam >> 16) & 0xFFFF);
-                scrollFromTrackY(a, sy);
-                invalidateScroll(a, hwnd);
-                return 0;
-            }
-            {
-                // scrollbar hover (focus scrollbar_hover thumb color)
-                const mx: i32 = @intCast(lparam & 0xFFFF);
-                const my: i32 = @intCast((lparam >> 16) & 0xFFFF);
-                const hot = inScrollbar(a, mx, my);
-                if (hot != a.viewport.sb_hot) {
-                    a.viewport.sb_hot = hot;
-                    invalidate(a, hwnd);
-                }
-                // focus's fade-in is driven by its continuous frame loop; in
-                // this event-driven loop the mouse move itself must request
-                // the repaint while the proximity opacity is changing.
-                const pt = sbProximityT(
-                    a,
-                );
-                if (@abs(pt - a.viewport.sb_prox_prev) > 0.01) {
-                    a.viewport.sb_prox_prev = pt;
-                    invalidate(a, hwnd);
-                }
-            }
-            if (a.window.mouse_dragging) {
-                a.window.last_input_tick = platform.nowTicks();
-                const x: i32 = @intCast(lparam & 0xFFFF);
-                const y: i32 = @intCast((lparam >> 16) & 0xFFFF);
-                const ht = hitTest(a, x, y);
-                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-                ensureCursorVisible(
-                    a,
-                );
-                clampScroll(
-                    a,
-                );
-                invalidate(a, hwnd);
-            }
-            return 0;
-        },
-        w.WM_LBUTTONUP => {
-            a.window.mouse_dragging = false;
-            a.viewport.sb_dragging = false;
-            _ = platform.releaseCapture();
-            invalidate(a, hwnd);
-            return 0;
-        },
-        0x020E => { // WM_MOUSEHWHEEL (tilt wheel): horizontal scroll
-            const raw_h: u16 = @intCast((wparam >> 16) & 0xFFFF);
-            const delta_h: i16 = @bitCast(raw_h);
-            a.workspace.editor.viewport.scroll_x += @as(f32, @floatFromInt(delta_h)) * 1.5 * a.renderer.dpi_scale;
-            if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-            invalidate(a, hwnd);
-            return 0;
-        },
-        0x02A3 => { // WM_MOUSELEAVE: clear scrollbar hover
-            a.window.tracking_mouse = false;
-            if (a.viewport.sb_hot) {
-                a.viewport.sb_hot = false;
-                invalidate(a, hwnd);
-            }
-            return 0;
-        },
-        w.WM_MOUSEWHEEL => {
-            // Wheel delta is a SIGNED i16 in the high word; negative (scroll
-            // down) must not go through @intCast to i16 (overflow panic).
-            const raw_delta: u16 = @intCast((wparam >> 16) & 0xFFFF);
-            const delta: i16 = @bitCast(raw_delta);
-            if (platform.getKeyState(w.VK_SHIFT) < 0) {
-                // Shift+wheel = horizontal scroll
-                a.workspace.editor.viewport.scroll_x -= @as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale;
-                if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-                invalidate(a, hwnd);
-                return 0;
-            }
-            // focus: scroll_y.target -= wheel delta, 1:1 wheel units to px
-            // (WHEEL_SENSITIVITY = 1.0, not DPI-scaled). A plain notch is a
-            // multiple of WHEEL_DELTA (120) and starts the 0.1s tween;
-            // high-resolution wheels send small deltas in rapid succession
-            // and snap directly (mouse.smooth_scroll check in draw.jai).
-            const delta_px: f32 = @floatFromInt(delta);
-            // focus: the wheel acts on the pane UNDER THE CURSOR. The
-            // viewport is global (active-pane scoped), so target the hovered
-            // pane by activating it — without this, wheeling a newly split
-            // pane silently scrolls the active one and the hovered pane
-            // looks frozen until the next click.
-            {
-                const sx: i16 = @bitCast(@as(u16, @intCast(lparam & 0xFFFF)));
-                const sy: i16 = @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF)));
-                var pt = w.POINT{ .x = sx, .y = sy };
-                _ = platform.screenToClient(hwnd, &pt);
-                const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
-                if (hovered != a.layout.active_pane) {
-                    activatePane(a, hovered);
-                    invalidate(a, hwnd); // full repaint: both panes' slots changed
-                }
-            }
-            if (@mod(delta, 120) == 0) {
-                startScrollTween(a, a.workspace.editor.viewport.scroll_px_target - delta_px);
-            } else {
-                a.workspace.editor.viewport.scroll_px_target = @min(@max(a.workspace.editor.viewport.scroll_px_target - delta_px, 0.0), maxScrollPx(
-                    a,
-                ));
-                a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
-                a.workspace.editor.viewport.scroll_anim_active = false;
-                a.workspace.editor.viewport.scroll_line = @intFromFloat(@max(0.0, @floor(a.workspace.editor.viewport.scroll_px / lineHeight(
-                    a,
-                ))));
-                noteScrollActivity(
-                    a,
-                );
-            }
-            invalidateScroll(a, hwnd);
+        // ---- input messages (P2b-2) ----
+        // Every input message becomes an Event in the frame table; the effects
+        // run after the pump returns (runInputFrame), so a burst of messages is
+        // dispatched in order against one consistent frame. Non-input messages
+        // keep their synchronous handling above and below.
+        w.WM_KEYDOWN, w.WM_SYSKEYDOWN, w.WM_KEYUP, w.WM_SYSKEYUP, w.WM_CHAR, w.WM_LBUTTONDBLCLK, w.WM_LBUTTONDOWN, w.WM_LBUTTONUP, w.WM_MOUSEMOVE, w.WM_MOUSEWHEEL, 0x020E, 0x02A3 => {
+            a.input.collect(msg, wparam, lparam);
             return 0;
         },
         w.WM_PAINT => {
@@ -1005,6 +411,709 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         else => {},
     }
     return platform.defaultProc(hwnd, msg, wparam, lparam);
+}
+
+// ---- input dispatch (P2b-2) ----
+
+/// Drain the frame's event table in message order and dispatch every event.
+/// The caller brackets this with Input.beginFrame / Input.endFrame, in the
+/// fixed order (plan 4.2): beginFrame -> pump (which pushes) -> drain/dispatch
+/// -> endFrame. beginFrame clears the previous frame's derived state, so the
+/// events of THIS frame - including ones a handler pushes while it runs - are
+/// pushed after it and stay visible to this same drain.
+fn drainInputFrame(a: *App) void {
+    while (a.input.next()) |ev| {
+        const handled = dispatchEvent(a, ev);
+        a.input.noteKeyboardOutcome(ev, handled);
+    }
+}
+
+/// Route one event to the component that owns it. The return value is focus's
+/// `handled`: it also drives the TEXT_INPUT bookkeeping, which drops the
+/// character echo of a key press that was consumed.
+fn dispatchEvent(a: *App, ev: input_mod.Event) bool {
+    switch (ev.kind) {
+        .keyboard => {
+            // A release never runs a command; it only carries the modifier
+            // state change into the frame.
+            if (!ev.pressed) return false;
+            a.window.last_input_tick = platform.nowTicks();
+            // Install the triggering event's modifiers: commands read
+            // a.input.mods (what used to be GetKeyState(VK_SHIFT)), so with a
+            // batched press/release pair the key's own state must win over the
+            // keyboard state at dispatch time.
+            a.input.mods = ev.mods;
+            // System keys never take the overlay branch: the old WM_SYSKEYDOWN
+            // path went straight to the focus keymap.
+            if (!ev.system and a.overlay.kind != .none) return overlayKey(a, ev);
+            const decision = a.keymap.mapEventToAction(.editors, ev);
+            if (decision.build_index) |idx| {
+                runBuildIndex(a, a.window.hwnd, idx);
+                return true;
+            }
+            if (decision.action) |action| {
+                actions.execute(a, action);
+                return true;
+            }
+            if (decision.consumed) return true; // chord prefix armed
+            if (ev.system) {
+                if (systemKeyFallback(a, ev)) return true;
+                // Unhandled system keys belong to DefWindowProc (Alt+F4 closes,
+                // Alt+Space opens the window menu). The OS-neutral event cannot
+                // replay a message, so the raw WM_SYSKEYDOWN collect() kept is
+                // handed back to the default proc.
+                if (a.input.syskey) |raw| _ = platform.defaultProc(a.window.hwnd, raw.code, raw.wparam, raw.lparam);
+                return false;
+            }
+            return legacyKeySwitch(a, ev);
+        },
+        .text_input => return dispatchText(a, ev),
+        .mouse_dblclick => return mouseDoubleClick(a, ev),
+        .mouse_button => {
+            // Only the left button was ever handled; the others fall through
+            // to DefWindowProc exactly as before.
+            if (ev.button != .mouse_left) return false;
+            return if (ev.pressed) mouseDown(a, ev) else mouseUp(a, ev);
+        },
+        .mouse_move => return mouseMove(a, ev),
+        .wheel => {
+            if (ev.axis == .horizontal) return wheelHorizontal(a, ev);
+            return wheelVertical(a, ev);
+        },
+        .mouse_leave => return mouseLeave(a, ev),
+        .window, .quit, .drag_drop_files => return false,
+    }
+}
+
+/// WM_CHAR path: the confirm prompt's Y/N answer, the overlay input fields
+/// (find / replace / go-to-line / command filter), then the editor buffer
+/// (Tab inserts one indent unit; control characters never get this far).
+fn dispatchText(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    const cp: u16 = @intCast(ev.utf32);
+    if (a.overlay.kind == .confirm) {
+        // The Ctrl+W keystroke itself echoes a control char (0x17)
+        // as WM_CHAR right after the overlay opens — control chars
+        // must not answer the question.
+        if (cp < 0x20) return true;
+        const ch = std.ascii.toUpper(@intCast(cp & 0xFF));
+        if (ch == 'Y') {
+            a.overlay.kind = .none;
+            closeBuffer(a, hwnd);
+        } else {
+            a.overlay.kind = .none;
+            a.overlay.pending_close = false;
+            invalidate(a, hwnd);
+        }
+        return true;
+    }
+    if (a.overlay.kind != .none) {
+        // Overlay input: the replace overlay's second field edits
+        // the replacement text instead of the find pattern.
+        const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
+        if (cp >= 0x20 and cp != 0x7F) {
+            var buf: [4]u8 = undefined;
+            if (wmCharToUtf8(a, cp, &buf)) |s| {
+                if (into_replace and a.overlay.replace_len + s.len < a.overlay.replace_text.len) {
+                    @memcpy(a.overlay.replace_text[a.overlay.replace_len..][0..s.len], s);
+                    a.overlay.replace_len += s.len;
+                } else if (!into_replace and a.overlay.len + s.len < a.overlay.text.len) {
+                    @memcpy(a.overlay.text[a.overlay.len..][0..s.len], s);
+                    a.overlay.len += s.len;
+                    a.overlay.select = 0;
+                }
+                invalidate(a, hwnd);
+            }
+        }
+        return true;
+    }
+    // Tab inserts one indent unit (Tab used to be swallowed —
+    // Ctrl+Tab switched buffers, plain Tab did nothing at all).
+    if (cp == 0x09) {
+        a.workspace.editor.insertText(a.tab_size_spaces()) catch {};
+        afterEdit(a, hwnd);
+        return true;
+    }
+    // Ignore control chars except backspace/tab/newline (handled in WM_KEYDOWN
+    // for backspace; here we allow tab and printable chars).
+    if (cp >= 0x20 and cp != 0x7F) {
+        var buf: [4]u8 = undefined;
+        if (wmCharToUtf8(a, cp, &buf)) |s| {
+            // focus: auto-close brackets/quotes + surround selection
+            if (handleAutoClose(a, hwnd, s)) {
+                afterEdit(a, hwnd);
+                return true;
+            }
+            a.workspace.editor.insertText(s) catch |e| {
+                std.debug.print("insertText failed: {}\n", .{e});
+            };
+            afterEdit(a, hwnd);
+        }
+    }
+    return true;
+}
+
+/// Keyboard handling while an overlay is open: it takes the keys before the
+/// editor keymap (focus: the active widget sees the event first).
+fn overlayKey(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    const vk = ev.vk;
+    var cmd_count: usize = 0;
+    var cmd_list: [16]commands.Command = undefined;
+    if (a.overlay.kind == .commands) cmd_count = filteredCommands(a, &cmd_list);
+    var file_count: usize = 0;
+    var file_list: [128][]const u8 = undefined;
+    if (a.overlay.kind == .files) file_count = filteredFiles(a, &file_list);
+    const list_count = @max(cmd_count, file_count);
+    switch (vk) {
+        w.VK_ESCAPE => closeOverlay(
+            a,
+        ),
+        w.VK_RETURN => overlayCommit(a, hwnd),
+        w.VK_BACK => overlayBackspace(
+            a,
+        ),
+        w.VK_TAB => {
+            if (a.overlay.kind == .replace) a.overlay.field ^= 1;
+        },
+        w.VK_PRIOR, w.VK_NEXT => {},
+        w.VK_UP => {
+            if (a.overlay.select > 0) a.overlay.select -= 1;
+        },
+        w.VK_DOWN => {
+            if (a.overlay.select + 1 < list_count) a.overlay.select += 1;
+        },
+        'A' => {
+            // Alt+A in the replace overlay = replace all
+            if (a.overlay.kind == .replace and ev.mods.alt) {
+                commitFindText(
+                    a,
+                );
+                replaceAll(
+                    a,
+                );
+                closeOverlay(
+                    a,
+                );
+                afterEdit(a, hwnd);
+            }
+        },
+        'V' => {
+            // Paste into the active overlay input field. Without
+            // this the key fell through to the (masked) buffer
+            // paste below and did nothing at all.
+            if (ev.mods.ctrl) overlayPaste(a);
+        },
+        else => {},
+    }
+    invalidate(a, hwnd);
+    return true;
+}
+
+/// The legacy fall-through switch: what focus's keymap leaves unbound. Keys the
+/// keymap consumed never reach here (focus main.jai: the common action table is
+/// consulted only after the active widget returned "not handled").
+fn legacyKeySwitch(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    const vk = ev.vk;
+    const shift = ev.mods.shift;
+    const ctrl = ev.mods.ctrl;
+    const alt = ev.mods.alt;
+    var handled = true;
+    switch (vk) {
+        w.VK_HOME => a.workspace.editor.moveHome(shift),
+        w.VK_END => a.workspace.editor.moveEnd(shift),
+        w.VK_BACK => {
+            if (ctrl) {
+                a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {};
+            } else if (a.workspace.editor.cursorCount() > 1) {
+                a.workspace.editor.backspaceMulti() catch {};
+            } else {
+                a.workspace.editor.backspace() catch {};
+            }
+        },
+        w.VK_DELETE => {
+            if (ctrl) {
+                a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {};
+            } else if (a.workspace.editor.cursorCount() > 1) {
+                a.workspace.editor.deleteForwardMulti() catch {};
+            } else {
+                a.workspace.editor.deleteForward() catch {};
+            }
+        },
+        w.VK_RETURN => {
+            if (ctrl) {
+                a.workspace.editor.newLineBelow(a.workspace.buffer) catch {};
+            } else {
+                a.workspace.editor.insertNewlineAutoIndent(a.workspace.buffer) catch {};
+            }
+        },
+        'A' => {
+            if (ctrl) a.workspace.editor.selectAll() else handled = false;
+        },
+        'C' => {
+            // Copy mutates nothing: leave handled=false so the
+            // shared afterEdit (ensureCursorVisible) never runs —
+            // otherwise a copy on a half-visible last line snaps
+            // the viewport down to reveal it fully. Cut keeps
+            // afterEdit: it is a real edit.
+            if (ctrl) doCopy(
+                a,
+            );
+            handled = false;
+        },
+        'D' => {
+            if (ctrl and shift) {
+                a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
+            } else if (ctrl) {
+                a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {};
+            } else handled = false;
+        },
+        'J' => {
+            if (ctrl) a.workspace.editor.joinLines(a.workspace.buffer) catch {} else handled = false;
+        },
+        'L' => {
+            if (ctrl) a.workspace.editor.selectLine(a.workspace.buffer) else handled = false;
+        },
+        'U' => {
+            if (ctrl) a.workspace.editor.changeCaseCycle(a.workspace.buffer) catch {} else handled = false;
+        },
+        0xDD => { // Ctrl-] indent
+            if (ctrl) a.workspace.editor.indentLines(a.workspace.buffer) catch {} else handled = false;
+        },
+        0xDB => { // Ctrl-[ unindent
+            if (ctrl) a.workspace.editor.unindentLines(a.workspace.buffer) catch {} else handled = false;
+        },
+        0xBF => { // Ctrl-/ toggle comment
+            if (ctrl) a.workspace.editor.toggleComment(a.workspace.buffer) catch {} else handled = false;
+        },
+        'X' => {
+            if (ctrl) doCut(a, hwnd) else handled = false;
+        },
+        'V' => {
+            if (ctrl) doPaste(a, hwnd) else handled = false;
+        },
+        'S' => {
+            if (ctrl) saveFile(
+                a,
+            ) catch {} else handled = false;
+        },
+        'G' => {
+            if (ctrl) openOverlay(a, .go_to_line) else handled = false;
+        },
+        'F' => {
+            if (ctrl and shift) {
+                openSearchPalette(
+                    a,
+                );
+            } else if (ctrl) {
+                openOverlay(a, .find);
+            } else handled = false;
+        },
+        'P' => {
+            if (ctrl and alt) {
+                openProjectPalette(
+                    a,
+                );
+            } else if (ctrl) {
+                refreshFileList(
+                    a,
+                ) catch {};
+                a.palette.file_list = a.search.file_list;
+                a.palette.open(.files);
+            } else handled = false;
+        },
+        'W' => {
+            if (ctrl and shift) {
+                closeActivePane(
+                    a,
+                );
+                afterEdit(a, hwnd);
+            } else if (ctrl) {
+                if (a.workspace.editor.dirty) {
+                    a.overlay.pending_close = true;
+                    openOverlay(a, .confirm);
+                } else {
+                    closeBuffer(a, hwnd);
+                }
+            } else handled = false;
+        },
+        w.VK_PRIOR => {
+            if (ctrl) {
+                activateBuffer(a, (a.workspace.active + a.workspace.buffers.items.len - 1) % a.workspace.buffers.items.len);
+                afterEdit(a, hwnd);
+            } else {
+                // focus: PageUp moves the cursor up a page while the
+                // viewport glides after it (same relative row), so the
+                // cursor-chasing tween scrolls instead of yanking back.
+                const rows = visibleRows(
+                    a,
+                );
+                const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+                const nl = lc0.line -| rows;
+                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
+                if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
+                scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
+                invalidate(a, hwnd);
+            }
+        },
+        w.VK_NEXT => {
+            if (ctrl) {
+                activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
+                afterEdit(a, hwnd);
+            } else {
+                // focus: PageDown moves the cursor down a page while
+                // the viewport glides after it (same relative row).
+                const rows = visibleRows(
+                    a,
+                );
+                const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+                const nl = @min(lc0.line + rows, a.workspace.buffer.lineCount() - 1);
+                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
+                if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
+                scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
+                invalidate(a, hwnd);
+            }
+        },
+        w.VK_TAB => {
+            if (ctrl) {
+                activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
+                afterEdit(a, hwnd);
+            } else handled = false;
+        },
+        w.VK_F3 => {
+            findNextMatch(
+                a,
+            );
+        },
+        w.VK_ESCAPE => {
+            if (a.workspace.editor.cursorCount() > 1) {
+                a.workspace.editor.clearExtraCursors();
+                invalidate(a, hwnd);
+            }
+        },
+        w.VK_LEFT => {
+            if (ctrl and alt and shift) {
+                activatePane(a, a.layout.active_pane -| 1);
+            } else if (ctrl and alt) {
+                splitPane(a, false);
+            } else a.workspace.editor.moveLeft(shift);
+        },
+        w.VK_RIGHT => {
+            if (ctrl and alt and shift) {
+                activatePane(a, @min(a.layout.active_pane + 1, paneCount(
+                    a,
+                ) - 1));
+            } else if (ctrl and alt) {
+                splitPane(a, false);
+            } else a.workspace.editor.moveRight(shift);
+        },
+        w.VK_UP => {
+            if (ctrl and alt and shift) {
+                activatePane(a, a.layout.active_pane -| 2);
+            } else if (ctrl and alt) {
+                splitPane(a, true);
+            } else if (ctrl and shift) {
+                a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
+            } else a.workspace.editor.moveUp(shift);
+        },
+        w.VK_DOWN => {
+            if (ctrl and alt and shift) {
+                activatePane(a, @min(a.layout.active_pane + 2, paneCount(
+                    a,
+                ) - 1));
+            } else if (ctrl and alt) {
+                splitPane(a, true);
+            } else if (ctrl and shift) {
+                a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
+            } else a.workspace.editor.moveDown(shift);
+        },
+        w.VK_F5 => runBuild(a, hwnd),
+        // NOTE: there used to be a VK_F8 branch here toggling the build
+        // panel. It was dead code: keymap.zig maps F8 to
+        // go_to_next_build_error and consumes the key first, so this
+        // branch was unreachable (proved by tools/_f8_probe.ps1: pressing
+        // F8 never hides the panel). focus's default config binds
+        // Ctrl-B = toggle_build_panel, F8 = next error, Shift-F8 = prev,
+        // which is what the keymap already implements - so the branch is
+        // deleted rather than kept as a second, contradictory binding.
+        w.VK_F4 => gotoBuildError(a, hwnd, !shift),
+        'Z' => {
+            if (ctrl) a.workspace.editor.undo() catch {} else handled = false;
+        },
+        'Y' => {
+            if (ctrl) a.workspace.editor.redo() catch {} else handled = false;
+        },
+        else => handled = false,
+    }
+    if (handled) afterEdit(a, hwnd);
+    return handled;
+}
+
+/// WM_SYSKEYDOWN fall-through (Alt+X palette, Alt+D duplicate lines, Alt+I
+/// cursors, Alt+Z wrap, Alt+Up/Down move lines). Returns false when the key
+/// still belongs to DefWindowProc.
+fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    const vk = ev.vk;
+    if (ev.mods.alt and a.overlay.kind == .none) {
+        switch (vk) {
+            'X' => {
+                a.palette.open(.commands);
+                return true;
+            },
+            'D' => {
+                a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
+                afterEdit(a, hwnd);
+                return true;
+            },
+            'I' => {
+                if (ev.mods.shift) {
+                    a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer);
+                    invalidate(a, hwnd);
+                    return true;
+                }
+            },
+            'Z' => {
+                a.layout.line_wrap = !a.layout.line_wrap;
+                a.painter.strip_salt +%= 0x9E3779B97F4A7C15; // wrap layout changed: new strip keys
+                clampScroll(
+                    a,
+                );
+                invalidate(a, hwnd);
+                return true;
+            },
+            w.VK_UP => {
+                a.workspace.editor.moveLines(a.workspace.buffer, true) catch {};
+                afterEdit(a, hwnd);
+                return true;
+            },
+            w.VK_DOWN => {
+                a.workspace.editor.moveLines(a.workspace.buffer, false) catch {};
+                afterEdit(a, hwnd);
+                return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// WM_LBUTTONDBLCLK: select the word under the pointer.
+fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    a.window.last_input_tick = platform.nowTicks();
+    const x = ev.x;
+    const y = ev.y;
+    const ht = hitTest(a, x, y);
+    const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
+    // expand to the [A-Za-z0-9_]* run around the click
+    const isWord = struct {
+        fn f(ch: u8) bool {
+            return std.ascii.isAlphanumeric(ch) or ch == '_';
+        }
+    }.f;
+    var s = pos;
+    while (s > 0 and isWord(a.workspace.buffer.prevCharSlice(s))) s = a.workspace.buffer.prevChar(s);
+    var e = pos;
+    while (e < a.workspace.buffer.len and isWord(a.workspace.buffer.atByte(e))) e = a.workspace.buffer.nextChar(e);
+    if (e > s) {
+        a.workspace.editor.clearExtraCursors();
+        a.workspace.editor.anchor = s;
+        a.workspace.editor.cursor = e;
+        invalidate(a, hwnd);
+    }
+    return true;
+}
+
+/// WM_LBUTTONDOWN: activate the clicked pane, grab the scrollbar thumb or
+/// start a text selection drag.
+fn mouseDown(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    a.window.last_input_tick = platform.nowTicks();
+    const x = ev.x;
+    const y = ev.y;
+    // activate the pane that was clicked
+    const pr = paneRect(a, paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y))));
+    _ = pr;
+    const clicked = paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y)));
+    if (clicked != a.layout.active_pane) {
+        activatePane(a, clicked);
+        updateTitle(a, hwnd);
+    }
+    if (inScrollbar(a, x, y)) {
+        a.viewport.sb_dragging = true;
+        _ = platform.setCapture(hwnd);
+        // focus: grab the thumb where it was clicked; clicking the
+        // track outside the thumb jumps (thumb centered at cursor).
+        // Both fy2 and sc2.ty are ABSOLUTE client-space y.
+        const fr = paneRect(a, a.layout.active_pane);
+        const fy2 = @as(f32, @floatFromInt(y));
+        const content_h2 = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(
+            a,
+        );
+        if (content_h2 > fr.h and fr.h > 0) {
+            const sc2 = sbThumbGeom(a, fr.y, fr.h, a.workspace.editor.viewport.scroll_px);
+            if (fy2 >= sc2.ty and fy2 <= sc2.ty + sc2.th) {
+                a.viewport.sb_grab_off = fy2 - sc2.ty;
+            } else {
+                a.viewport.sb_grab_off = 0;
+            }
+        } else {
+            a.viewport.sb_grab_off = 0;
+        }
+        scrollFromTrackY(a, y);
+        invalidate(a, hwnd);
+        return true;
+    }
+    a.window.mouse_dragging = true;
+    _ = platform.setCapture(hwnd);
+    const ht = hitTest(a, x, y);
+    a.workspace.editor.clearExtraCursors();
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    invalidate(a, hwnd);
+    return true;
+}
+
+/// WM_LBUTTONUP: end the drag and release the capture.
+fn mouseUp(a: *App, _: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    a.window.mouse_dragging = false;
+    a.viewport.sb_dragging = false;
+    _ = platform.releaseCapture();
+    invalidate(a, hwnd);
+    return true;
+}
+
+/// WM_MOUSEMOVE: arm the leave tracking, drag the scrollbar or the selection,
+/// and drive the scrollbar hover/fade repaint.
+fn mouseMove(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    if (!a.window.tracking_mouse) {
+        var tme = w.TRACKMOUSEEVENT{
+            .cbSize = @sizeOf(w.TRACKMOUSEEVENT),
+            .dwFlags = w.TME_LEAVE,
+            .hwndTrack = hwnd,
+            .dwHoverTime = 0,
+        };
+        if (platform.trackMouseEvent(&tme) != 0) a.window.tracking_mouse = true;
+    }
+    if (a.viewport.sb_dragging) {
+        const sy = ev.y;
+        scrollFromTrackY(a, sy);
+        invalidateScroll(a, hwnd);
+        return true;
+    }
+    {
+        // scrollbar hover (focus scrollbar_hover thumb color)
+        const mx = ev.x;
+        const my = ev.y;
+        const hot = inScrollbar(a, mx, my);
+        if (hot != a.viewport.sb_hot) {
+            a.viewport.sb_hot = hot;
+            invalidate(a, hwnd);
+        }
+        // focus's fade-in is driven by its continuous frame loop; in
+        // this event-driven loop the mouse move itself must request
+        // the repaint while the proximity opacity is changing.
+        const pt = sbProximityT(
+            a,
+        );
+        if (@abs(pt - a.viewport.sb_prox_prev) > 0.01) {
+            a.viewport.sb_prox_prev = pt;
+            invalidate(a, hwnd);
+        }
+    }
+    if (a.window.mouse_dragging) {
+        a.window.last_input_tick = platform.nowTicks();
+        const x = ev.x;
+        const y = ev.y;
+        const ht = hitTest(a, x, y);
+        a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
+        ensureCursorVisible(
+            a,
+        );
+        clampScroll(
+            a,
+        );
+        invalidate(a, hwnd);
+    }
+    return true;
+}
+
+/// WM_MOUSEWHEEL: the wheel acts on the pane under the cursor (screen coords in
+/// the message); a whole notch starts the tween, finer deltas snap directly.
+fn wheelVertical(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    // Wheel delta is a SIGNED i16 in the high word; negative (scroll
+    // down) must not go through @intCast to i16 (overflow panic).
+    const delta = ev.wheel_delta;
+    if (ev.mods.shift) {
+        // Shift+wheel = horizontal scroll
+        a.workspace.editor.viewport.scroll_x -= @as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale;
+        if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
+        invalidate(a, hwnd);
+        return true;
+    }
+    // focus: scroll_y.target -= wheel delta, 1:1 wheel units to px
+    // (WHEEL_SENSITIVITY = 1.0, not DPI-scaled). A plain notch is a
+    // multiple of WHEEL_DELTA (120) and starts the 0.1s tween;
+    // high-resolution wheels send small deltas in rapid succession
+    // and snap directly (mouse.smooth_scroll check in draw.jai).
+    const delta_px: f32 = @floatFromInt(delta);
+    // focus: the wheel acts on the pane UNDER THE CURSOR. The
+    // viewport is global (active-pane scoped), so target the hovered
+    // pane by activating it — without this, wheeling a newly split
+    // pane silently scrolls the active one and the hovered pane
+    // looks frozen until the next click.
+    {
+        var pt = w.POINT{ .x = ev.screen_x, .y = ev.screen_y };
+        _ = platform.screenToClient(hwnd, &pt);
+        const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
+        if (hovered != a.layout.active_pane) {
+            activatePane(a, hovered);
+            invalidate(a, hwnd); // full repaint: both panes' slots changed
+        }
+    }
+    if (@mod(delta, 120) == 0) {
+        startScrollTween(a, a.workspace.editor.viewport.scroll_px_target - delta_px);
+    } else {
+        a.workspace.editor.viewport.scroll_px_target = @min(@max(a.workspace.editor.viewport.scroll_px_target - delta_px, 0.0), maxScrollPx(
+            a,
+        ));
+        a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
+        a.workspace.editor.viewport.scroll_anim_active = false;
+        a.workspace.editor.viewport.scroll_line = @intFromFloat(@max(0.0, @floor(a.workspace.editor.viewport.scroll_px / lineHeight(
+            a,
+        ))));
+        noteScrollActivity(
+            a,
+        );
+    }
+    invalidateScroll(a, hwnd);
+    return true;
+}
+
+/// WM_MOUSEHWHEEL (tilt wheel): horizontal scroll.
+fn wheelHorizontal(a: *App, ev: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    const delta_h = ev.wheel_delta;
+    a.workspace.editor.viewport.scroll_x += @as(f32, @floatFromInt(delta_h)) * 1.5 * a.renderer.dpi_scale;
+    if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
+    invalidate(a, hwnd);
+    return true;
+}
+
+/// WM_MOUSELEAVE: clear the scrollbar hover state.
+fn mouseLeave(a: *App, _: input_mod.Event) bool {
+    const hwnd = a.window.hwnd;
+    a.window.tracking_mouse = false;
+    if (a.viewport.sb_hot) {
+        a.viewport.sb_hot = false;
+        invalidate(a, hwnd);
+    }
+    return true;
 }
 
 // ---- file ops ----
@@ -1113,8 +1222,8 @@ extern "winmm" fn timeBeginPeriod(uPeriod: u32) u32;
 // handle to it, so `focused.exe --bench` and debug prints still show up.
 // Explorer launch: AttachConsole fails, we return and stay silent.
 fn attachParentConsole() void {
-    if (w.GetConsoleWindow() != null) return; // console build, or already attached
-    if (w.AttachConsole(0xFFFFFFFF) == 0) return; // ATTACH_PARENT_PROCESS
+    if (platform.getConsoleWindow() != null) return; // console build, or already attached
+    if (!platform.attachConsole(0xFFFFFFFF)) return; // ATTACH_PARENT_PROCESS
 
     // Reuse a handle the parent already provided (e.g. `--bench > out.txt`);
     // only fall back to CONOUT$ when that slot was left empty.
@@ -1124,9 +1233,9 @@ fn attachParentConsole() void {
 }
 
 fn ensureStdHandle(which: w.DWORD, fallback: w.HANDLE) void {
-    const cur = w.GetStdHandle(which);
+    const cur = platform.getStdHandle(which);
     if (cur != null and cur != w.INVALID_HANDLE_VALUE) return;
-    if (fallback != w.INVALID_HANDLE_VALUE) _ = w.SetStdHandle(which, fallback);
+    platform.setStdHandle(which, fallback);
 }
 
 fn openConOut() w.HANDLE {
@@ -1319,10 +1428,10 @@ pub fn main() !void {
     // MUST be ready before win.show(): the first WM_PAINT measures line
     // numbers, and a missing context would misplace them (click repaint
     // then shifts them left).
-    const win_dc = w.GetDC(win.handle);
+    const win_dc = platform.getDC(win.handle);
     if (win_dc != null) {
         a.renderer.createMeasureContext(win_dc) catch {};
-        _ = w.ReleaseDC(win.handle, win_dc);
+        platform.releaseDC(win.handle, win_dc);
     }
     // focus's char_size (font advance): sizes the scrollbar (floor(1.5 * char))
     a.viewport.char_advance = a.renderer.measureText("0");
@@ -1359,11 +1468,90 @@ pub fn main() !void {
     platform.setTimer(win, .disk_poll, 1000); // disk-modification poll
     updateTitle(a, win.handle);
 
-    // Message loop: the platform layer pumps one message and dispatches it into
-    // wndProc (P2 replaces this with waitMessage + an event table).
-    while (platform.pumpMessage()) {}
+    // Message loop (P2b-2): one iteration == one input frame.
+    //   beginFrame -> pump (wndProc collects into the frame table) -> dispatch
+    // beginFrame MUST come first: it clears the previous frame's derived state
+    // and this frame's events are pushed AFTER it (plan 4.2). Painting, timers
+    // and the other non-input messages keep running synchronously in the pump.
+    while (true) {
+        a.input.beginFrame();
+        if (!platform.pumpMessage()) break;
+        drainInputFrame(a);
+        a.input.endFrame();
+    }
 }
 
+test "one input frame drives the key table, the overlay and the buffer" {
+    // P2b-2 guard: the pump collects, runInputFrame drains and dispatches.
+    // This exercises the whole chain in-process - key table -> action ->
+    // in-window overlay -> committed find -> buffer - without a window, which
+    // is also the only way to prove the overlay path works, since the A6
+    // overlay scenario's driver input never reaches the app (FINDINGS #2b).
+    const alloc = std.testing.allocator;
+    const ev = @import("input/event.zig");
+    const io = @import("input/input.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    // long enough that the wheel has somewhere to scroll (maxScrollPx > 0)
+    var buffer = try Buffer.init(alloc, "hello const world\n" ++ ("const again\n" ** 200));
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    // afterEdit -> updateTitle reads the active path, and the pane helpers
+    // read the layout: both exist exactly like they do after main()'s setup.
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Frame 1: Ctrl+F through the key table, then the messages Windows really
+    // sends for it - the control echo (0x06, dropped at collection but spending
+    // the key's text_input budget) and the typed filter characters.
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('F'),
+        .vk = 'F',
+        .mods = .{ .ctrl = true },
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x06, 0);
+    for ("const") |ch| a.input.collect(@import("c.zig").w.WM_CHAR, ch, 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
+    try std.testing.expectEqualStrings("const", a.overlay.text[0..a.overlay.len]);
+
+    // Frame 2: Enter commits the find through the key table and jumps to the
+    // first match in the buffer.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13 });
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, 11), a.workspace.editor.anchor);
+
+    // Frame 3: a wheel burst in one batch keeps every sub-notch delta, and the
+    // frame is drained exactly once (the table survives until beginFrame).
+    const fine = @as(usize, @as(u16, @bitCast(@as(i16, -8)))) << 16;
+    a.input.beginFrame();
+    a.input.collect(@import("c.zig").w.WM_MOUSEWHEEL, fine, 0);
+    a.input.collect(@import("c.zig").w.WM_MOUSEWHEEL, fine, 0);
+    const target_before = a.workspace.editor.viewport.scroll_px_target;
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 2), a.input.collected);
+    try std.testing.expectEqual(@as(?io.Event, null), a.input.next());
+    // wheel down (delta -8) twice: the sub-notch deltas accumulate (+16px)
+    try std.testing.expectEqual(target_before + 16.0, a.workspace.editor.viewport.scroll_px_target);
+}
 test "scroll frames match a clean repaint at fractional positions in both directions" {
     const alloc = std.testing.allocator;
     var app_local: App = .{};
@@ -1386,8 +1574,8 @@ test "scroll frames match a clean repaint at fractional positions in both direct
     defer app_local.viewport.sb_dragging = false;
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
     defer destroyBackBuffer(
         a,
@@ -1408,7 +1596,7 @@ test "scroll frames match a clean repaint at fractional positions in both direct
     const Snapshot = struct {
         fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
             app.renderer.flushGraphics();
-            _ = w.GdiFlush();
+            platform.gdiFlush();
             return app.renderer.readbackPixels(ma);
         }
         fn full(app: *App) !void {
@@ -1546,8 +1734,8 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     defer app_local.viewport.sb_dragging = false;
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
     defer destroyBackBuffer(a);
     try app_local.renderer.startup();
@@ -1566,7 +1754,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     const Snapshot2 = struct {
         fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
             app.renderer.flushGraphics();
-            _ = w.GdiFlush();
+            platform.gdiFlush();
             return app.renderer.readbackPixels(ma);
         }
         fn full(app: *App) !void {
@@ -1664,8 +1852,8 @@ test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
     defer r.shutdown();
     // D2D-specific chain; skips when the backend is pinned to gdip.
     if (r.backend != .d2d) return error.SkipZigTest;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
     defer r.destroyBackBuffer();
     try r.beginBackFrame();
@@ -1716,7 +1904,7 @@ test "d2d windowed swapchain present path works" {
     // created but never shown.
     const alloc = std.testing.allocator;
     const th = theme.Theme{};
-    const inst = w.GetModuleHandleW(null);
+    const inst = platform.moduleHandle();
     var cls_buf: [64:0]u16 = @splat(0);
     const cl = try std.unicode.utf8ToUtf16Le(cls_buf[0..], "focusZ_present_test");
     cls_buf[cl] = 0;
@@ -1732,9 +1920,9 @@ test "d2d windowed swapchain present path works" {
         .cbWndExtra = 0,
         .lpszMenuName = null,
     };
-    _ = w.RegisterClassW(&wc);
-    const hwnd = w.CreateWindowExW(0, @ptrCast(&cls_buf), @ptrCast(&cls_buf), w.WS_OVERLAPPEDWINDOW, 0, 0, 340, 100, null, null, inst, null) orelse return error.Win32Failed;
-    defer _ = w.DestroyWindow(hwnd);
+    _ = platform.registerClass(&wc);
+    const hwnd = platform.createWindowEx(0, @ptrCast(&cls_buf), @ptrCast(&cls_buf), w.WS_OVERLAPPEDWINDOW, 0, 0, 340, 100, null, null, inst, null) orelse return error.Win32Failed;
+    defer platform.destroyWindowRaw(hwnd);
 
     var r: render.Renderer = .{};
     try r.startup();
@@ -1742,8 +1930,8 @@ test "d2d windowed swapchain present path works" {
     defer r.shutdown();
     if (r.backend != .d2d) return error.SkipZigTest; // pinned to gdip
     r.attachHwnd(hwnd);
-    const dc = w.GetDC(hwnd);
-    defer _ = w.ReleaseDC(hwnd, dc);
+    const dc = platform.getDC(hwnd);
+    defer platform.releaseDC(hwnd, dc);
     try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
     defer r.destroyBackBuffer();
     try std.testing.expect(r.swapchain != null); // windowed means swapchain
@@ -1838,7 +2026,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     // unreachable (the keymap consumed Ctrl+C and did nothing without a
     // selection).
     const alloc = std.testing.allocator;
-    const keymap = @import("keymap.zig");
+    const command_mod = @import("actions.zig");
     const em = @import("editor_manager.zig");
     var app_local: App = .{};
     app_local.allocator = alloc;
@@ -1874,7 +2062,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line); // setup: clamp keeps it
 
     // no selection: whole-line copy, viewport must not move
-    keymap.executeFocusCommand(a, null, .copy);
+    command_mod.execute(a, .copy);
     try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line);
     try std.testing.expectEqual(settled_px, a.workspace.editor.viewport.scroll_px);
     try std.testing.expectEqual(settled_target, a.workspace.editor.viewport.scroll_px_target);
@@ -1885,7 +2073,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     editor.cursor = buffer.lineColToByte(caret_line, 0);
     a.workspace.editor.viewport.scroll_line = sl;
     clampScroll(a);
-    keymap.executeFocusCommand(a, null, .copy);
+    command_mod.execute(a, .copy);
     try std.testing.expectEqual(sl, a.workspace.editor.viewport.scroll_line);
     try std.testing.expectEqual(settled_px, a.workspace.editor.viewport.scroll_px);
     try std.testing.expectEqual(settled_target, a.workspace.editor.viewport.scroll_px_target);
@@ -1896,7 +2084,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     // no selection on a text line copies the whole line (focus semantics)
     editor.cursor = buffer.lineColToByte(caret_line, 0);
     editor.anchor = editor.cursor;
-    keymap.executeFocusCommand(a, null, .copy);
+    command_mod.execute(a, .copy);
     const line = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
     defer alloc.free(line);
     try std.testing.expect(std.mem.indexOf(u8, line, "hello") != null);
@@ -1933,8 +2121,8 @@ test "arrow-key cursor follow starts a tween that survives afterEdit" {
     }
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
     defer destroyBackBuffer(
         a,
@@ -2115,8 +2303,8 @@ test "click column mapping accounts for the pane origin" {
     app_local.workspace.editor = &editor;
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try app_local.renderer.startup();
     app_local.renderer.tryUpgradeToD2d();
     defer app_local.renderer.shutdown();
@@ -2198,8 +2386,8 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     }
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
     defer destroyBackBuffer(a);
     try app_local.renderer.startup();
@@ -2209,8 +2397,8 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     try app_local.renderer.createMeasureContext(dc);
     try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
-    const mem_dc = w.CreateCompatibleDC(dc);
-    defer _ = w.DeleteDC(mem_dc);
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
 
     var panes_storage: [4]Pane = undefined;
     panes_storage[0] = .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 };
@@ -2220,7 +2408,7 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     const Snap = struct {
         fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
             app.renderer.flushGraphics();
-            _ = w.GdiFlush();
+            platform.gdiFlush();
             return app.renderer.readbackPixels(ma);
         }
         fn full(app: *App, hdc: w.HDC) void {
@@ -2331,8 +2519,8 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
     }
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
     try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
     defer destroyBackBuffer(a);
     try app_local.renderer.startup();
@@ -2354,7 +2542,7 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
     const Snap = struct {
         fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
             app.renderer.flushGraphics();
-            _ = w.GdiFlush();
+            platform.gdiFlush();
             return app.renderer.readbackPixels(ma);
         }
         fn clean(app: *App, hdc: w.HDC) void {
@@ -2368,8 +2556,8 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
 
     // Baseline: full paint at the starting scroll (as after any real
     // invalidation — e.g. the mouse-move proximity handler).
-    const mem_dc = w.CreateCompatibleDC(dc);
-    defer _ = w.DeleteDC(mem_dc);
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
     app_local.painter.need_full = true;
     app_local.painter.invalidated = false;
     paint(a, mem_dc);
@@ -2468,14 +2656,14 @@ test "token kinds paint with their theme colors across theme switches" {
 
     const wpx: i32 = 480;
     const hpx: i32 = 48;
-    const dc = w.GetDC(null);
-    defer _ = w.ReleaseDC(null, dc);
-    const mem = w.CreateCompatibleDC(dc);
-    defer _ = w.DeleteDC(mem);
-    const bmp = w.CreateCompatibleBitmap(dc, wpx, hpx);
-    defer _ = w.DeleteObject(bmp);
-    const old_obj = w.SelectObject(mem, bmp);
-    defer _ = w.SelectObject(mem, old_obj);
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const mem = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem);
+    const bmp = platform.createCompatibleBitmap(dc, wpx, hpx);
+    defer platform.deleteObject(bmp);
+    const old_obj = platform.selectObject(mem, bmp);
+    defer _ = platform.selectObject(mem, old_obj);
 
     var r: render.Renderer = .{};
     try r.startup();
@@ -2497,7 +2685,7 @@ test "token kinds paint with their theme colors across theme switches" {
                 x += rend.measureText(seg);
             }
             _ = render.gdip.GdipFlush(rend.graphics, render.gdip.FlushIntentionSync);
-            _ = w.GdiFlush();
+            platform.gdiFlush();
             const px = try std.testing.allocator.alloc(u32, @intCast(w_ * h_));
             errdefer std.testing.allocator.free(px);
             var info: w.BITMAPINFO = std.mem.zeroes(w.BITMAPINFO);
@@ -2508,9 +2696,9 @@ test "token kinds paint with their theme colors across theme switches" {
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = w.BI_RGB;
             // GetDIBits requires the bitmap to be deselected first.
-            _ = w.SelectObject(mem_dc, old_);
-            defer _ = w.SelectObject(mem_dc, bmp_);
-            if (w.GetDIBits(mem_dc, bmp_, 0, @intCast(h_), px.ptr, &info, w.DIB_RGB_COLORS) != h_)
+            _ = platform.selectObject(mem_dc, old_);
+            defer _ = platform.selectObject(mem_dc, bmp_);
+            if (platform.getDIBits(mem_dc, bmp_, 0, @intCast(h_), px.ptr, &info, w.DIB_RGB_COLORS) != h_)
                 return error.ReadbackFailed;
             for (px) |*p| p.* &= 0x00FFFFFF; // DDB alpha byte is undefined
             return px;

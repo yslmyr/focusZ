@@ -133,16 +133,31 @@ pub fn destroyWindow(win: Window) void {
     if (win.handle != null) _ = w.DestroyWindow(win.handle);
 }
 
-/// Pump exactly one message (blocking) and dispatch it synchronously into the
-/// window proc registered by createWindow. Returns false on WM_QUIT / error.
-/// P2 replaces this with waitMessage() + a drained event table; P1 keeps the
-/// message-driven behaviour byte-identical.
+/// Messages drained per pump call. The cap keeps a permanently busy queue from
+/// starving the input frame: the loop always returns to the frame body.
+const pump_batch_max: usize = 64;
+
+/// Pump messages and dispatch them synchronously into the window proc
+/// registered by createWindow. The first message blocks; everything already
+/// queued after it is drained in the same call (bounded by pump_batch_max),
+/// so one pump iteration is one INPUT FRAME: the messages of a burst - a key
+/// repeat, a drag's mouse moves, a key press plus the WM_CHAR it produced -
+/// are collected together and dispatched in order afterwards (P2b-2).
+/// TranslateMessage stays per message, so WM_CHAR keeps its place in the
+/// queue and IME input is untouched. Returns false on WM_QUIT / error.
 pub fn pumpMessage() bool {
     var msg: w.MSG = undefined;
     const r = w.GetMessageW(&msg, null, 0, 0);
     if (r == 0 or r == -1) return false;
     _ = w.TranslateMessage(&msg);
     _ = w.DispatchMessageW(&msg);
+    var drained: usize = 1;
+    while (drained < pump_batch_max and w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+        if (msg.message == w.WM_QUIT) return false;
+        _ = w.TranslateMessage(&msg);
+        _ = w.DispatchMessageW(&msg);
+        drained += 1;
+    }
     return true;
 }
 
@@ -549,6 +564,94 @@ pub fn getWindowLongW(h: Handle, index: i32) i32 {
 
 pub fn setWindowLongW(h: Handle, index: i32, value: i32) i32 {
     return w.SetWindowLongW(h, index, value);
+}
+
+pub fn getConsoleWindow() Handle {
+    return w.GetConsoleWindow();
+}
+
+/// Attach to the parent process's console (0xFFFFFFFF = ATTACH_PARENT_PROCESS).
+pub fn attachConsole(pid: u32) bool {
+    return w.AttachConsole(pid) != 0;
+}
+
+pub fn getStdHandle(which: w.DWORD) w.HANDLE {
+    return w.GetStdHandle(which);
+}
+
+/// Redirect a std handle only when a valid fallback exists (focusZ's console
+/// mode redirects the GUI subsystem's null handles to the parent console).
+pub fn setStdHandle(which: w.DWORD, h: w.HANDLE) void {
+    if (h != w.INVALID_HANDLE_VALUE) _ = w.SetStdHandle(which, h);
+}
+
+/// Screen (null) or window DC. Every caller releases it with releaseDC.
+pub fn getDC(h: Handle) Hdc {
+    return w.GetDC(h);
+}
+
+pub fn releaseDC(h: Handle, hdc: Hdc) void {
+    _ = w.ReleaseDC(h, hdc);
+}
+
+/// Flush the GDI batch queue (offscreen test readbacks depend on it).
+pub fn gdiFlush() void {
+    _ = w.GdiFlush();
+}
+
+pub fn moduleHandle() Instance {
+    return w.GetModuleHandleW(null);
+}
+
+pub fn registerClass(wc: *const w.WNDCLASSW) u16 {
+    return w.RegisterClassW(wc);
+}
+
+/// Thin CreateWindowExW passthrough (the pixel tests build their own window
+/// class; production windows go through createWindow above).
+pub fn createWindowEx(
+    ex_style: u32,
+    class_name: [*:0]const u16,
+    title: [*:0]const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    parent: Handle,
+    menu: w.HMENU,
+    instance: Instance,
+    param: ?*anyopaque,
+) ?Handle {
+    return w.CreateWindowExW(ex_style, class_name, title, style, x, y, cx, cy, parent, menu, instance, param);
+}
+
+pub fn destroyWindowRaw(h: Handle) void {
+    if (h != null) _ = w.DestroyWindow(h);
+}
+
+pub fn createCompatibleDC(hdc: Hdc) Hdc {
+    return w.CreateCompatibleDC(hdc);
+}
+
+pub fn deleteDC(hdc: Hdc) void {
+    if (hdc != null) _ = w.DeleteDC(hdc);
+}
+
+pub fn createCompatibleBitmap(hdc: Hdc, cx: i32, cy: i32) w.HBITMAP {
+    return w.CreateCompatibleBitmap(hdc, cx, cy);
+}
+
+pub fn selectObject(hdc: Hdc, obj: w.HGDIOBJ) w.HGDIOBJ {
+    return w.SelectObject(hdc, obj);
+}
+
+pub fn deleteObject(obj: w.HGDIOBJ) void {
+    if (obj != null) _ = w.DeleteObject(obj);
+}
+
+pub fn getDIBits(hdc: Hdc, bmp: w.HBITMAP, start: u32, lines: u32, bits: ?*anyopaque, info: *w.BITMAPINFO, usage: u32) i32 {
+    return w.GetDIBits(hdc, bmp, start, lines, bits, info, usage);
 }
 
 pub fn setWindowText(h: Handle, text: [*:0]const u16) w.BOOL {

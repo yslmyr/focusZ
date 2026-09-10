@@ -95,7 +95,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    for ([_][]const u8{ "gdi32", "gdiplus", "user32", "shell32", "ole32", "dwmapi", "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
+    // comdlg32 is here for the same reason it is on the exe: the render tests now
+    // reach src/actions.zig (input dispatch guard), which references the Save As
+    // dialog through the platform layer.
+    for ([_][]const u8{ "gdi32", "gdiplus", "user32", "shell32", "ole32", "dwmapi", "comdlg32", "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
         render_tests.root_module.linkSystemLibrary(lib, .{});
     render_tests.root_module.link_libc = true;
     const run_render_tests = b.addRunArtifact(render_tests);

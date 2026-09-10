@@ -1,0 +1,1 @@
+frames=79 overflow=0 p50=14.69ms p95=16.90ms max=22.69ms

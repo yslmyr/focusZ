@@ -18,13 +18,10 @@ const App = app_mod.App;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
-pub const KeyBinding = struct {
-    vk: u32,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    action: commands.CommandId,
-};
+/// One parsed [[keymap]] line. The type lives in the event layer
+/// (input/keymap.zig) so the key tables can match user bindings without the
+/// event layer importing app.zig/config.zig (hard-C).
+pub const KeyBinding = @import("input/keymap.zig").UserBinding;
 
 pub const ParsedConfig = struct {
     show_line_numbers: ?bool = null,
@@ -336,7 +333,7 @@ pub fn loadConfig(a: *App) void {
     if (cfg.line_wrap_by_default) |v| a.layout.line_wrap = v;
     if (cfg.tab_size) |v| a.painter.tab_size = v;
     if (cfg.bindings.items.len > 0) {
-        a.key_bindings = cfg.bindings.toOwnedSlice(alloc) catch &.{};
+        a.keymap.user = cfg.bindings.toOwnedSlice(alloc) catch &.{};
     }
 
     // Build commands: named sections win; a defaults-only config synthesizes
@@ -355,7 +352,7 @@ pub fn loadConfig(a: *App) void {
         cfg.build_defaults.run_working_dir = "";
     }
     if (cfg.build_key_bindings.items.len > 0) {
-        a.build_bindings = cfg.build_key_bindings.toOwnedSlice(alloc) catch &.{};
+        a.keymap.build = cfg.build_key_bindings.toOwnedSlice(alloc) catch &.{};
     }
 }
 

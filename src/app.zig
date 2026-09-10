@@ -13,8 +13,8 @@ const build = @import("build.zig");
 const wchar = @import("wchar.zig");
 const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
-const config_mod = @import("config.zig");
 const input_mod = @import("input/input.zig");
+const keymap_mod = @import("input/keymap.zig");
 
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
@@ -314,8 +314,6 @@ pub const App = struct {
     build_thread: ?std.Thread = null,
     /// [[build commands]] from focus-config, owned (strings freed on exit).
     build_commands: []build.BuildCommandCfg = &.{},
-    /// key_binding entries attached to build commands.
-    build_bindings: []build.BuildKeyBinding = &.{},
     painter: Painter = .{},
     /// P2a: event table (shadow mode - collected by wndProc, dispatched in P2b).
     input: input_mod.Input = .{},
@@ -325,9 +323,10 @@ pub const App = struct {
     palette: palette_mod.Palette = .{},
     notify: notify_mod.Notify = .{},
 
-    /// User keymap from focus-config ([[keymap]] section); consulted BEFORE
-    /// the hard-coded focus defaults (focus: first matching combination wins).
-    key_bindings: []config_mod.KeyBinding = &.{},
+    /// Key tables + chord state (P2b-2). Owns the user [[keymap]] bindings from
+    /// focus-config (consulted BEFORE the hard-coded focus defaults, focus's
+    /// first-match-wins) and the [[build commands]] key_binding entries.
+    keymap: keymap_mod.Keymap = .{},
 
     qpc_freq: u64 = 0,
 

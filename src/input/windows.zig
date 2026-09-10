@@ -11,6 +11,8 @@ pub const Event = event.Event;
 pub const EventKind = event.EventKind;
 pub const KeyCode = event.KeyCode;
 pub const Mods = event.Mods;
+pub const Axis = event.Axis;
+const eventAxis = event.Axis;
 
 /// VK_* -> Focus KeyCode (ASCII for the printable range, named block above).
 pub fn keyCodeFromVk(vk: u32) KeyCode {
@@ -37,6 +39,19 @@ pub fn keyCodeFromVk(vk: u32) KeyCode {
         w.VK_SUBTRACT => .numpad_subtract,
         w.VK_DECIMAL => .numpad_decimal,
         w.VK_DIVIDE => .numpad_divide,
+        // Layout-dependent OEM keys: the default keymap binds them, so they
+        // need their own KeyCode instead of collapsing into `unknown`.
+        w.VK_OEM_1 => .oem_1,
+        w.VK_OEM_PLUS => .oem_plus,
+        w.VK_OEM_COMMA => .oem_comma,
+        w.VK_OEM_MINUS => .oem_minus,
+        w.VK_OEM_PERIOD => .oem_period,
+        w.VK_OEM_2 => .oem_2,
+        w.VK_OEM_3 => .oem_3,
+        w.VK_OEM_4 => .oem_4,
+        w.VK_OEM_5 => .oem_5,
+        w.VK_OEM_6 => .oem_6,
+        w.VK_OEM_7 => .oem_7,
         else => blk: {
             // letters/digits arrive as their ASCII code points in vk
             if ((vk >= '0' and vk <= '9') or (vk >= 'A' and vk <= 'Z')) break :blk KeyCode.fromAscii(@intCast(vk));
@@ -80,12 +95,34 @@ pub fn modsNow() Mods {
 }
 
 /// WM_KEYDOWN / WM_SYSKEYDOWN -> keyboard event (bit 30 of lparam = repeat).
-pub fn fromKey(vk: u32, lparam: isize, mods: Mods) Event {
+/// `system` marks WM_SYSKEYDOWN (Alt held): those must reach DefWindowProc
+/// when nothing consumes them. text_input_count mirrors focus's
+/// send_key_event: a printable key press is followed by one TEXT_INPUT
+/// event, which the dispatcher suppresses when the key was consumed.
+pub fn fromKey(vk: u32, lparam: isize, mods: Mods, system: bool) Event {
+    const key = keyCodeFromVk(vk);
+    return .{
+        .kind = .keyboard,
+        .key = key,
+        .vk = vk,
+        .pressed = true,
+        .repeat = (lparam & (1 << 30)) != 0,
+        .system = system,
+        .mods = mods,
+        .text_input_count = @intFromBool(key.isPrintable()),
+    };
+}
+
+/// WM_KEYUP / WM_SYSKEYUP -> keyboard event with pressed = false. The key-up
+/// half of a batch is what updates the modifier state (focus tracks the
+/// modifier keys' own transitions); it never runs a command.
+pub fn fromKeyUp(vk: u32, mods: Mods, system: bool) Event {
     return .{
         .kind = .keyboard,
         .key = keyCodeFromVk(vk),
-        .pressed = true,
-        .repeat = (lparam & (1 << 30)) != 0,
+        .vk = vk,
+        .pressed = false,
+        .system = system,
         .mods = mods,
     };
 }
@@ -103,8 +140,24 @@ pub fn wheelDelta(wparam: usize) i16 {
     return @bitCast(raw);
 }
 
-pub fn fromWheel(wparam: usize) Event {
-    return .{ .kind = .wheel, .wheel_delta = wheelDelta(wparam) };
+/// WM_MOUSEWHEEL -> vertical wheel event. Unlike the other mouse messages the
+/// position is in SCREEN coordinates (i16 in each half of lparam).
+pub fn fromWheel(wparam: usize, lparam: isize) Event {
+    const at = screenPoint(lparam);
+    return .{
+        .kind = .wheel,
+        .axis = .vertical,
+        .wheel_delta = wheelDelta(wparam),
+        .screen_x = at.x,
+        .screen_y = at.y,
+    };
+}
+
+/// The signed screen point packed into a mouse message's lparam.
+pub fn screenPoint(lparam: isize) struct { x: i32, y: i32 } {
+    const sx: i16 = @bitCast(@as(u16, @intCast(lparam & 0xFFFF)));
+    const sy: i16 = @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF)));
+    return .{ .x = sx, .y = sy };
 }
 
 pub fn fromMouseButton(vk: u32, x: i32, y: i32, down: bool) Event {
@@ -123,6 +176,21 @@ pub fn fromMouseMove(x: i32, y: i32) Event {
     return .{ .kind = .mouse_move, .x = x, .y = y };
 }
 
+/// WM_LBUTTONDBLCLK -> word selection under the pointer.
+pub fn fromDoubleClick(x: i32, y: i32) Event {
+    return .{ .kind = .mouse_dblclick, .pressed = true, .button = .mouse_left, .x = x, .y = y };
+}
+
+/// WM_MOUSELEAVE -> the pointer left the client area (scrollbar hover reset).
+pub fn fromMouseLeave() Event {
+    return .{ .kind = .mouse_leave, .pressed = false };
+}
+
+/// WM_MOUSEHWHEEL (tilt wheel) -> horizontal wheel event.
+pub fn fromHorizontalWheel(wparam: usize) Event {
+    return .{ .kind = .wheel, .axis = .horizontal, .wheel_delta = wheelDelta(wparam) };
+}
+
 test "vk translation covers named keys, letters and F-keys" {
     const t = std.testing;
     try t.expectEqual(KeyCode.backspace, keyCodeFromVk(w.VK_BACK));
@@ -134,6 +202,9 @@ test "vk translation covers named keys, letters and F-keys" {
     try t.expectEqual(KeyCode.f12, keyCodeFromVk(w.VK_F12));
     try t.expectEqual(KeyCode.numpad_3, keyCodeFromVk(w.VK_NUMPAD3));
     try t.expectEqual(KeyCode.unknown, keyCodeFromVk(0x5B)); // LWIN: not mapped yet
+    try t.expectEqual(KeyCode.oem_plus, keyCodeFromVk(w.VK_OEM_PLUS));
+    try t.expectEqual(KeyCode.oem_4, keyCodeFromVk(w.VK_OEM_4));
+    try t.expectEqual(KeyCode.oem_comma, keyCodeFromVk(w.VK_OEM_COMMA));
 }
 
 test "wheel delta keeps its sign (i16, no intCast panic)" {
@@ -158,10 +229,42 @@ test "char translation drops control characters and keeps text" {
 
 test "key events carry mods and the repeat bit" {
     const t = std.testing;
-    const e = fromKey(w.VK_DOWN, 1 << 30, .{ .ctrl = true });
+    const e = fromKey(w.VK_DOWN, 1 << 30, .{ .ctrl = true }, false);
     try t.expect(e.repeat);
     try t.expect(e.mods.ctrl and !e.mods.shift);
     try t.expectEqual(KeyCode.arrow_down, e.key);
+    try t.expectEqual(@as(u32, w.VK_DOWN), e.vk);
+    try t.expect(!e.system);
+    try t.expectEqual(@as(u8, 0), e.text_input_count); // arrows do not echo text
+}
+
+test "printable key presses announce their text echo, key-up does not" {
+    const t = std.testing;
+    const down = fromKey('A', 0, .{}, false);
+    try t.expectEqual(@as(u32, 'A'), down.vk);
+    try t.expectEqual(@as(u8, 1), down.text_input_count);
+    try t.expectEqual(KeyCode.fromAscii('A'), down.key);
+    const sys = fromKey(w.VK_F4, 0, .{ .alt = true }, true);
+    try t.expect(sys.system);
+    try t.expectEqual(@as(u8, 0), sys.text_input_count);
+    const up = fromKeyUp('A', .{}, false);
+    try t.expect(!up.pressed);
+    try t.expectEqual(KeyCode.fromAscii('A'), up.key);
+    try t.expectEqual(@as(u8, 0), up.text_input_count);
+}
+
+test "double click, leave and horizontal wheel translate" {
+    const t = std.testing;
+    const dc = fromDoubleClick(10, 20);
+    try t.expectEqual(EventKind.mouse_dblclick, dc.kind);
+    try t.expectEqual(KeyCode.mouse_left, dc.button);
+    try t.expectEqual(@as(i32, 10), dc.x);
+    try t.expectEqual(EventKind.mouse_leave, fromMouseLeave().kind);
+    const hw = fromHorizontalWheel(@as(usize, @as(u16, @bitCast(@as(i16, -120)))) << 16);
+    try t.expectEqual(EventKind.wheel, hw.kind);
+    try t.expectEqual(eventAxis.horizontal, hw.axis);
+    try t.expectEqual(@as(i16, -120), hw.wheel_delta);
+    try t.expectEqual(eventAxis.vertical, fromWheel(0, 0).axis);
 }
 
 test "key names cover the focus-config spelling" {
