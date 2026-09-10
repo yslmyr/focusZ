@@ -1,0 +1,497 @@
+// Text pipeline, split out of render.zig (P3). Owns the embedded font
+// collection, the DWrite fallback chain, UTF-16 conversion, the width
+// measurement cache and the fallback-glyph probe.
+//
+// The Renderer is passed as `anytype`: a file under src/render/ must not
+// import render.zig back (that would be an import cycle, and
+// tools/check_layers.ps1 hard-C rejects it), and every field it reaches is
+// public anyway. render.zig keeps thin typed wrappers so the renderer's public
+// surface - and every caller in paint.zig / viewport.zig / widgets/ - stays
+// unchanged.
+//
+// The shared D2D/DWrite COM helpers (guid/IIDs, QueryInterface/Release,
+// up-casts) live here too: this is the file that creates the factories, and
+// render.zig plus strips.zig both use them.
+const std = @import("std");
+
+const gdip = @import("../c.zig").w;
+
+// focus's default font, embedded into the binary (no external file dependency).
+pub const fira_code_ttf = @embedFile("../assets/FiraCode-Retina.ttf");
+
+// focus's default line height scale (120%); render.zig multiplies the GDI+
+// font metrics by the same constant for the line grid.
+pub const line_height_scale: f32 = 1.2;
+
+// Text-measurement cache sizing (see Renderer.measure_cache).
+pub const measure_cache_size: usize = 8192; // power of two
+pub const MeasureEntry = struct { hash: u64 = 0, width: f32 = 0 };
+
+/// UTF-8 -> UTF-16 into caller buffer; returns code unit count (null-terminated).
+pub fn toUtf16(s: []const u8, buf: []u16) usize {
+    var len: usize = 0;
+    var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x10000) {
+            buf[len] = @intCast(cp);
+            len += 1;
+        } else {
+            const v = cp - 0x10000;
+            buf[len] = @intCast(0xD800 + (v >> 10));
+            buf[len + 1] = @intCast(0xDC00 + (v & 0x3FF));
+            len += 2;
+        }
+        if (len + 2 >= buf.len) break;
+    }
+    buf[len] = 0;
+    return len;
+}
+
+// ---- process-wide DWrite/D2D singletons ----
+// Factory creation loads the COM DLLs (the slow part), so it happens once
+// per process; renderers (one per window / test) own their own device chain.
+
+var dw_factory: ?*gdip.IDWriteFactory = null;
+var dw_factory2: ?*gdip.IDWriteFactory2 = null; // CreateFontFallbackBuilder
+var dw_factory3: ?*gdip.IDWriteFactory3 = null;
+var dw_factory5: ?*gdip.IDWriteFactory5 = null;
+var d2d_factory1: ?*gdip.ID2D1Factory1 = null;
+var mem_loader: ?*gdip.IDWriteInMemoryFontFileLoader = null;
+var dwrite_font_collection: ?*gdip.IDWriteFontCollection1 = null;
+var dw_fallback: ?*gdip.IDWriteFontFallback = null; // CJK/emoji chain for the embedded family
+var dwrite_family: [64:0]u16 = @splat(0); // family name of the embedded font
+
+/// The D2D factory created by ensureGraphicsGlobals; render.zig's device chain
+/// needs it to create the ID2D1Device. Null until ensureGraphicsGlobals ran.
+pub fn d2dFactory1() ?*gdip.ID2D1Factory1 {
+    return d2d_factory1;
+}
+
+// ---- IID constants MinGW leaves undefined ----
+// DEFINE_GUID in the headers declares these as extern symbols, but mingw's
+// libdwrite.a does not export them (libd2d1.a does export its own - those
+// still come from the header). Defining the four dwrite GUIDs here keeps the
+// link self-contained; the values are fixed by the Windows SDK headers.
+fn guid(
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    comptime d4: [8]u8,
+) gdip.IID {
+    var g: gdip.IID = .{
+        .Data1 = d1,
+        .Data2 = d2,
+        .Data3 = d3,
+        .Data4 = @splat(0),
+    };
+    g.Data4 = d4;
+    return g;
+}
+
+const iid_id_write_factory: gdip.IID = guid(0xb859ee5a, 0xd838, 0x4b5b, .{ 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 });
+const iid_id_write_factory2: gdip.IID = guid(0x0439fc60, 0xca44, 0x4994, .{ 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec });
+const iid_id_write_factory3: gdip.IID = guid(0x9a1b41c3, 0xd3bb, 0x466a, .{ 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65 });
+const iid_id_write_factory5: gdip.IID = guid(0x958db99a, 0xbe2a, 0x4f09, .{ 0xaf, 0x7d, 0x65, 0x18, 0x98, 0x03, 0xd1, 0xd3 });
+const iid_id_write_text_format1: gdip.IID = guid(0x5f174b49, 0x0d8b, 0x4cfb, .{ 0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67 });
+const iid_id_write_font_fallback_builder: gdip.IID = guid(0xfd882d06, 0x8aba, 0x4fb8, .{ 0xb8, 0x49, 0x8b, 0xe8, 0xb7, 0x3e, 0x14, 0xde });
+const iid_id_write_font_set_builder1: gdip.IID = guid(0x3ff7715f, 0x3cdc, 0x4dc6, .{ 0x9b, 0x72, 0xec, 0x56, 0x21, 0xdc, 0xca, 0xfd });
+
+// ---- shared COM interop helpers (render.zig and strips.zig alias these) ----
+
+pub fn comQueryInterface(from: anytype, iid: *const gdip.IID, comptime To: type) ?*To {
+    const unk: *gdip.IUnknown = @ptrCast(from);
+    var r: ?*To = null;
+    const hr = unk.lpVtbl[0].QueryInterface.?(unk, iid, @ptrCast(&r));
+    if (hr != 0) return null;
+    return r;
+}
+
+pub fn comRelease(x: anytype) void {
+    const unk: *gdip.IUnknown = @ptrCast(@alignCast(x));
+    _ = unk.lpVtbl[0].Release.?(unk);
+}
+
+/// The base-interface view of a derived COM object: the C headers give
+/// derived vtbls a `Base` field rather than flattened methods, so every
+/// inherited call goes through an explicit up-cast.
+pub fn asBase(comptime T: type, x: anytype) *T {
+    return @ptrCast(@alignCast(x));
+}
+
+/// Brush handles are opaque (*anyopaque, alignment 1); D2D brush parameters
+/// need the real COM pointer type.
+pub fn asBrush(b: ?*anyopaque) *gdip.ID2D1Brush {
+    return @ptrCast(@alignCast(b));
+}
+
+/// The D2D C headers give derived interfaces ONLY their new methods; base
+/// render-target calls go through a base-typed view of the same object
+/// (the vtbl memory starts with the base methods).
+pub fn asRenderTarget(ctx: anytype) *gdip.ID2D1RenderTarget {
+    return @ptrCast(ctx);
+}
+
+/// One-time DWrite + D2D factory init; false when anything is unavailable
+/// (caller stays on the GDI+ backend).
+pub fn ensureGraphicsGlobals() bool {
+    if (dwrite_font_collection != null and d2d_factory1 != null) return true;
+
+    if (dw_factory == null) {
+        var f: ?*gdip.IDWriteFactory = null;
+        if (gdip.DWriteCreateFactory(gdip.DWRITE_FACTORY_TYPE_SHARED, &iid_id_write_factory, @ptrCast(&f)) != 0) return false;
+        dw_factory = f;
+        dw_factory2 = comQueryInterface(f.?, &iid_id_write_factory2, gdip.IDWriteFactory2);
+        dw_factory3 = comQueryInterface(f.?, &iid_id_write_factory3, gdip.IDWriteFactory3);
+        dw_factory5 = comQueryInterface(f.?, &iid_id_write_factory5, gdip.IDWriteFactory5);
+        if (dw_factory3 == null or dw_factory5 == null) return false;
+    }
+
+    if (d2d_factory1 == null) {
+        var base: ?*gdip.ID2D1Factory = null;
+        if (gdip.D2D1CreateFactory(gdip.D2D1_FACTORY_TYPE_SINGLE_THREADED, &gdip.IID_ID2D1Factory, null, @ptrCast(&base)) != 0) return false;
+        d2d_factory1 = comQueryInterface(base.?, &gdip.IID_ID2D1Factory1, gdip.ID2D1Factory1);
+        if (d2d_factory1 == null) return false;
+    }
+
+    if (mem_loader == null) {
+        // Load the embedded Fira Code TTF through the in-memory loader and
+        // expose it as a custom font collection (focus compiles the font in
+        // too; DWrite needs no on-disk font file this way).
+        var loader: ?*gdip.IDWriteInMemoryFontFileLoader = null;
+        if (dw_factory5.?.lpVtbl[0].CreateInMemoryFontFileLoader.?(dw_factory5.?, &loader) != 0) return false;
+        mem_loader = loader;
+        if (dw_factory.?.lpVtbl[0].RegisterFontFileLoader.?(dw_factory.?, @ptrCast(loader)) != 0) return false;
+
+        var file: ?*gdip.IDWriteFontFile = null;
+        // owner == null: DWrite keeps its own reference to @embedFile data,
+        // which lives for the whole process (dwrite_3.h contract).
+        if (loader.?.lpVtbl[0].CreateInMemoryFontFileReference.?(loader.?, dw_factory.?, fira_code_ttf.ptr, @intCast(fira_code_ttf.len), null, &file) != 0) return false;
+
+        var builder: ?*gdip.IDWriteFontSetBuilder = null;
+        if (dw_factory3.?.lpVtbl[0].CreateFontSetBuilder.?(dw_factory3.?, &builder) != 0) return false;
+        const builder1 = comQueryInterface(builder.?, &iid_id_write_font_set_builder1, gdip.IDWriteFontSetBuilder1) orelse return false;
+        if (builder1.lpVtbl[0].AddFontFile.?(builder1, file) != 0) return false;
+
+        var set: ?*gdip.IDWriteFontSet = null;
+        if (builder.?.lpVtbl[0].CreateFontSet.?(builder.?, &set) != 0) return false;
+
+        var coll: ?*gdip.IDWriteFontCollection1 = null;
+        if (dw_factory3.?.lpVtbl[0].CreateFontCollectionFromFontSet.?(dw_factory3.?, set, &coll) != 0) return false;
+        dwrite_font_collection = coll;
+
+        // Find the family the collection actually registered (Fira Code's
+        // RIBBI family for the Retina weight is "Fira Code Retina").
+        const candidates = [_][]const u8{ "Fira Code Retina", "Fira Code", "Consolas" };
+        for (candidates) |name| {
+            var wname: [64:0]u16 = @splat(0);
+            const n = std.unicode.utf8ToUtf16Le(wname[0..], name) catch continue;
+            wname[n] = 0;
+            var idx: u32 = 0;
+            var exists: gdip.BOOL = 0;
+            if (coll.?.lpVtbl[0].FindFamilyName.?(coll.?, wname[0..n].ptr, &idx, &exists) == 0 and exists != 0) {
+                dwrite_family = wname;
+                break;
+            }
+        }
+        if (dwrite_family[0] == 0) return false;
+
+        // The embedded collection covers Latin/code only; build the fallback
+        // chain so CJK and emoji render through system fonts instead of tofu
+        // (the gap the c9 migration promised DWrite would close).
+        if (dw_fallback == null) buildFontFallback();
+    }
+    return true;
+}
+
+/// Fallback mappings for the embedded family. Targets resolve in the SYSTEM
+/// collection (AddMapping collection = null), so the custom collection stays
+/// embedded-font-only; each target list is tried in order, covering locale
+/// differences (YaHei is an optional feature on non-zh Windows, where the
+/// Japanese/Korean system fonts step in).
+fn buildFontFallback() void {
+    const fb2 = dw_factory2 orelse return;
+    var builder: ?*gdip.IDWriteFontFallbackBuilder = null;
+    if (fb2.lpVtbl[0].CreateFontFallbackBuilder.?(fb2, &builder) != 0) return;
+    defer comRelease(builder.?);
+    const b = builder.?;
+
+    const emoji_ranges = [_]gdip.DWRITE_UNICODE_RANGE{
+        .{ .first = 0x1F000, .last = 0x1FBFF }, // supplementary emoji/symbol blocks
+        .{ .first = 0x2600, .last = 0x27BF }, // misc symbols + dingbats
+        .{ .first = 0x2B00, .last = 0x2BFF }, // misc symbols and arrows
+        .{ .first = 0xFE00, .last = 0xFE0F }, // variation selectors (emoji presentation)
+    };
+    const emoji_targets = [_][*c]const u16{
+        std.unicode.utf8ToUtf16LeStringLiteral("Segoe UI Emoji"),
+    };
+    const cjk_ranges = [_]gdip.DWRITE_UNICODE_RANGE{
+        .{ .first = 0x2E80, .last = 0x2FDF }, // CJK radicals, Kangxi
+        .{ .first = 0x3000, .last = 0x30FF }, // CJK punctuation + kana
+        .{ .first = 0x3100, .last = 0x312F }, // Bopomofo
+        .{ .first = 0x31A0, .last = 0x31EF }, // Bopomofo ext + CJK strokes
+        .{ .first = 0x3200, .last = 0x9FFF }, // enclosed CJK + unified ideographs
+        .{ .first = 0xF900, .last = 0xFAFF }, // compat ideographs
+        .{ .first = 0xFE10, .last = 0xFE4F }, // vertical + CJK compat forms
+        .{ .first = 0xFF00, .last = 0xFFEF }, // fullwidth forms
+        .{ .first = 0x20000, .last = 0x2FA1F }, // supplement
+        .{ .first = 0x30000, .last = 0x3134F }, // ext G+
+    };
+    const cjk_targets = [_][*c]const u16{
+        std.unicode.utf8ToUtf16LeStringLiteral("Microsoft YaHei"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Microsoft YaHei UI"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Noto Sans CJK SC"),
+        std.unicode.utf8ToUtf16LeStringLiteral("SimSun"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Yu Gothic UI"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Malgun Gothic"),
+    };
+    const any_ranges = [_]gdip.DWRITE_UNICODE_RANGE{.{ .first = 0, .last = 0x10FFFF }};
+    const any_targets = [_][*c]const u16{
+        std.unicode.utf8ToUtf16LeStringLiteral("Segoe UI Symbol"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Segoe UI"),
+    };
+    const locale = std.unicode.utf8ToUtf16LeStringLiteral("en-US");
+
+    // Order matters: MapCharacters walks the mappings and the first whose
+    // target covers the character wins, so the narrow emoji/CJK entries
+    // must come before the catch-all.
+    _ = b.lpVtbl[0].AddMapping.?(b, @ptrCast(@constCast(&emoji_ranges)), emoji_ranges.len, @ptrCast(@constCast(&emoji_targets)), emoji_targets.len, null, locale.ptr, dwrite_family[0..].ptr, 1.0);
+    _ = b.lpVtbl[0].AddMapping.?(b, @ptrCast(@constCast(&cjk_ranges)), cjk_ranges.len, @ptrCast(@constCast(&cjk_targets)), cjk_targets.len, null, locale.ptr, dwrite_family[0..].ptr, 1.0);
+    _ = b.lpVtbl[0].AddMapping.?(b, @ptrCast(@constCast(&any_ranges)), any_ranges.len, @ptrCast(@constCast(&any_targets)), any_targets.len, null, locale.ptr, dwrite_family[0..].ptr, 1.0);
+
+    var fb: ?*gdip.IDWriteFontFallback = null;
+    if (b.lpVtbl[0].CreateFontFallback.?(b, &fb) == 0) dw_fallback = fb;
+}
+
+// ---- fallback probe (test hook) ----
+
+/// MapCharacters needs an IDWriteTextAnalysisSource; this is a minimal one
+/// over a fixed UTF-16 buffer (the probe only reads text + locale from it).
+/// Signatures mirror the C vtable exactly ([*c] pointers, c_ushort WCHAR,
+/// c_long HRESULT, callconv(.c) = STDMETHODCALLTYPE on x64).
+const ProbeSource = struct {
+    lpVtbl: *const gdip.IDWriteTextAnalysisSourceVtbl,
+    text: []const u16,
+
+    fn from(this: [*c]gdip.IDWriteTextAnalysisSource) *ProbeSource {
+        return @ptrCast(@alignCast(this));
+    }
+
+    fn queryInterface(this: [*c]gdip.IDWriteTextAnalysisSource, riid: [*c]const gdip.IID, ppv: [*c]?*anyopaque) callconv(.c) c_long {
+        _ = this;
+        _ = riid;
+        if (ppv != null) ppv.* = null;
+        return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+    }
+    fn addRef(this: [*c]gdip.IDWriteTextAnalysisSource) callconv(.c) gdip.ULONG {
+        _ = this;
+        return 1;
+    }
+    fn release(this: [*c]gdip.IDWriteTextAnalysisSource) callconv(.c) gdip.ULONG {
+        _ = this;
+        return 1;
+    }
+    fn getTextAtPosition(this: [*c]gdip.IDWriteTextAnalysisSource, position: gdip.UINT32, text: [*c][*c]const gdip.WCHAR, text_len: [*c]gdip.UINT32) callconv(.c) gdip.HRESULT {
+        const s = from(this);
+        if (position > s.text.len) {
+            if (text != null) text.* = null;
+            if (text_len != null) text_len.* = 0;
+            return 0;
+        }
+        if (text != null) text.* = @ptrCast(s.text.ptr + position);
+        if (text_len != null) text_len.* = @intCast(s.text.len - position);
+        return 0;
+    }
+    fn getTextBeforePosition(this: [*c]gdip.IDWriteTextAnalysisSource, position: gdip.UINT32, text: [*c][*c]const gdip.WCHAR, text_len: [*c]gdip.UINT32) callconv(.c) gdip.HRESULT {
+        const s = from(this);
+        const upto: u32 = @intCast(@min(position, s.text.len));
+        if (upto == 0) {
+            if (text != null) text.* = null;
+            if (text_len != null) text_len.* = 0;
+            return 0;
+        }
+        if (text != null) text.* = @ptrCast(s.text.ptr);
+        if (text_len != null) text_len.* = upto;
+        return 0;
+    }
+    fn getParagraphReadingDirection(this: [*c]gdip.IDWriteTextAnalysisSource) callconv(.c) c_uint {
+        _ = this;
+        return 0; // DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+    fn getLocaleName(this: [*c]gdip.IDWriteTextAnalysisSource, position: gdip.UINT32, text_len: [*c]gdip.UINT32, locale: [*c][*c]const gdip.WCHAR) callconv(.c) gdip.HRESULT {
+        const s = from(this);
+        _ = position;
+        if (locale != null) locale.* = @ptrCast(std.unicode.utf8ToUtf16LeStringLiteral("en-US"));
+        if (text_len != null) text_len.* = @intCast(s.text.len);
+        return 0;
+    }
+    fn getNumberSubstitution(this: [*c]gdip.IDWriteTextAnalysisSource, position: gdip.UINT32, text_len: [*c]gdip.UINT32, substitution: [*c][*c]gdip.IDWriteNumberSubstitution) callconv(.c) gdip.HRESULT {
+        const s = from(this);
+        _ = position;
+        if (substitution != null) substitution.* = null;
+        if (text_len != null) text_len.* = @intCast(s.text.len);
+        return 0;
+    }
+
+    const vtbl = gdip.IDWriteTextAnalysisSourceVtbl{
+        .QueryInterface = &queryInterface,
+        .AddRef = &addRef,
+        .Release = &release,
+        .GetTextAtPosition = &getTextAtPosition,
+        .GetTextBeforePosition = &getTextBeforePosition,
+        .GetParagraphReadingDirection = &getParagraphReadingDirection,
+        .GetLocaleName = &getLocaleName,
+        .GetNumberSubstitution = &getNumberSubstitution,
+    };
+};
+
+/// True when the embedded base family itself covers `cp`.
+fn baseFontHasCharacter(cp: u21) bool {
+    const coll = dwrite_font_collection orelse return false;
+    var idx: u32 = 0;
+    var exists: gdip.BOOL = 0;
+    if (coll.lpVtbl[0].FindFamilyName.?(coll, dwrite_family[0..].ptr, &idx, &exists) != 0 or exists == 0) return false;
+    var family: ?*gdip.IDWriteFontFamily = null;
+    if (coll.lpVtbl[0].GetFontFamily.?(coll, idx, &family) != 0) return false;
+    defer comRelease(family.?);
+    var font: ?*gdip.IDWriteFont = null;
+    if (family.?.lpVtbl[0].GetFirstMatchingFont.?(family.?, gdip.DWRITE_FONT_WEIGHT_NORMAL, gdip.DWRITE_FONT_STRETCH_NORMAL, gdip.DWRITE_FONT_STYLE_NORMAL, &font) != 0) return false;
+    defer comRelease(font.?);
+    var has: gdip.BOOL = 0;
+    if (font.?.lpVtbl[0].HasCharacter.?(font.?, cp, &has) != 0) return false;
+    return has != 0;
+}
+
+/// True when the DWrite fallback chain resolves `cp` to a real glyph: a
+/// mapped font exists and it contains the character. Mirrors what the text
+/// analyzer does: characters the embedded font already covers never reach
+/// the fallback (MapCharacters itself would map them via the catch-all);
+/// CJK/emoji must map to a system font that has them.
+pub fn fallbackGlyphAvailable(cp: u21) bool {
+    if (baseFontHasCharacter(cp)) return false;
+    const fb = dw_fallback orelse return false;
+    var units: [2]u16 = undefined;
+    var nlen: u32 = 0;
+    if (cp < 0x10000) {
+        units[0] = @intCast(cp);
+        nlen = 1;
+    } else {
+        const v = cp - 0x10000;
+        units[0] = @intCast(0xD800 + (v >> 10));
+        units[1] = @intCast(0xDC00 + (v & 0x3FF));
+        nlen = 2;
+    }
+    var probe = ProbeSource{ .lpVtbl = &ProbeSource.vtbl, .text = units[0..nlen] };
+    var mapped: ?*gdip.IDWriteFont = null;
+    var mapped_len: u32 = 0;
+    var scale: f32 = 1.0;
+    const hr = fb.lpVtbl[0].MapCharacters.?(
+        fb,
+        @ptrCast(&probe),
+        0,
+        nlen,
+        @ptrCast(dwrite_font_collection),
+        dwrite_family[0..].ptr,
+        gdip.DWRITE_FONT_WEIGHT_NORMAL,
+        gdip.DWRITE_FONT_STYLE_NORMAL,
+        gdip.DWRITE_FONT_STRETCH_NORMAL,
+        &mapped_len,
+        &mapped,
+        &scale,
+    );
+    if (hr != 0) return false;
+    defer if (mapped) |f| comRelease(f);
+    const font = mapped orelse return false;
+    var has: gdip.BOOL = 0;
+    if (font.lpVtbl[0].HasCharacter.?(font, cp, &has) != 0) return false;
+    return has != 0;
+}
+
+/// Measure the width of the first n UTF-16 code units (cached). The cache
+/// lives on the Renderer (see Renderer.measure_cache): widths depend only on
+/// (font, format), which are fixed between makeResources calls.
+pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
+    const units = buf[0..@min(n, buf.len)];
+    var h: u64 = 0xcbf29ce484222325; // FNV-1a 64
+    for (units) |u| {
+        h ^= u;
+        h *%= 0x100000001b3;
+    }
+    const slot = h & (measure_cache_size - 1);
+    if (self.measure_cache[slot].hash == h) return self.measure_cache[slot].width;
+
+    var width: f32 = 0;
+    if (self.backend == .d2d) {
+        const fmt = self.text_format orelse return 0;
+        var layout: ?*gdip.IDWriteTextLayout = null;
+        if (dw_factory.?.lpVtbl[0].CreateTextLayout.?(dw_factory.?, units.ptr, @intCast(units.len), fmt, 1e6, 1e6, &layout) == 0) {
+            var m = gdip.DWRITE_TEXT_METRICS{
+                .left = 0,
+                .top = 0,
+                .width = 0,
+                .widthIncludingTrailingWhitespace = 0,
+                .height = 0,
+                .layoutWidth = 0,
+                .layoutHeight = 0,
+                .maxBidiReorderingDepth = 0,
+                .lineCount = 0,
+            };
+            if (layout.?.lpVtbl[0].GetMetrics.?(layout.?, &m) == 0)
+                width = m.widthIncludingTrailingWhitespace;
+            _ = layout.?.lpVtbl[0].Release.?(layout);
+        }
+    } else {
+        const g = self.measure_graphics orelse self.graphics orelse return 0;
+        var rect = gdip.RectF{ .X = 0, .Y = 0, .Width = 100000.0, .Height = 100000.0 };
+        var out_rect = gdip.RectF{ .X = 0, .Y = 0, .Width = 0, .Height = 0 };
+        _ = gdip.GdipMeasureString(g, @ptrCast(buf.ptr), @intCast(@min(n, buf.len)), self.font, &rect, self.string_format, &out_rect, null, null);
+        width = out_rect.Width;
+    }
+    self.measure_cache[slot] = .{ .hash = h, .width = width };
+    return width;
+}
+
+/// DWrite text format + line metrics for the d2d backend (Renderer.text_format,
+/// dw_line_h, dw_baseline, line_height).
+pub fn makeDWriteFormat(self: anytype, font_size_px: f32) !void {
+    const locale = std.unicode.utf8ToUtf16LeStringLiteral("en-US");
+    var format: ?*gdip.IDWriteTextFormat = null;
+    if (dw_factory.?.lpVtbl[0].CreateTextFormat.?(
+        dw_factory.?,
+        dwrite_family[0..].ptr,
+        @ptrCast(dwrite_font_collection),
+        gdip.DWRITE_FONT_WEIGHT_NORMAL,
+        gdip.DWRITE_FONT_STYLE_NORMAL,
+        gdip.DWRITE_FONT_STRETCH_NORMAL,
+        font_size_px,
+        locale.ptr,
+        &format,
+    ) != 0) return error.DWriteFailed;
+    // Tab stops every 4 em so tabs align to columns (tab_size = 4).
+    _ = format.?.lpVtbl[0].SetIncrementalTabStop.?(format.?, 4.0 * font_size_px);
+    // Attach the fallback chain: the custom collection has no CJK/emoji
+    // coverage, and without an explicit fallback DWrite does NOT consult
+    // system fonts - those characters would render as tofu, exactly like
+    // the GDI+ backend this one replaced.
+    if (dw_fallback) |fb| {
+        if (comQueryInterface(format.?, &iid_id_write_text_format1, gdip.IDWriteTextFormat1)) |fmt1| {
+            defer comRelease(fmt1);
+            _ = fmt1.lpVtbl[0].SetFontFallback.?(fmt1, fb);
+        }
+    }
+    self.text_format = format;
+
+    // Line metrics from a one-line layout: line height drives the grid,
+    // the baseline positions text inside the (taller) editor line box.
+    var layout: ?*gdip.IDWriteTextLayout = null;
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("Mg");
+    if (dw_factory.?.lpVtbl[0].CreateTextLayout.?(dw_factory.?, probe.ptr, 2, format.?, 1e6, 1e6, &layout) != 0)
+        return error.DWriteFailed;
+    defer _ = layout.?.lpVtbl[0].Release.?(layout);
+    var lm: [1]gdip.DWRITE_LINE_METRICS = undefined;
+    var lm_count: u32 = 0;
+    if (layout.?.lpVtbl[0].GetLineMetrics.?(layout.?, &lm, 1, &lm_count) != 0 or lm_count == 0)
+        return error.DWriteFailed;
+    self.dw_line_h = lm[0].height;
+    self.dw_baseline = lm[0].baseline;
+    self.line_height = lm[0].height * line_height_scale;
+}
