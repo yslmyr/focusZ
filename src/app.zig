@@ -218,6 +218,63 @@ pub const Painter = struct {
     scroll_frame_clean: bool = false,
 };
 
+/// P0b 护栏：帧耗时统计（A9 的度量物）。仅当 FOCUSZ_FRAME_STATS=<file> 时启用，
+/// 未启用时 record() 只有一次 bool 检查。退出时写一行分位数，供重构前后对比
+/// —— --bench 只覆盖 Buffer 操作，不含渲染路径，不能当性能判据。
+pub const FrameStats = struct {
+    enabled: bool = false,
+    path: [260]u16 = @splat(0),
+    path_len: usize = 0,
+    samples: [8192]u64 = @splat(0), // 每帧 paint() 的 QPC 耗时
+    count: usize = 0,
+    overflow: usize = 0,
+
+    pub fn init(self: *FrameStats) void {
+        var buf: [260]u16 = @splat(0);
+        const n = w.GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_FRAME_STATS"), &buf, buf.len);
+        if (n == 0 or n >= buf.len) return;
+        self.path = buf;
+        self.path_len = n;
+        self.enabled = true;
+    }
+
+    pub fn record(self: *FrameStats, ticks: u64) void {
+        if (!self.enabled) return;
+        if (self.count < self.samples.len) {
+            self.samples[self.count] = ticks;
+            self.count += 1;
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    /// 退出路径调用：排序后写 p50/p95/max（毫秒）。
+    pub fn dump(self: *FrameStats, freq: u64) void {
+        if (!self.enabled or self.count == 0 or freq == 0) return;
+        const slice = self.samples[0..self.count];
+        std.mem.sort(u64, slice, {}, std.sort.asc(u64));
+        const ms = struct {
+            fn f(ticks: u64, fr: u64) f64 {
+                return @as(f64, @floatFromInt(ticks)) * 1000.0 / @as(f64, @floatFromInt(fr));
+            }
+        }.f;
+        const p50 = slice[(slice.len - 1) * 50 / 100];
+        const p95 = slice[(slice.len - 1) * 95 / 100];
+        const mx = slice[slice.len - 1];
+        var line_buf: [256]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "frames={d} overflow={d} p50={d:.2}ms p95={d:.2}ms max={d:.2}ms\r\n", .{
+            self.count, self.overflow, ms(p50, freq), ms(p95, freq), ms(mx, freq),
+        }) catch return;
+        var wbuf: [260:0]u16 = @splat(0);
+        @memcpy(wbuf[0..self.path_len], self.path[0..self.path_len]);
+        const h = w.CreateFileW(&wbuf, w.GENERIC_WRITE, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == w.INVALID_HANDLE_VALUE) return;
+        defer _ = w.CloseHandle(h);
+        var written: w.DWORD = 0;
+        _ = w.WriteFile(h, line.ptr, @intCast(line.len), &written, null);
+    }
+};
+
 /// Theme list + live-preview bookkeeping (choose_theme palette).
 pub const Themes = struct {
     list: [][]u8 = &.{}, // full .focus-theme paths
@@ -262,6 +319,7 @@ pub const App = struct {
     /// key_binding entries attached to build commands.
     build_bindings: []build.BuildKeyBinding = &.{},
     painter: Painter = .{},
+    frames: FrameStats = .{},
     themes: Themes = .{},
     loader: AsyncLoader = .{},
     palette: palette_mod.Palette = .{},

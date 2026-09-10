@@ -120,6 +120,9 @@ pub fn lineContentBig(a: *App, line: usize, stack: []u8, heap: *?[]u8) []const u
 }
 
 pub fn paint(a: *App, hdc: w.HDC) void {
+    // P0b: 帧耗时样本（FOCUSZ_FRAME_STATS 未设置时 record 是空操作）
+    const frame_t0 = viewport.qpcNow();
+    defer a.frames.record(viewport.qpcNow() -% frame_t0);
     const hwnd = w.WindowFromDC(hdc);
     // Seed from the tracked client size: for a memory DC (tests) there is no
     // window and GetClientRect fails, leaving the rect — and the size below —

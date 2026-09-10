@@ -299,6 +299,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
     const a: *App = @ptrFromInt(@as(usize, @intCast(raw)));
     switch (msg) {
         w.WM_DESTROY => {
+            a.frames.dump(qpcFreqCached(a)); // P0b: 帧耗时分位数（未启用时空操作）
             shutdownBuild(a);
             saveSession(
                 a,
@@ -1342,6 +1343,7 @@ pub fn main() !void {
     // GDI+ init, then upgrade the window renderer to D2D/DWrite when available.
     // The overlay windows (palette/notify) get their own GDI+ renderers in
     // create() and are never upgraded — see Renderer.tryUpgradeToD2d.
+    a.frames.init(); // P0b: FOCUSZ_FRAME_STATS=<file> 时才生效（帧耗时基线）
     try a.renderer.startup();
     a.renderer.tryUpgradeToD2d();
     defer a.renderer.shutdown();
@@ -2057,8 +2059,14 @@ test "startup load path keeps the trailing empty row (real file)" {
     const norm = stripCrlf(content);
     var buf = try Buffer.init(alloc, content[0..norm.len]);
     defer buf.deinit();
-    // 1126 newlines on disk + the trailing empty row the buffer model adds.
-    try std.testing.expectEqual(@as(usize, 1127), buf.lineCount());
+    // 行数 = 磁盘换行数 + 1（文件以换行结尾时，buffer 模型保留尾部空行）。
+    // 断言按读到的内容推导，不再硬编码 1127：这条回归与源文件行数无关，硬编码
+    // 会让任何对 src/paint.zig 的增删（P3/P4 会动这个文件）变成假红。
+    var newlines: usize = 0;
+    for (content[0..norm.len]) |ch| {
+        if (ch == '\n') newlines += 1;
+    }
+    try std.testing.expectEqual(newlines + 1, buf.lineCount());
 }
 
 test "last line is fully visible at max scroll" {

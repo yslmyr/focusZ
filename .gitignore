@@ -12,3 +12,7 @@ _t.txt
 # regression tooling output (tools/_reg.ps1 & friends)
 tools/r_*.png
 tools/trace.txt
+
+# A6 baseline screenshots stay local (~6 MB); the text records are tracked
+tools/baseline/*.png
+tools/baseline/_recheck/
