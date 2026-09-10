@@ -923,6 +923,7 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
             return app.renderer.readbackPixels(ma);
         }
         fn full(app: *App, hdc: w.HDC) void {
+            app.window.last_input_tick = platform.nowTicks(); // caret deterministically on
             app.painter.need_full = true;
             app.painter.invalidated = false;
             app.painter.inc_pending = .none;
@@ -1058,6 +1059,10 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
         }
         fn clean(app: *App, hdc: w.HDC) void {
             // a full render at the CURRENT state, exactly like paintFullFrame
+            // Caret deterministically on: the block caret blinks on a wall-clock
+            // 5s phase (paint.zig), so a phase boundary landing between the two
+            // compared frames shows up as one 11x27 caret cell per pane.
+            app.window.last_input_tick = platform.nowTicks();
             app.painter.need_full = true;
             app.painter.invalidated = false;
             app.painter.inc_pending = .none;
