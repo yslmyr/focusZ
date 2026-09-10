@@ -15,6 +15,7 @@ const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
+const dialog_mod = @import("widgets/dialog.zig");
 
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
@@ -156,7 +157,10 @@ pub const Overlay = struct {
     replace_text: [256]u8 = undefined,
     replace_len: usize = 0,
     field: u8 = 0,
-    pending_close: bool = false, // waiting for Y/N on close-anyway
+    /// In-window list overlays (commands/files): the row the pointer went
+    /// down on, so a release over the SAME row commits it (focus dialog
+    /// semantics). Reset by openOverlay/closeOverlay.
+    mouse_press: ?usize = null,
     chord: enum { none, close_pane, move_editor, split, duplicate } = .none,
 };
 
@@ -327,6 +331,9 @@ pub const App = struct {
     /// focus-config (consulted BEFORE the hard-coded focus defaults, focus's
     /// first-match-wins) and the [[build commands]] key_binding entries.
     keymap: keymap_mod.Keymap = .{},
+    /// Close-unsaved-changes confirm dialog (P4: the generic confirm widget
+    /// owns the answer state; OverlayKind.confirm is its painted form).
+    confirm: dialog_mod.CloseDialog = .{},
 
     qpc_freq: u64 = 0,
 

@@ -566,6 +566,129 @@ pub fn setWindowLongW(h: Handle, index: i32, value: i32) i32 {
     return w.SetWindowLongW(h, index, value);
 }
 
+pub fn lastError() u32 {
+    return w.GetLastError();
+}
+
+pub fn loadCursor(id: usize) w.HCURSOR {
+    return w.LoadCursorW(null, @ptrFromInt(id));
+}
+
+pub fn showWindowRaw(h: Handle, cmd: i32) void {
+    if (h != null) _ = w.ShowWindow(h, cmd);
+}
+
+pub fn invalidateRect(h: Handle) void {
+    if (h != null) _ = w.InvalidateRect(h, null, 1);
+}
+
+pub fn updateWindowRaw(h: Handle) void {
+    if (h != null) _ = w.UpdateWindow(h);
+}
+
+pub fn getFocus() Handle {
+    return w.GetFocus();
+}
+
+/// Client rect of a window (raw RECT; the popups need the pixel size).
+pub fn clientRectPx(h: Handle) ?w.RECT {
+    var r: w.RECT = undefined;
+    if (w.GetClientRect(h, &r) == 0) return null;
+    return r;
+}
+
+pub fn setWindowLongPtr(h: Handle, index: i32, value: isize) void {
+    _ = w.SetWindowLongPtrW(h, index, value);
+}
+
+pub fn getWindowLongPtr(h: Handle, index: i32) isize {
+    return w.GetWindowLongPtrW(h, index);
+}
+
+/// BeginPaint/EndPaint without the Window wrapper (the popup procs own a
+/// PAINTSTRUCT and nothing else).
+pub fn beginPaintRaw(h: Handle) w.PAINTSTRUCT {
+    var ps: w.PAINTSTRUCT = undefined;
+    _ = w.BeginPaint(h, &ps);
+    return ps;
+}
+
+pub fn endPaintRaw(h: Handle, ps: *w.PAINTSTRUCT) void {
+    _ = w.EndPaint(h, ps);
+}
+
+/// Offscreen 32bpp top-down DIB + memory DC: the surface the layered popups
+/// (palette / notify) draw into before handing it to UpdateLayeredWindow.
+/// Owns the GDI objects and releases them in destroy(); `present` does the
+/// premultiply pass UpdateLayeredWindow expects and blits it with the given
+/// constant alpha.
+pub const LayeredSurface = struct {
+    hwnd: Handle,
+    mem: Hdc,
+    bmp: w.HBITMAP,
+    old: w.HGDIOBJ,
+    px: [*]u32,
+    wpx: i32,
+    hpx: i32,
+
+    /// `hdc` only needs to be a screen-compatible DC (the window's own DC or
+    /// GetDC(null)); the created DIB is screen-format, not DC-format.
+    pub fn create(hwnd: Handle, hdc: Hdc, wpx: i32, hpx: i32) ?LayeredSurface {
+        if (wpx <= 0 or hpx <= 0) return null;
+        var bmi: w.BITMAPINFO = std.mem.zeroes(w.BITMAPINFO);
+        bmi.bmiHeader.biSize = @sizeOf(w.BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = wpx;
+        bmi.bmiHeader.biHeight = -hpx; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = w.BI_RGB;
+        var bits: ?*anyopaque = null;
+        const bmp = w.CreateDIBSection(hdc, &bmi, w.DIB_RGB_COLORS, &bits, null, 0);
+        if (bmp == null or bits == null) return null;
+        const mem = w.CreateCompatibleDC(hdc);
+        if (mem == null) {
+            _ = w.DeleteObject(bmp);
+            return null;
+        }
+        const old = w.SelectObject(mem, bmp);
+        const px: [*]u32 = @ptrCast(@alignCast(bits.?));
+        @memset(px[0..@intCast(wpx * hpx)], 0); // fully transparent start
+        return .{ .hwnd = hwnd, .mem = mem, .bmp = bmp, .old = old, .px = px, .wpx = wpx, .hpx = hpx };
+    }
+
+    pub fn destroy(self: *LayeredSurface) void {
+        _ = w.SelectObject(self.mem, self.old);
+        _ = w.DeleteObject(self.bmp);
+        _ = w.DeleteDC(self.mem);
+    }
+
+    pub fn pixels(self: *LayeredSurface) []u32 {
+        return self.px[0..@intCast(self.wpx * self.hpx)];
+    }
+
+    /// Premultiply the antialiased edge pixels and composite the surface onto
+    /// the layered window with `alpha` as the constant blend factor.
+    pub fn present(self: *LayeredSurface, alpha: u8) void {
+        for (self.pixels()) |*p| {
+            const al: u32 = p.* >> 24;
+            if (al == 0 or al == 255) continue;
+            const r = ((p.* >> 16) & 0xFF) * al / 255;
+            const g = ((p.* >> 8) & 0xFF) * al / 255;
+            const b = (p.* & 0xFF) * al / 255;
+            p.* = (al << 24) | (r << 16) | (g << 8) | b;
+        }
+        var blend = w.BLENDFUNCTION{
+            .BlendOp = w.AC_SRC_OVER,
+            .BlendFlags = 0,
+            .SourceConstantAlpha = alpha,
+            .AlphaFormat = w.AC_SRC_ALPHA,
+        };
+        var pt_src = w.POINT{ .x = 0, .y = 0 };
+        var size = w.SIZE{ .cx = self.wpx, .cy = self.hpx };
+        _ = w.UpdateLayeredWindow(self.hwnd, null, null, &size, self.mem, &pt_src, 0, &blend, w.ULW_ALPHA);
+    }
+};
+
 pub fn getConsoleWindow() Handle {
     return w.GetConsoleWindow();
 }

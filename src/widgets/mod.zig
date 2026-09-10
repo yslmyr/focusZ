@@ -1,0 +1,139 @@
+//! Widget layer (plan 4.3), the counterpart of focus's src/widgets/*.jai plus
+//! its main.jai event loop: the ACTIVE widget sees an event first, and whatever
+//! it leaves goes through the global key table (focus main.jai: "Pass events to
+//! the active widget" ... then map_event_to_action).
+//!
+//! main.zig owns the message plumbing (wndProc -> App.input) and the frame
+//! driver; everything that decides what an event MEANS lives here or in the
+//! widget module it belongs to.
+const std = @import("std");
+const input_mod = @import("../input/input.zig");
+const keymap_mod = @import("../input/keymap.zig");
+const app_mod = @import("../app.zig");
+const platform = @import("../platform/mod.zig");
+const viewport = @import("../viewport.zig");
+
+const App = app_mod.App;
+
+pub const editors = @import("editors.zig");
+pub const dialog = @import("dialog.zig");
+pub const build_panel = @import("build_panel.zig");
+const overlay = @import("../overlay.zig");
+
+/// Which component owns the keyboard (focus's Active_Global_Widget).
+pub const ActiveWidget = enum { editors, overlay, dialog, build_panel };
+
+/// The widget that receives events first. The close-confirm dialog is modal,
+/// an open overlay owns the keyboard, otherwise the editors (focus maps both
+/// editors and build_panel to the same handler - the panel is a view of the
+/// editors, not a separate focus owner).
+pub fn activeWidget(a: *const App) ActiveWidget {
+    if (a.confirm.isActive()) return .dialog;
+    if (a.overlay.kind != .none) return .overlay;
+    return .editors;
+}
+
+/// Which widget is under a client point: the dialog covers everything while it
+/// is up, the overlay owns its box, the visible build panel owns its strip,
+/// everything else belongs to the editors.
+pub fn hotAt(a: *App, x: i32, y: i32) ActiveWidget {
+    if (a.confirm.isActive()) return .dialog;
+    if (a.overlay.kind != .none and overlay.contains(a, x, y)) return .overlay;
+    if (build_panel.visible(a) and build_panel.hit(a, x, y)) return .build_panel;
+    return .editors;
+}
+
+/// One event: the active widget first, then the global key table (focus's
+/// order). Returns true when the event was consumed - which also drives the
+/// TEXT_INPUT bookkeeping in Input.noteKeyboardOutcome.
+pub fn dispatch(a: *App, ev: input_mod.Event) bool {
+    switch (activeWidget(a)) {
+        .dialog => {
+            if (dialog.handleEvent(a, ev)) return true;
+        },
+        .overlay => {
+            if (overlay.handleEvent(a, ev)) return true;
+        },
+        // Editors: their key handling IS the global key table below (focus's
+        // map_event_to_action + handle_common_editor_action), and their pointer
+        // handling is the mouse/wheel branches at the bottom of this function.
+        // Nothing may run BEFORE the key table here - the legacy fall-through
+        // switch used to sit in front of it and swallowed Ctrl+Alt+X (the split
+        // chord) as a cut.
+        .editors, .build_panel => {},
+    }
+    // The build panel is also a passive receiver: while it is visible it owns
+    // the pointer inside its strip, without stealing the keyboard.
+    if (build_panel.handleEvent(a, ev)) return true;
+    return switch (ev.kind) {
+        .keyboard => keyEvent(a, ev),
+        .text_input => editors.handleText(a, @intCast(ev.utf32)),
+        .mouse_dblclick => editors.mouseDoubleClick(a, ev),
+        .mouse_button => blk: {
+            if (ev.button != .mouse_left) break :blk false;
+            break :blk if (ev.pressed) editors.mouseDown(a, ev) else editors.mouseUp(a, ev);
+        },
+        .mouse_move => editors.mouseMove(a, ev),
+        .wheel => if (ev.axis == .horizontal) editors.wheelHorizontal(a, ev) else editors.wheelVertical(a, ev),
+        .mouse_leave => editors.mouseLeave(a, ev),
+        .window, .quit, .drag_drop_files => false,
+    };
+}
+
+/// Keyboard: the focus key table (config bindings -> chord -> defaults), then
+/// the legacy fall-through switch.
+fn keyEvent(a: *App, ev: input_mod.Event) bool {
+    // A release never runs a command; it only carries the modifier state
+    // change into the frame.
+    if (!ev.pressed) return false;
+    a.window.last_input_tick = platform.nowTicks();
+    // Install the triggering event's modifiers: commands read a.input.mods
+    // (what used to be GetKeyState(VK_SHIFT)), so with a batched press/release
+    // pair the key's own state wins over the state at dispatch time.
+    a.input.mods = ev.mods;
+    // System keys never take the overlay branch (the old WM_SYSKEYDOWN path
+    // went straight to the focus keymap).
+    if (!ev.system and a.overlay.kind != .none) return overlay.handleKey(a, ev);
+    const decision = a.keymap.mapEventToAction(.editors, ev);
+    if (decision.build_index) |idx| {
+        @import("../build_panel.zig").runBuildIndex(a, a.window.hwnd, idx);
+        return true;
+    }
+    if (decision.action) |action| {
+        @import("../actions.zig").execute(a, action);
+        return true;
+    }
+    if (decision.consumed) return true; // chord prefix armed
+    if (ev.system) {
+        if (editors.systemKeyFallback(a, ev)) return true;
+        // Unhandled system keys belong to DefWindowProc (Alt+F4 closes,
+        // Alt+Space opens the window menu). The OS-neutral event cannot replay
+        // a message, so the raw WM_SYSKEYDOWN collect() kept is handed back to
+        // the default proc.
+        if (a.input.syskey) |raw| _ = platform.defaultProc(a.window.hwnd, raw.code, raw.wparam, raw.lparam);
+        return false;
+    }
+    return editors.handleKey(a, ev);
+}
+
+/// Per-frame widget maintenance, driven by the frame-pump timer: advance the
+/// scroll tween and the scrollbar fade, or stop the timer when nothing
+/// animates (focus runs a continuous vsynced loop; the port approximates it
+/// with a 10ms timer + a synchronous UpdateWindow, so bursts of input can
+/// neither starve nor clump frames).
+pub fn update(a: *App) void {
+    const hwnd = a.window.hwnd;
+    const busy = a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging or
+        a.viewport.sb_hold_until != 0 or a.viewport.sb_fade_active;
+    if (!busy) {
+        platform.killTimer(.{ .handle = hwnd }, .frame_pump);
+        return;
+    }
+    _ = viewport.updateScrollTween(a);
+    if (a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging) {
+        @import("../paint.zig").invalidateScroll(a, hwnd); // content moved: incremental
+    } else {
+        @import("../paint.zig").invalidateScrollbar(a, hwnd); // just the fade walking
+    }
+    platform.updateWindow(.{ .handle = hwnd });
+}

@@ -46,8 +46,8 @@ pub const Notify = struct {
         const wc = w.WNDCLASSW{
             .style = w.CS_HREDRAW | w.CS_VREDRAW,
             .lpfnWndProc = proc,
-            .hInstance = w.GetModuleHandleW(null),
-            .hCursor = w.LoadCursorW(null, @ptrFromInt(32512)),
+            .hInstance = platform.moduleHandle(),
+            .hCursor = platform.loadCursor(32512),
             .lpszClassName = @ptrCast(&class_buf),
             .hbrBackground = null,
             .hIcon = null,
@@ -55,12 +55,12 @@ pub const Notify = struct {
             .cbWndExtra = 0,
             .lpszMenuName = null,
         };
-        if (w.RegisterClassW(&wc) == 0) {
-            const err = w.GetLastError();
+        if (platform.registerClass(&wc) == 0) {
+            const err = platform.lastError();
             if (err != 1410) return error.Win32Failed;
         }
 
-        self.hwnd = w.CreateWindowExW(
+        self.hwnd = platform.createWindowEx(
             w.WS_EX_TOOLWINDOW | w.WS_EX_LAYERED | w.WS_EX_TOPMOST,
             @ptrCast(&class_buf),
             @ptrCast(&class_buf),
@@ -71,7 +71,7 @@ pub const Notify = struct {
             80,
             owner,
             null,
-            w.GetModuleHandleW(null),
+            platform.moduleHandle(),
             self, // lpParam -> GWLP_USERDATA
         ) orelse return error.Win32Failed;
     }
@@ -96,14 +96,14 @@ pub const Notify = struct {
         self.shown_at[i] = platform.nowTicks();
         self.count += 1;
         self.layout();
-        _ = w.ShowWindow(self.hwnd, w.SW_SHOWNOACTIVATE);
+        platform.showWindowRaw(self.hwnd, w.SW_SHOWNOACTIVATE);
         self.armTimer();
         self.repaint();
     }
 
     fn armTimer(self: *Notify) void {
         if (!self.tracking_timer) {
-            _ = w.SetTimer(self.hwnd, 4, 10, null);
+            platform.setTimer(.{ .handle = self.hwnd }, .notify_fade, 10);
             self.tracking_timer = true;
         }
     }
@@ -130,7 +130,7 @@ pub const Notify = struct {
     }
 
     /// Tick the fade state machine; returns true while anything is visible.
-    fn tick(self: *Notify) bool {
+    pub fn update(self: *Notify) bool {
         if (self.count == 0) return false;
         const now = platform.nowTicks();
         var i: usize = 0;
@@ -147,9 +147,9 @@ pub const Notify = struct {
             } else i += 1;
         }
         if (self.count == 0) {
-            _ = w.ShowWindow(self.hwnd, w.SW_HIDE);
+            platform.showWindowRaw(self.hwnd, w.SW_HIDE);
             if (self.tracking_timer) {
-                _ = w.KillTimer(self.hwnd, 4);
+                platform.killTimer(.{ .handle = self.hwnd }, .notify_fade);
                 self.tracking_timer = false;
             }
             return false;
@@ -160,7 +160,7 @@ pub const Notify = struct {
     }
 
     fn repaint(self: *Notify) void {
-        if (self.hwnd != null) _ = w.InvalidateRect(self.hwnd, null, 1);
+        platform.invalidateRect(self.hwnd);
     }
 
     /// Overall alpha: 255 during the hold, easing to 0 through the fade.
@@ -178,32 +178,16 @@ pub const Notify = struct {
     }
 
     fn paint(self: *Notify, hdc: w.HDC) void {
-        var rect: w.RECT = undefined;
-        _ = w.GetClientRect(self.hwnd, &rect);
-        const wpx: i32 = rect.right - rect.left;
-        const hpx: i32 = rect.bottom - rect.top;
+        const cr = platform.clientRectPx(self.hwnd) orelse return;
+        const wpx: i32 = cr.right - cr.left;
+        const hpx: i32 = cr.bottom - cr.top;
         if (wpx <= 0 or hpx <= 0) return;
 
-        var bmi: w.BITMAPINFO = std.mem.zeroes(w.BITMAPINFO);
-        bmi.bmiHeader.biSize = @sizeOf(w.BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = wpx;
-        bmi.bmiHeader.biHeight = -hpx;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = w.BI_RGB;
-        var bits: ?*anyopaque = null;
-        const bmp = w.CreateDIBSection(hdc, &bmi, w.DIB_RGB_COLORS, &bits, null, 0);
-        if (bmp == null or bits == null) return;
-        defer _ = w.DeleteObject(bmp);
-        const mem = w.CreateCompatibleDC(hdc);
-        if (mem == null) return;
-        defer _ = w.DeleteDC(mem);
-        const old = w.SelectObject(mem, bmp);
-        defer _ = w.SelectObject(mem, old);
-        const px: [*]u32 = @ptrCast(@alignCast(bits.?));
-        @memset(px[0..@intCast(wpx * hpx)], 0);
+        // Same layered surface as the palette (platform-owned DIB + memory DC).
+        var surf = platform.LayeredSurface.create(self.hwnd, hdc, wpx, hpx) orelse return;
+        defer surf.destroy();
 
-        self.renderer.createForHdc(mem) catch return;
+        self.renderer.createForHdc(surf.mem) catch return;
         const scale = self.renderer.dpi_scale;
         const lh = self.renderer.line_height;
         const row_h = lh + 8.0 * scale;
@@ -216,54 +200,37 @@ pub const Notify = struct {
             self.renderer.drawText(self.texts[i][0..self.lens[i]], pad, y, self.renderer.white_brush);
         }
         self.renderer.releaseGraphics();
-
-        // premultiply for UpdateLayeredWindow (same pass as the palette)
-        for (px[0..@intCast(wpx * hpx)]) |*p| {
-            const al: u32 = p.* >> 24;
-            if (al == 0 or al == 255) continue;
-            const r = ((p.* >> 16) & 0xFF) * al / 255;
-            const g = ((p.* >> 8) & 0xFF) * al / 255;
-            const b = (p.* & 0xFF) * al / 255;
-            p.* = (al << 24) | (r << 16) | (g << 8) | b;
-        }
-        var blend = w.BLENDFUNCTION{
-            .BlendOp = w.AC_SRC_OVER,
-            .BlendFlags = 0,
-            .SourceConstantAlpha = self.alphaNow(),
-            .AlphaFormat = w.AC_SRC_ALPHA,
-        };
-        var pt_src = w.POINT{ .x = 0, .y = 0 };
-        var size = w.SIZE{ .cx = wpx, .cy = hpx };
-        _ = w.UpdateLayeredWindow(self.hwnd, null, null, &size, mem, &pt_src, 0, &blend, w.ULW_ALPHA);
+        // Premultiplied ARGB + the fade's constant alpha (same pass as the
+        // palette); the surface helper owns UpdateLayeredWindow.
+        surf.present(self.alphaNow());
     }
 
     /// Winapi trampoline (same GWLP_USERDATA pattern as the palette).
     fn proc(h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(.winapi) w.LRESULT {
         if (msg == w.WM_NCCREATE) {
             const cs: *const w.CREATESTRUCTW = @ptrFromInt(@as(usize, @intCast(lparam)));
-            _ = w.SetWindowLongPtrW(h, w.GWLP_USERDATA, @intCast(@intFromPtr(cs.lpCreateParams)));
+            platform.setWindowLongPtr(h, w.GWLP_USERDATA, @intCast(@intFromPtr(cs.lpCreateParams)));
         }
-        const raw = w.GetWindowLongPtrW(h, w.GWLP_USERDATA);
-        if (raw == 0) return w.DefWindowProcW(h, msg, wparam, lparam);
+        const raw = platform.getWindowLongPtr(h, w.GWLP_USERDATA);
+        if (raw == 0) return platform.defaultProc(h, msg, wparam, lparam);
         const self: *Notify = @ptrFromInt(@as(usize, @intCast(raw)));
         switch (msg) {
             w.WM_ERASEBKGND => return 1,
             w.WM_TIMER => {
                 if (wparam == 4) {
-                    _ = self.tick();
+                    _ = self.update();
                     return 0;
                 }
             },
             w.WM_PAINT => {
-                var ps: w.PAINTSTRUCT = undefined;
-                const hdc = w.BeginPaint(h, &ps);
-                defer _ = w.EndPaint(h, &ps);
-                self.paint(hdc);
+                var ps = platform.beginPaintRaw(h);
+                defer platform.endPaintRaw(h, &ps);
+                self.paint(ps.hdc);
                 return 0;
             },
             w.WM_MOUSEACTIVATE => return w.MA_NOACTIVATE,
             else => {},
         }
-        return w.DefWindowProcW(h, msg, wparam, lparam);
+        return platform.defaultProc(h, msg, wparam, lparam);
     }
 };

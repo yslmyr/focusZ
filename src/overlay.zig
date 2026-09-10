@@ -25,22 +25,204 @@ const afterEdit = @import("editor_manager.zig").afterEdit;
 const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const executeCommand = @import("actions.zig").executeCommand;
+const input = @import("input/input.zig");
 const invalidate = @import("paint.zig").invalidate;
 const lineContentBig = @import("paint.zig").lineContentBig;
 const openFile = @import("editor_manager.zig").openFile;
 const visibleRows = @import("viewport.zig").visibleRows;
+
+// ---- overlay widget events (P4) ----------------
+
+/// The overlay's client-space box, mirroring paint.paintOverlay exactly (bars
+/// stacked bottom-up above the status bar; the command/file list sits on top).
+/// The hit test and the drawing must agree, so both use these numbers.
+pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+fn barHeight(a: *App) f32 {
+    return viewport.lineHeight(a) + 4.0 * viewport.padTop(a);
+}
+
+/// Rows currently in the list (commands: capped at 16 like paintOverlay, files
+/// at 128); the other kinds have no list.
+fn listCount(a: *App) usize {
+    return switch (a.overlay.kind) {
+        .commands => blk: {
+            var list: [16]commands.Command = undefined;
+            break :blk filteredCommands(a, &list);
+        },
+        .files => blk: {
+            var list: [128][]const u8 = undefined;
+            break :blk filteredFiles(a, &list);
+        },
+        else => 0,
+    };
+}
+
+pub fn box(a: *App) Rect {
+    const cw: f32 = @floatFromInt(a.window.client_w);
+    const ch: f32 = @floatFromInt(a.window.client_h);
+    const bar = barHeight(a);
+    const base_y = ch - viewport.statusBarHeight(a);
+    var top = base_y - (if (a.overlay.kind == .replace) bar * 2.0 else bar);
+    top -= @as(f32, @floatFromInt(listCount(a))) * viewport.lineHeight(a);
+    return .{ .x = 0, .y = top, .w = cw, .h = base_y - top };
+}
+
+pub fn contains(a: *App, x: i32, y: i32) bool {
+    if (a.overlay.kind == .none) return false;
+    const r = box(a);
+    const fx: f32 = @floatFromInt(x);
+    const fy: f32 = @floatFromInt(y);
+    return fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h;
+}
+
+/// List row under a client point (commands / files), or null outside the list.
+pub fn rowAt(a: *App, x: i32, y: i32) ?usize {
+    const n = listCount(a);
+    if (n == 0) return null;
+    const r = box(a);
+    const lh = viewport.lineHeight(a);
+    if (lh <= 0) return null;
+    const fx: f32 = @floatFromInt(x);
+    const fy: f32 = @floatFromInt(y);
+    if (fx < r.x or fx >= r.x + r.w) return null;
+    const list_h = @as(f32, @floatFromInt(n)) * lh;
+    if (fy < r.y or fy >= r.y + list_h) return null;
+    const row: usize = @intFromFloat((fy - r.y) / lh);
+    return if (row < n) row else null;
+}
+
+/// One event while an overlay is open. The overlay owns the keyboard (focus:
+/// the active widget sees the event first) and the pointer inside its box;
+/// anything else falls through to the editors.
+pub fn handleEvent(a: *App, ev: input.Event) bool {
+    return switch (ev.kind) {
+        .keyboard => if (ev.pressed) handleKey(a, ev) else true,
+        .text_input => handleText(a, @intCast(ev.utf32)),
+        .mouse_button => blk: {
+            if (ev.button != .mouse_left) break :blk true;
+            break :blk if (ev.pressed) mousePress(a, ev) else mouseRelease(a, ev);
+        },
+        .mouse_dblclick => true, // double clicks never reach the editor below
+        else => false,
+    };
+}
+
+/// WM_KEYDOWN while an overlay is open (focus's overlay branch).
+pub fn handleKey(a: *App, ev: input.Event) bool {
+    const hwnd = a.window.hwnd;
+    const vk = ev.vk;
+    var cmd_count: usize = 0;
+    var cmd_list: [16]commands.Command = undefined;
+    if (a.overlay.kind == .commands) cmd_count = filteredCommands(a, &cmd_list);
+    var file_count: usize = 0;
+    var file_list: [128][]const u8 = undefined;
+    if (a.overlay.kind == .files) file_count = filteredFiles(a, &file_list);
+    const list_count = @max(cmd_count, file_count);
+    switch (vk) {
+        w.VK_ESCAPE => closeOverlay(a),
+        w.VK_RETURN => overlayCommit(a, hwnd),
+        w.VK_BACK => overlayBackspace(a),
+        w.VK_TAB => {
+            if (a.overlay.kind == .replace) a.overlay.field ^= 1;
+        },
+        w.VK_PRIOR, w.VK_NEXT => {},
+        w.VK_UP => {
+            if (a.overlay.select > 0) a.overlay.select -= 1;
+        },
+        w.VK_DOWN => {
+            if (a.overlay.select + 1 < list_count) a.overlay.select += 1;
+        },
+        'A' => {
+            // Alt+A in the replace overlay = replace all
+            if (a.overlay.kind == .replace and ev.mods.alt) {
+                commitFindText(a);
+                replaceAll(a);
+                closeOverlay(a);
+                afterEdit(a, hwnd);
+            }
+        },
+        'V' => {
+            // Paste into the active overlay input field.
+            if (ev.mods.ctrl) overlayPaste(a);
+        },
+        else => {},
+    }
+    invalidate(a, hwnd);
+    return true;
+}
+
+/// WM_CHAR while an overlay is open: the replace overlay's second field edits
+/// the replacement text, every other kind edits the pattern.
+pub fn handleText(a: *App, cp: u16) bool {
+    const hwnd = a.window.hwnd;
+    const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
+    if (cp >= 0x20 and cp != 0x7F) {
+        var buf: [4]u8 = undefined;
+        if (a.window.surrogate_combiner.feed(cp, &buf)) |s| {
+            if (into_replace and a.overlay.replace_len + s.len < a.overlay.replace_text.len) {
+                @memcpy(a.overlay.replace_text[a.overlay.replace_len..][0..s.len], s);
+                a.overlay.replace_len += s.len;
+            } else if (!into_replace and a.overlay.len + s.len < a.overlay.text.len) {
+                @memcpy(a.overlay.text[a.overlay.len..][0..s.len], s);
+                a.overlay.len += s.len;
+                a.overlay.select = 0;
+            }
+            invalidate(a, hwnd);
+        }
+    }
+    return true;
+}
+
+/// Press: select the row under the pointer (commands / files); a press OUTSIDE
+/// the box closes the overlay (focus dialogs dismiss on an outside click).
+fn mousePress(a: *App, ev: input.Event) bool {
+    const hwnd = a.window.hwnd;
+    if (!contains(a, ev.x, ev.y)) {
+        closeOverlay(a);
+        invalidate(a, hwnd);
+        return true;
+    }
+    if (rowAt(a, ev.x, ev.y)) |row| {
+        a.overlay.mouse_press = row;
+        if (a.overlay.select != row) {
+            a.overlay.select = row;
+            invalidate(a, hwnd);
+        }
+    }
+    return true;
+}
+
+/// Release over the SAME row commits it (focus dialog semantics: press selects,
+/// release over the same row activates).
+fn mouseRelease(a: *App, ev: input.Event) bool {
+    const hwnd = a.window.hwnd;
+    const pressed = a.overlay.mouse_press orelse return true;
+    a.overlay.mouse_press = null;
+    if (rowAt(a, ev.x, ev.y)) |row| {
+        if (row == pressed) {
+            a.overlay.select = row;
+            overlayCommit(a, hwnd);
+            return true;
+        }
+    }
+    if (a.overlay.kind != .none) invalidate(a, hwnd);
+    return true;
+}
 pub fn openOverlay(a: *App, kind: OverlayKind) void {
     a.overlay.kind = kind;
     a.overlay.len = 0;
     a.overlay.select = 0;
     a.overlay.field = 0;
     a.overlay.replace_len = 0;
+    a.overlay.mouse_press = null;
     a.window.last_input_tick = platform.nowTicks();
 }
 
 pub fn closeOverlay(a: *App) void {
     a.overlay.kind = .none;
     a.overlay.len = 0;
+    a.overlay.mouse_press = null;
 }
 
 /// Collect commands matching the current overlay text into out; returns count.
@@ -170,9 +352,10 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
             executeCommand(a, cmd);
         },
         .confirm => {
-            // Enter defaults to the SAFE choice: cancel the close.
+            // Enter defaults to the SAFE choice (the dialog's focused button):
+            // cancel the close and take the confirm down.
+            a.confirm.close(.cancel);
             a.overlay.kind = .none;
-            a.overlay.pending_close = false;
             invalidate(a, hwnd);
         },
         .files => {

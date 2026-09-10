@@ -48,6 +48,7 @@ const replaceAll = @import("overlay.zig").replaceAll;
 const commitFindText = @import("overlay.zig").commitFindText;
 const finishAsyncLoad = @import("editor_manager.zig").finishAsyncLoad;
 const actions = @import("actions.zig");
+const widgets = @import("widgets/mod.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
 const freeSearchCache = @import("search.zig").freeSearchCache;
@@ -171,99 +172,11 @@ const sample_text =
     \\}
 ;
 
-fn wmCharToUtf8(a: *App, cp: u16, out: *[4]u8) ?[]const u8 {
-    return a.window.surrogate_combiner.feed(cp, out);
-}
-
-// ---- mouse hit test ----
-
-fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
-    // Map to the ACTIVE pane's local coordinates; clicks below the text
-    // area (build panel region) clamp to the last row.
-    const r = paneRect(a, a.layout.active_pane);
-    var ty = @as(f32, @floatFromInt(y)) - r.y;
-    if (ty >= r.h) ty = r.h - 1.0;
-    if (ty < 0.0) ty = 0.0;
-    // account for the partially scrolled top row (a.workspace.editor.viewport.scroll_yoff <= 0)
-    const row_f = (ty - a.workspace.editor.viewport.scroll_yoff) / lineHeight(
-        a,
-    );
-    const row_i: usize = @intFromFloat(@max(0.0, row_f));
-    var line: usize = undefined;
-    var seg_base: usize = 0;
-    var line_buf: [8192]u8 = undefined;
-
-    if (a.layout.line_wrap) {
-        // walk logical lines accumulating wrap segments
-        const cpr = wrapCharsPerRow(
-            a,
-        );
-        var seg_starts: [256]usize = undefined;
-        line = a.workspace.editor.viewport.scroll_line;
-        var consumed: usize = 0;
-        var found = false;
-        while (line < a.workspace.buffer.lineCount()) : (line += 1) {
-            var heap0: ?[]u8 = null;
-            defer if (heap0) |hh| a.allocator.free(hh);
-            const content0 = lineContentBig(a, line, &line_buf, &heap0);
-            const nsegs = wrapSegments(content0, cpr, &seg_starts);
-            if (consumed + nsegs > row_i) {
-                const seg = row_i - consumed;
-                seg_base = if (seg < nsegs) seg_starts[seg] else 0;
-                found = true;
-                break;
-            }
-            consumed += nsegs;
-        }
-        if (!found) line = a.workspace.buffer.lineCount() -| 1;
-    } else {
-        line = @min(a.workspace.editor.viewport.scroll_line + row_i, a.workspace.buffer.lineCount() -| 1);
-        seg_base = 0;
-    }
-    // column: linear scan measuring UTF-8 prefixes (within the segment)
-    var content_heap: ?[]u8 = null;
-    defer if (content_heap) |hh| a.allocator.free(hh);
-    const content = lineContentBig(a, line, &line_buf, &content_heap);
-    // r.x matters for non-first panes: without it a click in the right pane
-    // measures its column from the LEFT pane's text origin — hundreds of px
-    // past the click — and the caret always clamps to end-of-line.
-    const target_x = @as(f32, @floatFromInt(x)) - r.x - gutterWidth(
-        a,
-    ) - padLeft(
-        a,
-    ) + a.workspace.editor.viewport.scroll_x;
-    if (target_x <= 0) return .{ .line = line, .col = 0 };
-
-    // UTF-16 mirror sized to the content (the fixed [8192]u16 mapped
-    // clicks past ~8K units to a truncated prefix; UTF-16 units never
-    // exceed the UTF-8 byte count, so content.len always suffices).
-    var w16: [8192]u16 = undefined;
-    var w16_heap: ?[]u16 = null;
-    defer if (w16_heap) |hh| a.allocator.free(hh);
-    const w16_dst: []u16 = if (content.len <= w16.len) w16[0..] else blk: {
-        const hh = a.allocator.alloc(u16, content.len) catch break :blk w16[0..];
-        w16_heap = hh;
-        break :blk hh;
-    };
-    const n16 = render.toUtf16(content, w16_dst);
-    // Walk characters; put the caret on the nearer boundary (midpoint rule).
-    var byte_pos: usize = seg_base; // start of current char
-    var i: usize = 0;
-    // advance i until the byte offset reaches the segment base
-    var byte_track: usize = 0;
-    while (i < n16 and byte_track < seg_base) : (i += 1) {
-        const cp0: u21 = w16_dst[i];
-        byte_track += std.unicode.utf8CodepointSequenceLength(cp0) catch 1;
-    }
-    while (i < n16) : (i += 1) {
-        const char_end = a.renderer.measureUtf16(w16_dst[0 .. i + 1], i + 1);
-        const char_start = if (i == 0) 0.0 else a.renderer.measureUtf16(w16_dst[0..i], i);
-        if (target_x < (char_start + char_end) / 2.0) break; // left half -> caret before char
-        const cp: u21 = w16_dst[i];
-        byte_pos += std.unicode.utf8CodepointSequenceLength(cp) catch 1;
-    }
-    return .{ .line = line, .col = byte_pos };
-}
+// ---- mouse hit test / WM_CHAR decoding ----------------
+//
+// Both moved to the widget layer in P4: the hit test is widgets.editors.hitTest
+// (the math is unchanged) and the WM_CHAR decode is the surrogate combiner on
+// App.window, fed directly by the editors/overlay text handlers.
 
 // ---- painting ----
 
@@ -340,25 +253,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                     a,
                 );
             } else if (wparam == 2) {
-                // Frame pump (focus runs a continuous vsynced loop; we
-                // approximate it with a 10ms timer). UpdateWindow paints
-                // SYNCHRONOUSLY, bypassing the WM_PAINT queue, so bursts of
-                // input messages can neither starve nor clump frames.
-                const busy = a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging or
-                    a.viewport.sb_hold_until != 0 or a.viewport.sb_fade_active;
-                if (busy) {
-                    _ = updateScrollTween(
-                        a,
-                    );
-                    if (a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging) {
-                        invalidateScroll(a, hwnd); // content moved: incremental
-                    } else {
-                        invalidateScrollbar(a, hwnd); // just the fade walking
-                    }
-                    platform.updateWindow(winOf(hwnd));
-                } else {
-                    platform.killTimer(winOf(hwnd), .frame_pump);
-                }
+                // Frame pump (focus runs a continuous vsynced loop; the port
+                // approximates it with a 10ms timer). The per-frame widget
+                // maintenance - scroll tween, scrollbar fade, stop the timer
+                // when nothing animates - lives in the widget layer;
+                // UpdateWindow there paints SYNCHRONOUSLY, bypassing the
+                // WM_PAINT queue, so bursts of input can neither starve nor
+                // clump frames.
+                widgets.update(a);
             }
             return 0;
         },
@@ -413,7 +315,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
     return platform.defaultProc(hwnd, msg, wparam, lparam);
 }
 
-// ---- input dispatch (P2b-2) ----
+// ---- input dispatch (P2b-2) ----------------
 
 /// Drain the frame's event table in message order and dispatch every event.
 /// The caller brackets this with Input.beginFrame / Input.endFrame, in the
@@ -421,699 +323,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
 /// -> endFrame. beginFrame clears the previous frame's derived state, so the
 /// events of THIS frame - including ones a handler pushes while it runs - are
 /// pushed after it and stay visible to this same drain.
+///
+/// The events themselves are the widget layer's business: widgets.dispatch
+/// gives the active widget first refusal and otherwise runs the global key
+/// table (focus main.jai's event loop order).
 fn drainInputFrame(a: *App) void {
     while (a.input.next()) |ev| {
-        const handled = dispatchEvent(a, ev);
+        const handled = widgets.dispatch(a, ev);
         a.input.noteKeyboardOutcome(ev, handled);
     }
-}
-
-/// Route one event to the component that owns it. The return value is focus's
-/// `handled`: it also drives the TEXT_INPUT bookkeeping, which drops the
-/// character echo of a key press that was consumed.
-fn dispatchEvent(a: *App, ev: input_mod.Event) bool {
-    switch (ev.kind) {
-        .keyboard => {
-            // A release never runs a command; it only carries the modifier
-            // state change into the frame.
-            if (!ev.pressed) return false;
-            a.window.last_input_tick = platform.nowTicks();
-            // Install the triggering event's modifiers: commands read
-            // a.input.mods (what used to be GetKeyState(VK_SHIFT)), so with a
-            // batched press/release pair the key's own state must win over the
-            // keyboard state at dispatch time.
-            a.input.mods = ev.mods;
-            // System keys never take the overlay branch: the old WM_SYSKEYDOWN
-            // path went straight to the focus keymap.
-            if (!ev.system and a.overlay.kind != .none) return overlayKey(a, ev);
-            const decision = a.keymap.mapEventToAction(.editors, ev);
-            if (decision.build_index) |idx| {
-                runBuildIndex(a, a.window.hwnd, idx);
-                return true;
-            }
-            if (decision.action) |action| {
-                actions.execute(a, action);
-                return true;
-            }
-            if (decision.consumed) return true; // chord prefix armed
-            if (ev.system) {
-                if (systemKeyFallback(a, ev)) return true;
-                // Unhandled system keys belong to DefWindowProc (Alt+F4 closes,
-                // Alt+Space opens the window menu). The OS-neutral event cannot
-                // replay a message, so the raw WM_SYSKEYDOWN collect() kept is
-                // handed back to the default proc.
-                if (a.input.syskey) |raw| _ = platform.defaultProc(a.window.hwnd, raw.code, raw.wparam, raw.lparam);
-                return false;
-            }
-            return legacyKeySwitch(a, ev);
-        },
-        .text_input => return dispatchText(a, ev),
-        .mouse_dblclick => return mouseDoubleClick(a, ev),
-        .mouse_button => {
-            // Only the left button was ever handled; the others fall through
-            // to DefWindowProc exactly as before.
-            if (ev.button != .mouse_left) return false;
-            return if (ev.pressed) mouseDown(a, ev) else mouseUp(a, ev);
-        },
-        .mouse_move => return mouseMove(a, ev),
-        .wheel => {
-            if (ev.axis == .horizontal) return wheelHorizontal(a, ev);
-            return wheelVertical(a, ev);
-        },
-        .mouse_leave => return mouseLeave(a, ev),
-        .window, .quit, .drag_drop_files => return false,
-    }
-}
-
-/// WM_CHAR path: the confirm prompt's Y/N answer, the overlay input fields
-/// (find / replace / go-to-line / command filter), then the editor buffer
-/// (Tab inserts one indent unit; control characters never get this far).
-fn dispatchText(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    const cp: u16 = @intCast(ev.utf32);
-    if (a.overlay.kind == .confirm) {
-        // The Ctrl+W keystroke itself echoes a control char (0x17)
-        // as WM_CHAR right after the overlay opens — control chars
-        // must not answer the question.
-        if (cp < 0x20) return true;
-        const ch = std.ascii.toUpper(@intCast(cp & 0xFF));
-        if (ch == 'Y') {
-            a.overlay.kind = .none;
-            closeBuffer(a, hwnd);
-        } else {
-            a.overlay.kind = .none;
-            a.overlay.pending_close = false;
-            invalidate(a, hwnd);
-        }
-        return true;
-    }
-    if (a.overlay.kind != .none) {
-        // Overlay input: the replace overlay's second field edits
-        // the replacement text instead of the find pattern.
-        const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
-        if (cp >= 0x20 and cp != 0x7F) {
-            var buf: [4]u8 = undefined;
-            if (wmCharToUtf8(a, cp, &buf)) |s| {
-                if (into_replace and a.overlay.replace_len + s.len < a.overlay.replace_text.len) {
-                    @memcpy(a.overlay.replace_text[a.overlay.replace_len..][0..s.len], s);
-                    a.overlay.replace_len += s.len;
-                } else if (!into_replace and a.overlay.len + s.len < a.overlay.text.len) {
-                    @memcpy(a.overlay.text[a.overlay.len..][0..s.len], s);
-                    a.overlay.len += s.len;
-                    a.overlay.select = 0;
-                }
-                invalidate(a, hwnd);
-            }
-        }
-        return true;
-    }
-    // Tab inserts one indent unit (Tab used to be swallowed —
-    // Ctrl+Tab switched buffers, plain Tab did nothing at all).
-    if (cp == 0x09) {
-        a.workspace.editor.insertText(a.tab_size_spaces()) catch {};
-        afterEdit(a, hwnd);
-        return true;
-    }
-    // Ignore control chars except backspace/tab/newline (handled in WM_KEYDOWN
-    // for backspace; here we allow tab and printable chars).
-    if (cp >= 0x20 and cp != 0x7F) {
-        var buf: [4]u8 = undefined;
-        if (wmCharToUtf8(a, cp, &buf)) |s| {
-            // focus: auto-close brackets/quotes + surround selection
-            if (handleAutoClose(a, hwnd, s)) {
-                afterEdit(a, hwnd);
-                return true;
-            }
-            a.workspace.editor.insertText(s) catch |e| {
-                std.debug.print("insertText failed: {}\n", .{e});
-            };
-            afterEdit(a, hwnd);
-        }
-    }
-    return true;
-}
-
-/// Keyboard handling while an overlay is open: it takes the keys before the
-/// editor keymap (focus: the active widget sees the event first).
-fn overlayKey(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    const vk = ev.vk;
-    var cmd_count: usize = 0;
-    var cmd_list: [16]commands.Command = undefined;
-    if (a.overlay.kind == .commands) cmd_count = filteredCommands(a, &cmd_list);
-    var file_count: usize = 0;
-    var file_list: [128][]const u8 = undefined;
-    if (a.overlay.kind == .files) file_count = filteredFiles(a, &file_list);
-    const list_count = @max(cmd_count, file_count);
-    switch (vk) {
-        w.VK_ESCAPE => closeOverlay(
-            a,
-        ),
-        w.VK_RETURN => overlayCommit(a, hwnd),
-        w.VK_BACK => overlayBackspace(
-            a,
-        ),
-        w.VK_TAB => {
-            if (a.overlay.kind == .replace) a.overlay.field ^= 1;
-        },
-        w.VK_PRIOR, w.VK_NEXT => {},
-        w.VK_UP => {
-            if (a.overlay.select > 0) a.overlay.select -= 1;
-        },
-        w.VK_DOWN => {
-            if (a.overlay.select + 1 < list_count) a.overlay.select += 1;
-        },
-        'A' => {
-            // Alt+A in the replace overlay = replace all
-            if (a.overlay.kind == .replace and ev.mods.alt) {
-                commitFindText(
-                    a,
-                );
-                replaceAll(
-                    a,
-                );
-                closeOverlay(
-                    a,
-                );
-                afterEdit(a, hwnd);
-            }
-        },
-        'V' => {
-            // Paste into the active overlay input field. Without
-            // this the key fell through to the (masked) buffer
-            // paste below and did nothing at all.
-            if (ev.mods.ctrl) overlayPaste(a);
-        },
-        else => {},
-    }
-    invalidate(a, hwnd);
-    return true;
-}
-
-/// The legacy fall-through switch: what focus's keymap leaves unbound. Keys the
-/// keymap consumed never reach here (focus main.jai: the common action table is
-/// consulted only after the active widget returned "not handled").
-fn legacyKeySwitch(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    const vk = ev.vk;
-    const shift = ev.mods.shift;
-    const ctrl = ev.mods.ctrl;
-    const alt = ev.mods.alt;
-    var handled = true;
-    switch (vk) {
-        w.VK_HOME => a.workspace.editor.moveHome(shift),
-        w.VK_END => a.workspace.editor.moveEnd(shift),
-        w.VK_BACK => {
-            if (ctrl) {
-                a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {};
-            } else if (a.workspace.editor.cursorCount() > 1) {
-                a.workspace.editor.backspaceMulti() catch {};
-            } else {
-                a.workspace.editor.backspace() catch {};
-            }
-        },
-        w.VK_DELETE => {
-            if (ctrl) {
-                a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {};
-            } else if (a.workspace.editor.cursorCount() > 1) {
-                a.workspace.editor.deleteForwardMulti() catch {};
-            } else {
-                a.workspace.editor.deleteForward() catch {};
-            }
-        },
-        w.VK_RETURN => {
-            if (ctrl) {
-                a.workspace.editor.newLineBelow(a.workspace.buffer) catch {};
-            } else {
-                a.workspace.editor.insertNewlineAutoIndent(a.workspace.buffer) catch {};
-            }
-        },
-        'A' => {
-            if (ctrl) a.workspace.editor.selectAll() else handled = false;
-        },
-        'C' => {
-            // Copy mutates nothing: leave handled=false so the
-            // shared afterEdit (ensureCursorVisible) never runs —
-            // otherwise a copy on a half-visible last line snaps
-            // the viewport down to reveal it fully. Cut keeps
-            // afterEdit: it is a real edit.
-            if (ctrl) doCopy(
-                a,
-            );
-            handled = false;
-        },
-        'D' => {
-            if (ctrl and shift) {
-                a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
-            } else if (ctrl) {
-                a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {};
-            } else handled = false;
-        },
-        'J' => {
-            if (ctrl) a.workspace.editor.joinLines(a.workspace.buffer) catch {} else handled = false;
-        },
-        'L' => {
-            if (ctrl) a.workspace.editor.selectLine(a.workspace.buffer) else handled = false;
-        },
-        'U' => {
-            if (ctrl) a.workspace.editor.changeCaseCycle(a.workspace.buffer) catch {} else handled = false;
-        },
-        0xDD => { // Ctrl-] indent
-            if (ctrl) a.workspace.editor.indentLines(a.workspace.buffer) catch {} else handled = false;
-        },
-        0xDB => { // Ctrl-[ unindent
-            if (ctrl) a.workspace.editor.unindentLines(a.workspace.buffer) catch {} else handled = false;
-        },
-        0xBF => { // Ctrl-/ toggle comment
-            if (ctrl) a.workspace.editor.toggleComment(a.workspace.buffer) catch {} else handled = false;
-        },
-        'X' => {
-            if (ctrl) doCut(a, hwnd) else handled = false;
-        },
-        'V' => {
-            if (ctrl) doPaste(a, hwnd) else handled = false;
-        },
-        'S' => {
-            if (ctrl) saveFile(
-                a,
-            ) catch {} else handled = false;
-        },
-        'G' => {
-            if (ctrl) openOverlay(a, .go_to_line) else handled = false;
-        },
-        'F' => {
-            if (ctrl and shift) {
-                openSearchPalette(
-                    a,
-                );
-            } else if (ctrl) {
-                openOverlay(a, .find);
-            } else handled = false;
-        },
-        'P' => {
-            if (ctrl and alt) {
-                openProjectPalette(
-                    a,
-                );
-            } else if (ctrl) {
-                refreshFileList(
-                    a,
-                ) catch {};
-                a.palette.file_list = a.search.file_list;
-                a.palette.open(.files);
-            } else handled = false;
-        },
-        'W' => {
-            if (ctrl and shift) {
-                closeActivePane(
-                    a,
-                );
-                afterEdit(a, hwnd);
-            } else if (ctrl) {
-                if (a.workspace.editor.dirty) {
-                    a.overlay.pending_close = true;
-                    openOverlay(a, .confirm);
-                } else {
-                    closeBuffer(a, hwnd);
-                }
-            } else handled = false;
-        },
-        w.VK_PRIOR => {
-            if (ctrl) {
-                activateBuffer(a, (a.workspace.active + a.workspace.buffers.items.len - 1) % a.workspace.buffers.items.len);
-                afterEdit(a, hwnd);
-            } else {
-                // focus: PageUp moves the cursor up a page while the
-                // viewport glides after it (same relative row), so the
-                // cursor-chasing tween scrolls instead of yanking back.
-                const rows = visibleRows(
-                    a,
-                );
-                const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-                const nl = lc0.line -| rows;
-                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
-                if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
-                scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
-                invalidate(a, hwnd);
-            }
-        },
-        w.VK_NEXT => {
-            if (ctrl) {
-                activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
-                afterEdit(a, hwnd);
-            } else {
-                // focus: PageDown moves the cursor down a page while
-                // the viewport glides after it (same relative row).
-                const rows = visibleRows(
-                    a,
-                );
-                const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-                const nl = @min(lc0.line + rows, a.workspace.buffer.lineCount() - 1);
-                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
-                if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
-                scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
-                invalidate(a, hwnd);
-            }
-        },
-        w.VK_TAB => {
-            if (ctrl) {
-                activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
-                afterEdit(a, hwnd);
-            } else handled = false;
-        },
-        w.VK_F3 => {
-            findNextMatch(
-                a,
-            );
-        },
-        w.VK_ESCAPE => {
-            if (a.workspace.editor.cursorCount() > 1) {
-                a.workspace.editor.clearExtraCursors();
-                invalidate(a, hwnd);
-            }
-        },
-        w.VK_LEFT => {
-            if (ctrl and alt and shift) {
-                activatePane(a, a.layout.active_pane -| 1);
-            } else if (ctrl and alt) {
-                splitPane(a, false);
-            } else a.workspace.editor.moveLeft(shift);
-        },
-        w.VK_RIGHT => {
-            if (ctrl and alt and shift) {
-                activatePane(a, @min(a.layout.active_pane + 1, paneCount(
-                    a,
-                ) - 1));
-            } else if (ctrl and alt) {
-                splitPane(a, false);
-            } else a.workspace.editor.moveRight(shift);
-        },
-        w.VK_UP => {
-            if (ctrl and alt and shift) {
-                activatePane(a, a.layout.active_pane -| 2);
-            } else if (ctrl and alt) {
-                splitPane(a, true);
-            } else if (ctrl and shift) {
-                a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
-            } else a.workspace.editor.moveUp(shift);
-        },
-        w.VK_DOWN => {
-            if (ctrl and alt and shift) {
-                activatePane(a, @min(a.layout.active_pane + 2, paneCount(
-                    a,
-                ) - 1));
-            } else if (ctrl and alt) {
-                splitPane(a, true);
-            } else if (ctrl and shift) {
-                a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
-            } else a.workspace.editor.moveDown(shift);
-        },
-        w.VK_F5 => runBuild(a, hwnd),
-        // NOTE: there used to be a VK_F8 branch here toggling the build
-        // panel. It was dead code: keymap.zig maps F8 to
-        // go_to_next_build_error and consumes the key first, so this
-        // branch was unreachable (proved by tools/_f8_probe.ps1: pressing
-        // F8 never hides the panel). focus's default config binds
-        // Ctrl-B = toggle_build_panel, F8 = next error, Shift-F8 = prev,
-        // which is what the keymap already implements - so the branch is
-        // deleted rather than kept as a second, contradictory binding.
-        w.VK_F4 => gotoBuildError(a, hwnd, !shift),
-        'Z' => {
-            if (ctrl) a.workspace.editor.undo() catch {} else handled = false;
-        },
-        'Y' => {
-            if (ctrl) a.workspace.editor.redo() catch {} else handled = false;
-        },
-        else => handled = false,
-    }
-    if (handled) afterEdit(a, hwnd);
-    return handled;
-}
-
-/// WM_SYSKEYDOWN fall-through (Alt+X palette, Alt+D duplicate lines, Alt+I
-/// cursors, Alt+Z wrap, Alt+Up/Down move lines). Returns false when the key
-/// still belongs to DefWindowProc.
-fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    const vk = ev.vk;
-    if (ev.mods.alt and a.overlay.kind == .none) {
-        switch (vk) {
-            'X' => {
-                a.palette.open(.commands);
-                return true;
-            },
-            'D' => {
-                a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
-                afterEdit(a, hwnd);
-                return true;
-            },
-            'I' => {
-                if (ev.mods.shift) {
-                    a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer);
-                    invalidate(a, hwnd);
-                    return true;
-                }
-            },
-            'Z' => {
-                a.layout.line_wrap = !a.layout.line_wrap;
-                a.painter.strip_salt +%= 0x9E3779B97F4A7C15; // wrap layout changed: new strip keys
-                clampScroll(
-                    a,
-                );
-                invalidate(a, hwnd);
-                return true;
-            },
-            w.VK_UP => {
-                a.workspace.editor.moveLines(a.workspace.buffer, true) catch {};
-                afterEdit(a, hwnd);
-                return true;
-            },
-            w.VK_DOWN => {
-                a.workspace.editor.moveLines(a.workspace.buffer, false) catch {};
-                afterEdit(a, hwnd);
-                return true;
-            },
-            else => {},
-        }
-    }
-    return false;
-}
-
-/// WM_LBUTTONDBLCLK: select the word under the pointer.
-fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    a.window.last_input_tick = platform.nowTicks();
-    const x = ev.x;
-    const y = ev.y;
-    const ht = hitTest(a, x, y);
-    const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-    // expand to the [A-Za-z0-9_]* run around the click
-    const isWord = struct {
-        fn f(ch: u8) bool {
-            return std.ascii.isAlphanumeric(ch) or ch == '_';
-        }
-    }.f;
-    var s = pos;
-    while (s > 0 and isWord(a.workspace.buffer.prevCharSlice(s))) s = a.workspace.buffer.prevChar(s);
-    var e = pos;
-    while (e < a.workspace.buffer.len and isWord(a.workspace.buffer.atByte(e))) e = a.workspace.buffer.nextChar(e);
-    if (e > s) {
-        a.workspace.editor.clearExtraCursors();
-        a.workspace.editor.anchor = s;
-        a.workspace.editor.cursor = e;
-        invalidate(a, hwnd);
-    }
-    return true;
-}
-
-/// WM_LBUTTONDOWN: activate the clicked pane, grab the scrollbar thumb or
-/// start a text selection drag.
-fn mouseDown(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    a.window.last_input_tick = platform.nowTicks();
-    const x = ev.x;
-    const y = ev.y;
-    // activate the pane that was clicked
-    const pr = paneRect(a, paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y))));
-    _ = pr;
-    const clicked = paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y)));
-    if (clicked != a.layout.active_pane) {
-        activatePane(a, clicked);
-        updateTitle(a, hwnd);
-    }
-    if (inScrollbar(a, x, y)) {
-        a.viewport.sb_dragging = true;
-        _ = platform.setCapture(hwnd);
-        // focus: grab the thumb where it was clicked; clicking the
-        // track outside the thumb jumps (thumb centered at cursor).
-        // Both fy2 and sc2.ty are ABSOLUTE client-space y.
-        const fr = paneRect(a, a.layout.active_pane);
-        const fy2 = @as(f32, @floatFromInt(y));
-        const content_h2 = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(
-            a,
-        );
-        if (content_h2 > fr.h and fr.h > 0) {
-            const sc2 = sbThumbGeom(a, fr.y, fr.h, a.workspace.editor.viewport.scroll_px);
-            if (fy2 >= sc2.ty and fy2 <= sc2.ty + sc2.th) {
-                a.viewport.sb_grab_off = fy2 - sc2.ty;
-            } else {
-                a.viewport.sb_grab_off = 0;
-            }
-        } else {
-            a.viewport.sb_grab_off = 0;
-        }
-        scrollFromTrackY(a, y);
-        invalidate(a, hwnd);
-        return true;
-    }
-    a.window.mouse_dragging = true;
-    _ = platform.setCapture(hwnd);
-    const ht = hitTest(a, x, y);
-    a.workspace.editor.clearExtraCursors();
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
-    invalidate(a, hwnd);
-    return true;
-}
-
-/// WM_LBUTTONUP: end the drag and release the capture.
-fn mouseUp(a: *App, _: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    a.window.mouse_dragging = false;
-    a.viewport.sb_dragging = false;
-    _ = platform.releaseCapture();
-    invalidate(a, hwnd);
-    return true;
-}
-
-/// WM_MOUSEMOVE: arm the leave tracking, drag the scrollbar or the selection,
-/// and drive the scrollbar hover/fade repaint.
-fn mouseMove(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    if (!a.window.tracking_mouse) {
-        var tme = w.TRACKMOUSEEVENT{
-            .cbSize = @sizeOf(w.TRACKMOUSEEVENT),
-            .dwFlags = w.TME_LEAVE,
-            .hwndTrack = hwnd,
-            .dwHoverTime = 0,
-        };
-        if (platform.trackMouseEvent(&tme) != 0) a.window.tracking_mouse = true;
-    }
-    if (a.viewport.sb_dragging) {
-        const sy = ev.y;
-        scrollFromTrackY(a, sy);
-        invalidateScroll(a, hwnd);
-        return true;
-    }
-    {
-        // scrollbar hover (focus scrollbar_hover thumb color)
-        const mx = ev.x;
-        const my = ev.y;
-        const hot = inScrollbar(a, mx, my);
-        if (hot != a.viewport.sb_hot) {
-            a.viewport.sb_hot = hot;
-            invalidate(a, hwnd);
-        }
-        // focus's fade-in is driven by its continuous frame loop; in
-        // this event-driven loop the mouse move itself must request
-        // the repaint while the proximity opacity is changing.
-        const pt = sbProximityT(
-            a,
-        );
-        if (@abs(pt - a.viewport.sb_prox_prev) > 0.01) {
-            a.viewport.sb_prox_prev = pt;
-            invalidate(a, hwnd);
-        }
-    }
-    if (a.window.mouse_dragging) {
-        a.window.last_input_tick = platform.nowTicks();
-        const x = ev.x;
-        const y = ev.y;
-        const ht = hitTest(a, x, y);
-        a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-        ensureCursorVisible(
-            a,
-        );
-        clampScroll(
-            a,
-        );
-        invalidate(a, hwnd);
-    }
-    return true;
-}
-
-/// WM_MOUSEWHEEL: the wheel acts on the pane under the cursor (screen coords in
-/// the message); a whole notch starts the tween, finer deltas snap directly.
-fn wheelVertical(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    // Wheel delta is a SIGNED i16 in the high word; negative (scroll
-    // down) must not go through @intCast to i16 (overflow panic).
-    const delta = ev.wheel_delta;
-    if (ev.mods.shift) {
-        // Shift+wheel = horizontal scroll
-        a.workspace.editor.viewport.scroll_x -= @as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale;
-        if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-        invalidate(a, hwnd);
-        return true;
-    }
-    // focus: scroll_y.target -= wheel delta, 1:1 wheel units to px
-    // (WHEEL_SENSITIVITY = 1.0, not DPI-scaled). A plain notch is a
-    // multiple of WHEEL_DELTA (120) and starts the 0.1s tween;
-    // high-resolution wheels send small deltas in rapid succession
-    // and snap directly (mouse.smooth_scroll check in draw.jai).
-    const delta_px: f32 = @floatFromInt(delta);
-    // focus: the wheel acts on the pane UNDER THE CURSOR. The
-    // viewport is global (active-pane scoped), so target the hovered
-    // pane by activating it — without this, wheeling a newly split
-    // pane silently scrolls the active one and the hovered pane
-    // looks frozen until the next click.
-    {
-        var pt = w.POINT{ .x = ev.screen_x, .y = ev.screen_y };
-        _ = platform.screenToClient(hwnd, &pt);
-        const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
-        if (hovered != a.layout.active_pane) {
-            activatePane(a, hovered);
-            invalidate(a, hwnd); // full repaint: both panes' slots changed
-        }
-    }
-    if (@mod(delta, 120) == 0) {
-        startScrollTween(a, a.workspace.editor.viewport.scroll_px_target - delta_px);
-    } else {
-        a.workspace.editor.viewport.scroll_px_target = @min(@max(a.workspace.editor.viewport.scroll_px_target - delta_px, 0.0), maxScrollPx(
-            a,
-        ));
-        a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
-        a.workspace.editor.viewport.scroll_anim_active = false;
-        a.workspace.editor.viewport.scroll_line = @intFromFloat(@max(0.0, @floor(a.workspace.editor.viewport.scroll_px / lineHeight(
-            a,
-        ))));
-        noteScrollActivity(
-            a,
-        );
-    }
-    invalidateScroll(a, hwnd);
-    return true;
-}
-
-/// WM_MOUSEHWHEEL (tilt wheel): horizontal scroll.
-fn wheelHorizontal(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    const delta_h = ev.wheel_delta;
-    a.workspace.editor.viewport.scroll_x += @as(f32, @floatFromInt(delta_h)) * 1.5 * a.renderer.dpi_scale;
-    if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-    invalidate(a, hwnd);
-    return true;
-}
-
-/// WM_MOUSELEAVE: clear the scrollbar hover state.
-fn mouseLeave(a: *App, _: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
-    a.window.tracking_mouse = false;
-    if (a.viewport.sb_hot) {
-        a.viewport.sb_hot = false;
-        invalidate(a, hwnd);
-    }
-    return true;
 }
 
 // ---- file ops ----
@@ -1551,6 +769,21 @@ test "one input frame drives the key table, the overlay and the buffer" {
     try std.testing.expectEqual(@as(?io.Event, null), a.input.next());
     // wheel down (delta -8) twice: the sub-notch deltas accumulate (+16px)
     try std.testing.expectEqual(target_before + 16.0, a.workspace.editor.viewport.scroll_px_target);
+
+    // Frame 4: the chord prefix must reach the key table while the EDITORS
+    // widget is active (P4 regression: the legacy fall-through switch ran
+    // before the key table and turned Ctrl+Alt+X - the split chord - into a
+    // cut, which A6's split scenario caught as a 27055 px difference).
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('X'),
+        .vk = 'X',
+        .mods = .{ .ctrl = true, .alt = true },
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(keymap_mod.ChordPrefix.split, a.keymap.chord);
+    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor); // untouched: no cut
 }
 test "scroll frames match a clean repaint at fractional positions in both directions" {
     const alloc = std.testing.allocator;
@@ -2006,9 +1239,11 @@ test "overlay and palette input fields accept clipboard paste" {
 
     // the Y/N confirm prompt has no input field: paste is a no-op
     em.clipboardCopy(a, "Y");
+    a.confirm.show();
     openOverlay(a, .confirm);
     overlayPaste(a);
     try std.testing.expectEqual(@as(usize, 0), a.overlay.len);
+    a.confirm.close(.cancel);
 
     // palette window input line (commands mode: no window/search, pure append)
     var p: palette.Palette = .{};
@@ -2330,13 +1565,13 @@ test "click column mapping accounts for the pane origin" {
 
     // click at the very start of the right pane's text -> col 0
     {
-        const ht = hitTest(a, @intFromFloat(r.x + gutter + pad + 1.0), @intFromFloat(r.y + 4.0));
+        const ht = widgets.editors.hitTest(a, @intFromFloat(r.x + gutter + pad + 1.0), @intFromFloat(r.y + 4.0));
         try std.testing.expectEqual(@as(usize, 0), ht.line);
         try std.testing.expect(ht.col <= 1);
     }
     // click ~3 chars in -> col around 3 (never end-of-line)
     {
-        const ht = hitTest(a, @intFromFloat(r.x + gutter + pad + app_local.viewport.char_advance * 3.0 + 2.0), @intFromFloat(r.y + 4.0));
+        const ht = widgets.editors.hitTest(a, @intFromFloat(r.x + gutter + pad + app_local.viewport.char_advance * 3.0 + 2.0), @intFromFloat(r.y + 4.0));
         try std.testing.expect(ht.col >= 2 and ht.col <= 4);
     }
     // sanity: the same click x WITHOUT the pane offset (left pane semantics)

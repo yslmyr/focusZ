@@ -750,15 +750,16 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .open_directory, .pop_directory => {}, // handled inside the palette itself
         .toggle_case_sensitive, .toggle_whole_word, .toggle_regex_search => {
-            // These act on the open search dialog (focus); forward the
-            // corresponding Alt-hotkey to the palette window.
+            // These act on the open search dialog (focus). P4: a DIRECT call
+            // instead of posting a synthetic WM_SYSKEYDOWN back into our own
+            // message loop - same thread, same state, one hop fewer (and the
+            // palette's own key table no longer needs a forwarding path).
             if (a.palette.visible and a.palette.mode == .search) {
-                const key: w.WPARAM = switch (action) {
-                    .toggle_case_sensitive => 'C',
-                    .toggle_whole_word => 'W',
-                    else => 'R',
-                };
-                platform.postRaw(a.palette.hwnd, w.WM_SYSKEYDOWN, key, @as(isize, 1) << 29);
+                a.palette.toggleSearchOption(switch (action) {
+                    .toggle_case_sensitive => .case_sensitive,
+                    .toggle_whole_word => .whole_word,
+                    else => .regex,
+                });
             }
         },
     }

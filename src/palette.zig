@@ -16,6 +16,9 @@ const render = @import("render.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const app_mod = @import("app.zig");
+const input_mod = @import("input/input.zig");
+const keymap_mod = @import("input/keymap.zig");
+const commands_mod = @import("commands.zig");
 
 const App = app_mod.App;
 
@@ -34,6 +37,15 @@ pub const Palette = struct {
     /// messages; this combiner reassembles them so palette input handles the
     /// full range like the main editor does instead of dropping both halves.
     char_combiner: wchar.SurrogateCombiner = .{},
+
+    /// P4: the palette's own frame table + key table. Its window is a separate
+    /// OS window, so its messages never share the main window's frame; the proc
+    /// collects them here and drains them immediately (message == frame for
+    /// this window). The key table is the palette SCOPE default table
+    /// (Esc/Enter/Backspace/Up/Down/PgUp/PgDn/Tab + Alt-C/W/R); character input
+    /// and Ctrl+V stay hand-handled below, exactly as before.
+    input: input_mod.Input = .{},
+    keymap: keymap_mod.Keymap = .{},
 
     /// Own GDI+ renderer. The palette paints into its own 32bpp DIB and hands it
     /// to UpdateLayeredWindow, which a D2D-backed renderer cannot do (it draws
@@ -137,8 +149,8 @@ pub const Palette = struct {
         const wc = w.WNDCLASSW{
             .style = w.CS_HREDRAW | w.CS_VREDRAW,
             .lpfnWndProc = paletteProc,
-            .hInstance = w.GetModuleHandleW(null),
-            .hCursor = w.LoadCursorW(null, @ptrFromInt(32512)),
+            .hInstance = platform.moduleHandle(),
+            .hCursor = platform.loadCursor(32512),
             .lpszClassName = @ptrCast(&class_buf),
             .hbrBackground = null,
             .hIcon = null,
@@ -146,12 +158,12 @@ pub const Palette = struct {
             .cbWndExtra = 0,
             .lpszMenuName = null,
         };
-        if (w.RegisterClassW(&wc) == 0) {
-            const err = w.GetLastError();
+        if (platform.registerClass(&wc) == 0) {
+            const err = platform.lastError();
             if (err != 1410) return error.Win32Failed;
         }
 
-        self.hwnd = w.CreateWindowExW(
+        self.hwnd = platform.createWindowEx(
             // layered: per-pixel-alpha compositing (UpdateLayeredWindow) lets the
             // palette float on a soft drop shadow above the editor; toolwindow
             // keeps it off the taskbar while staying focusable
@@ -165,7 +177,7 @@ pub const Palette = struct {
             400,
             self.owner,
             null,
-            w.GetModuleHandleW(null),
+            platform.moduleHandle(),
             self, // lpParam: wndProc stores it as GWLP_USERDATA
         ) orelse return error.Win32Failed;
     }
@@ -211,12 +223,12 @@ pub const Palette = struct {
         // the window frame also carries the shadow margin around the content
         const mrg: i32 = @intFromFloat(shadow_margin * scale);
 
-        _ = w.ShowWindow(self.hwnd, w.SW_SHOWNOACTIVATE);
+        platform.showWindowRaw(self.hwnd, w.SW_SHOWNOACTIVATE);
         _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x - mrg, y - mrg, width + 2 * mrg, height + 2 * mrg, w.SWP_SHOWWINDOW);
         _ = platform.setFocus(self.hwnd);
         self.visible = true;
-        _ = w.InvalidateRect(self.hwnd, null, 1);
-        _ = w.UpdateWindow(self.hwnd);
+        platform.invalidateRect(self.hwnd);
+        platform.updateWindowRaw(self.hwnd);
         if (m == .themes) self.previewSelected();
     }
 
@@ -230,7 +242,7 @@ pub const Palette = struct {
 
     pub fn close(self: *Palette, focus_owner: bool) void {
         self.visible = false;
-        if (self.hwnd != null) _ = w.ShowWindow(self.hwnd, w.SW_HIDE);
+        if (self.hwnd != null) platform.showWindowRaw(self.hwnd, w.SW_HIDE);
         // Leaving the theme list without committing (Esc / focus loss) must put
         // the pre-open theme back; self.commit() sets self.theme_committing first.
         if (self.mode == .themes and !self.theme_committing) {
@@ -243,7 +255,7 @@ pub const Palette = struct {
         // whenever it ended up nowhere, and on explicit closes also re-assert
         // window activation (the hide may have moved it elsewhere).
         if (self.owner != null) {
-            const focus_now = w.GetFocus();
+            const focus_now = platform.getFocus();
             if (focus_owner or focus_now == null or focus_now == self.hwnd) {
                 _ = platform.setForegroundWindow(self.owner);
                 _ = platform.setFocus(self.owner);
@@ -384,7 +396,7 @@ pub const Palette = struct {
             cb(self.app, self.text_buf[0..self.text_len], self.effectiveCaseSensitive(), self.whole_word, self.regex_search, &self.results, &self.total_matches)
         else
             0;
-        if (self.hwnd != null) _ = w.InvalidateRect(self.hwnd, null, 1);
+        if (self.hwnd != null) platform.invalidateRect(self.hwnd);
     }
 
     fn commit(self: *Palette) void {
@@ -479,7 +491,7 @@ pub const Palette = struct {
         if (self.mode == .search) {
             self.rerunSearch(); // live
         } else {
-            if (self.hwnd != null) _ = w.InvalidateRect(self.hwnd, null, 1);
+            if (self.hwnd != null) platform.invalidateRect(self.hwnd);
             if (self.mode == .themes) self.previewSelected();
         }
     }
@@ -491,6 +503,86 @@ pub const Palette = struct {
         const count = self.matchCount();
         const max_scroll = if (count > list_cap) count - list_cap else 0;
         if (self.scroll > max_scroll) self.scroll = max_scroll;
+    }
+
+    /// Drain this window's frame table through the palette key table. Returns
+    /// true when something was consumed (the Alt fall-through needs to know).
+    fn drainInput(self: *Palette) bool {
+        var consumed = false;
+        while (self.input.next()) |ev| {
+            // Ctrl+V and character input are deliberately NOT in the table:
+            // the palette owns typing (focus's search dialog does the same).
+            if (ev.kind == .keyboard and ev.pressed and ev.mods.ctrl and ev.key == input_mod.KeyCode.fromAscii('V')) {
+                self.paste();
+                consumed = true;
+                continue;
+            }
+            const d = self.keymap.mapEventToAction(.palette, ev);
+            const action = d.action orelse continue;
+            if (self.applyAction(action)) consumed = true;
+        }
+        return consumed;
+    }
+
+    /// Palette meaning of a mapped action (the table is the SCOPE default
+    /// table: Esc/Enter/Backspace/Up/Down/PgUp/PgDn/Tab + Alt-C/W/R).
+    fn applyAction(self: *Palette, action: commands_mod.CommandId) bool {
+        switch (action) {
+            .escape => self.close(true),
+            .open_entry => self.commit(),
+            .delete_left_char => {
+                self.backspace();
+                if (self.mode != .search) self.invalidate();
+            },
+            .move_up => self.moveSelect(-1, true),
+            .move_down => self.moveSelect(1, true),
+            .move_up_one_page => self.moveSelect(-@as(i32, list_cap), false),
+            .move_down_one_page => self.moveSelect(@as(i32, list_cap), false),
+            .toggle_case_sensitive => {
+                if (self.mode != .search) return false;
+                // first press flips the current behavior, then toggles
+                self.case_override = !self.effectiveCaseSensitive();
+                self.rerunSearch();
+            },
+            .toggle_whole_word => {
+                if (self.mode != .search) return false;
+                self.whole_word = !self.whole_word;
+                self.rerunSearch();
+            },
+            .toggle_regex_search => {
+                if (self.mode != .search) return false;
+                self.regex_search = !self.regex_search;
+                self.rerunSearch();
+            },
+            // Tab has no palette meaning today (focus keeps it for the dialog
+            // focus order); everything else is handled elsewhere.
+            else => return false,
+        }
+        return true;
+    }
+
+    fn invalidate(self: *Palette) void {
+        if (self.hwnd != null) platform.invalidateRect(self.hwnd);
+    }
+
+    /// The search-option toggles as a direct call (P4): the main window used to
+    /// post a synthetic WM_SYSKEYDOWN to this window, which re-entered the
+    /// message loop for what is a plain state change on the same thread.
+    pub fn toggleSearchOption(self: *Palette, which: enum { case_sensitive, whole_word, regex }) void {
+        switch (which) {
+            .case_sensitive => {
+                self.case_override = !self.effectiveCaseSensitive();
+                self.rerunSearch();
+            },
+            .whole_word => {
+                self.whole_word = !self.whole_word;
+                self.rerunSearch();
+            },
+            .regex => {
+                self.regex_search = !self.regex_search;
+                self.rerunSearch();
+            },
+        }
     }
 
     fn moveSelect(self: *Palette, delta: i32, wrap: bool) void {
@@ -506,8 +598,14 @@ pub const Palette = struct {
         }
         self.select_idx = @intCast(idx);
         self.clampScroll();
-        if (self.hwnd != null) _ = w.InvalidateRect(self.hwnd, null, 1);
+        if (self.hwnd != null) platform.invalidateRect(self.hwnd);
         if (self.mode == .themes) self.previewSelected(); // live theme preview
+    }
+
+    /// Client size in pixels (the popup draws in its own client space).
+    fn clientSize(self: *Palette) ?struct { w: i32, h: i32 } {
+        const r = platform.clientRectPx(self.hwnd) orelse return null;
+        return .{ .w = r.right - r.left, .h = r.bottom - r.top };
     }
 
     /// Row index under client point (x, y), or null outside the list area.
@@ -515,8 +613,8 @@ pub const Palette = struct {
     /// content panel; the list starts below the input row.
     fn rowAt(self: *Palette, x: i32, y: i32) ?usize {
         if (self.hwnd == null) return null;
-        var rect: w.RECT = undefined;
-        _ = w.GetClientRect(self.hwnd, &rect);
+        const size = self.clientSize() orelse return null;
+        const rect = struct { right: i32 }{ .right = size.w };
         const scale = self.renderer.dpi_scale;
         const inset = self.contentInset();
         const row_h = self.rowHeight();
@@ -550,7 +648,7 @@ pub const Palette = struct {
         const new_hover = self.rowAt(self.last_mouse_x, self.last_mouse_y);
         if (new_hover != self.hover_idx) {
             self.hover_idx = new_hover;
-            if (self.hwnd != null) _ = w.InvalidateRect(self.hwnd, null, 1);
+            if (self.hwnd != null) platform.invalidateRect(self.hwnd);
         }
     }
 
@@ -565,7 +663,7 @@ pub const Palette = struct {
             self.scroll += @intCast(-notches); // wheel down
         }
         if (self.scroll > max_scroll) self.scroll = max_scroll;
-        if (self.hwnd != null) _ = w.InvalidateRect(self.hwnd, null, 1);
+        if (self.hwnd != null) platform.invalidateRect(self.hwnd);
     }
 
     /// Winapi trampoline: recover the Palette from GWLP_USERDATA (stored during
@@ -574,10 +672,10 @@ pub const Palette = struct {
     fn paletteProc(h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(.winapi) w.LRESULT {
         if (msg == w.WM_NCCREATE) {
             const cs: *const w.CREATESTRUCTW = @ptrFromInt(@as(usize, @intCast(lparam)));
-            _ = w.SetWindowLongPtrW(h, w.GWLP_USERDATA, @intCast(@intFromPtr(cs.lpCreateParams)));
+            platform.setWindowLongPtr(h, w.GWLP_USERDATA, @intCast(@intFromPtr(cs.lpCreateParams)));
         }
-        const raw = w.GetWindowLongPtrW(h, w.GWLP_USERDATA);
-        if (raw == 0) return w.DefWindowProcW(h, msg, wparam, lparam);
+        const raw = platform.getWindowLongPtr(h, w.GWLP_USERDATA);
+        if (raw == 0) return platform.defaultProc(h, msg, wparam, lparam);
         const self: *Palette = @ptrFromInt(@as(usize, @intCast(raw)));
         return self.proc(h, msg, wparam, lparam);
     }
@@ -618,7 +716,7 @@ pub const Palette = struct {
                         if (self.mode == .themes) self.previewSelected();
                     }
                     _ = platform.setCapture(h);
-                    if (self.hwnd != null) _ = w.InvalidateRect(h, null, 1);
+                    if (self.hwnd != null) platform.invalidateRect(h);
                 }
                 return 0;
             },
@@ -637,7 +735,7 @@ pub const Palette = struct {
                             return 0;
                         }
                     }
-                    if (self.hwnd != null) _ = w.InvalidateRect(h, null, 1);
+                    if (self.hwnd != null) platform.invalidateRect(h);
                 }
                 return 0;
             },
@@ -645,7 +743,7 @@ pub const Palette = struct {
                 self.tracking_leave = false; // re-arm on the next move inside
                 if (self.hover_idx != null) {
                     self.hover_idx = null;
-                    if (self.hwnd != null) _ = w.InvalidateRect(h, null, 1);
+                    if (self.hwnd != null) platform.invalidateRect(h);
                 }
                 return 0;
             },
@@ -663,104 +761,50 @@ pub const Palette = struct {
                         if (self.mode == .search) {
                             self.rerunSearch(); // live
                         } else {
-                            _ = w.InvalidateRect(h, null, 1);
+                            platform.invalidateRect(h);
                             if (self.mode == .themes) self.previewSelected();
                         }
                     }
                 }
                 return 0;
             },
-            w.WM_SYSKEYDOWN => {
-                // Alt-combos arrive as system keys (focus: Alt-C / Alt-W toggles).
-                const vk: u32 = @intCast(wparam);
-                const alt = (lparam & (1 << 29)) != 0;
-                if (alt and self.mode == .search) {
-                    switch (vk) {
-                        'C' => {
-                            // first press flips the current behavior, then toggles
-                            self.case_override = !self.effectiveCaseSensitive();
-                            self.rerunSearch();
-                            return 0;
-                        },
-                        'W' => {
-                            self.whole_word = !self.whole_word;
-                            self.rerunSearch();
-                            return 0;
-                        },
-                        'R' => {
-                            self.regex_search = !self.regex_search;
-                            self.rerunSearch();
-                            return 0;
-                        },
-                        else => {},
-                    }
-                }
-                return w.DefWindowProcW(h, msg, wparam, lparam);
-            },
-            w.WM_KEYDOWN => {
-                const vk: u32 = @intCast(wparam);
-                switch (vk) {
-                    w.VK_ESCAPE => self.close(true),
-                    w.VK_RETURN => self.commit(),
-                    w.VK_BACK => {
-                        self.backspace();
-                        if (self.mode != .search) _ = w.InvalidateRect(h, null, 1);
-                    },
-                    w.VK_UP => self.moveSelect(-1, true),
-                    w.VK_DOWN => self.moveSelect(1, true),
-                    w.VK_PRIOR => self.moveSelect(-@as(i32, list_cap), false), // PageUp
-                    w.VK_NEXT => self.moveSelect(@as(i32, list_cap), false), // PageDown
-                    'V' => {
-                        // Paste into the input line; without this the key
-                        // fell into the empty else and did nothing.
-                        if (platform.getKeyState(w.VK_CONTROL) < 0) self.paste();
-                    },
-                    else => {},
-                }
+
+            w.WM_KEYDOWN, w.WM_SYSKEYDOWN => {
+                // P4: keys go through the event layer's palette scope table
+                // (input.collect -> mapEventToAction(.palette) -> apply).
+                // Character input (WM_CHAR) and Ctrl+V stay hand-handled; an
+                // unconsumed Alt combination still reaches DefWindowProc.
+                self.input.beginFrame();
+                self.input.collect(msg, wparam, lparam);
+                const consumed = self.drainInput();
+                if (msg == w.WM_SYSKEYDOWN and !consumed) return platform.defaultProc(h, msg, wparam, lparam);
                 return 0;
             },
             w.WM_PAINT => {
-                var ps: w.PAINTSTRUCT = undefined;
-                const hdc = w.BeginPaint(h, &ps);
-                defer _ = w.EndPaint(h, &ps);
-                self.paint(hdc);
+                var ps = platform.beginPaintRaw(h);
+                defer platform.endPaintRaw(h, &ps);
+                self.paint(ps.hdc);
                 return 0;
             },
             else => {},
         }
-        return w.DefWindowProcW(h, msg, wparam, lparam);
+        return platform.defaultProc(h, msg, wparam, lparam);
     }
 
     fn paint(self: *Palette, hdc: w.HDC) void {
-        var rect: w.RECT = undefined;
-        _ = w.GetClientRect(self.hwnd, &rect);
-        const wpx: i32 = rect.right - rect.left;
-        const hpx: i32 = rect.bottom - rect.top;
+        const size = self.clientSize() orelse return;
+        const wpx: i32 = size.w;
+        const hpx: i32 = size.h;
         if (wpx <= 0 or hpx <= 0) return;
 
         // 32bpp top-down DIB: the surface UpdateLayeredWindow composites with
         // per-pixel alpha — the shadow margin stays transparent, the content
-        // panel is opaque.
-        var bmi: w.BITMAPINFO = std.mem.zeroes(w.BITMAPINFO);
-        bmi.bmiHeader.biSize = @sizeOf(w.BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = wpx;
-        bmi.bmiHeader.biHeight = -hpx; // top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = w.BI_RGB;
-        var bits: ?*anyopaque = null;
-        const bmp = w.CreateDIBSection(hdc, &bmi, w.DIB_RGB_COLORS, &bits, null, 0);
-        if (bmp == null or bits == null) return;
-        defer _ = w.DeleteObject(bmp);
-        const mem = w.CreateCompatibleDC(hdc);
-        if (mem == null) return;
-        defer _ = w.DeleteDC(mem);
-        const old = w.SelectObject(mem, bmp);
-        defer _ = w.SelectObject(mem, old);
-        const px: [*]u32 = @ptrCast(@alignCast(bits.?));
-        @memset(px[0..@intCast(wpx * hpx)], 0); // fully transparent start
+        // panel is opaque. The platform owns the GDI objects and the
+        // premultiplied blit (same surface as the notify popup).
+        var surf = platform.LayeredSurface.create(self.hwnd, hdc, wpx, hpx) orelse return;
+        defer surf.destroy();
 
-        self.renderer.createForHdc(mem) catch return;
+        self.renderer.createForHdc(surf.mem) catch return;
         const scale = self.renderer.dpi_scale;
         const lh = self.renderer.line_height;
         const row_h = self.rowHeight();
@@ -913,30 +957,13 @@ pub const Palette = struct {
 
         self.renderer.popTranslate();
 
-        // Premultiplied ARGB is what UpdateLayeredWindow expects. GDI+ leaves
-        // opaque pixels (alpha 255) alone under this pass, and the shadow bands
-        // are black, so this only normalizes antialiased edge pixels.
-        for (px[0..@intCast(wpx * hpx)]) |*p| {
-            const a: u32 = p.* >> 24;
-            if (a == 0 or a == 255) continue;
-            const r = ((p.* >> 16) & 0xFF) * a / 255;
-            const g = ((p.* >> 8) & 0xFF) * a / 255;
-            const b = (p.* & 0xFF) * a / 255;
-            p.* = (a << 24) | (r << 16) | (g << 8) | b;
-        }
-        var blend = w.BLENDFUNCTION{
-            .BlendOp = w.AC_SRC_OVER,
-            .BlendFlags = 0,
-            .SourceConstantAlpha = 255,
-            .AlphaFormat = w.AC_SRC_ALPHA,
-        };
-        var pt_src = w.POINT{ .x = 0, .y = 0 };
-        var size = w.SIZE{ .cx = wpx, .cy = hpx };
-        _ = w.UpdateLayeredWindow(self.hwnd, null, null, &size, mem, &pt_src, 0, &blend, w.ULW_ALPHA);
-        // The shared self.renderer's Graphics was bound to our memory DC, which the
-        // deferred DeleteDC is about to destroy — release it now so it never
-        // dangles .
+        // The Graphics was bound to our memory DC, which the deferred
+        // surface teardown is about to destroy — release it now so it never
+        // dangles.
         self.renderer.releaseGraphics();
+        // Premultiplied ARGB + UpdateLayeredWindow (the platform helper also
+        // normalizes the antialiased edge pixels GDI+ leaves behind).
+        surf.present(255);
     }
 
     fn pathTail(p: []const u8) []const u8 {

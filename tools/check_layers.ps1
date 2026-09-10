@@ -10,8 +10,8 @@
     ARE the renderer backend's implementation detail (plan §4.4 keeps them there).
   Hard check C: files under src/{platform,input,widgets,render} must not import upward.
 
-  Whitelist: P1..P3 = palette.zig,notify.zig (their window code is migrated in P4);
-             it must be empty from the end of P4 on.
+  Whitelist: EMPTY from the end of P4 on - palette.zig and notify.zig now call the
+             platform layer like everything else, so nothing may hide behind it.
   Metrics:   per-file line counts, main.zig lines, whitelist hit counts (curve only).
 
   Usage:
@@ -22,7 +22,7 @@
 #>
 param(
   [switch]$Baseline,
-  [string]$Whitelist = 'palette.zig,notify.zig',
+  [string]$Whitelist = '',
   [string]$SrcDir = ''
 )
 $ErrorActionPreference = 'Continue'
