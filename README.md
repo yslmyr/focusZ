@@ -24,11 +24,19 @@ focus 的四层封装在本批次全部就位：**平台层 `src/platform/`**（
   clip 用 ALIASED、设备丢失连续 3 次失败回落 GDI+、增量滚动快速路径判定）全部保持；
   render.zig **2042 → 1471 行**（新增 text.zig 456 / strips.zig 227，用 `anytype` 接收 Renderer
   以避免 `src/render/**` 回指 render.zig 的 import 环）。
+- **P4 收尾：共享图元**（`a2f6fd4`）：`paint.zig` 补上 focus draw.jai 词汇的薄封装
+  `drawRect` / `drawRoundedRect` / `drawBorder` / `drawButton` / `drawTextInput` / `drawScrollbar`
+  （+ `drawText`），palette/notify 的形状与文字绘制改走它们——同形转发，像素一致；
+  palette 人工截图（`_reg.ps1 -Scenario palette`）与 A6 七场景复验通过。
 - **P5 像素测试迁移 + 分层判据归零**（本批次）：`main.zig` 的 14 个像素/后端测试整体迁到新建的
   `src/test_render.zig`（`build.zig` 的 `test-render` 根改指它；该文件回指 `main.zig`，
   输入帧测试仍在本套件内运行）；`tools/check_layers.ps1` 给 `src/test_render.zig` 加测试脚手架
   例外（可直接建离屏 DC 读像素），于是 **hard-A / hard-B / hard-C 首次全 0**，
   `check_layers.ps1`（严格模式）不再需要 `-Baseline` 就能 PASS。`main.zig` 1839 → 724 行。
+
+顺带（`12a7061`）：two-pane / split 像素用例固定 caret 闪烁相位——caret 走墙钟 5s 周期，
+相位边界落在两次比较帧之间时会误报一个 11x27（=297px）的 caret 单元差异；修复后两种后端
+各 20 次连续运行 0 失败。
 
 **验收（每阶段同一套命令）**：`zig build`；`zig build test` **68/68**；`zig build test-render`
 **71/71**（D2D）；`FOCUSZ_BACKEND=gdip zig build test-render` **69 pass + 2 skip**；
