@@ -260,4 +260,25 @@
 **边界（保持不动的既有不变量）**：不改 `visibleRows()` 的 padTop 口径、不改 `clampScroll` 的
 "只在真实尺寸变化时收紧"、失焦仍然只改绘制外观（`onKillFocus` 只清 IME 组合门闩）。
 
+**修法**（本提交）：
+1. `viewport.rowFromPx(a, px)` 成为**唯一的 px -> 行**换算；tween 的每一帧（含落点）都从**最终生效的 px**
+   取行 —— 落点先把 `scroll_px` 吸附到 target，再由它取 `scroll_line`（`floor(px/lh)` 与
+   `activePaneYOff` 用的是同一个 px，两者不可能再差一行）。`wheelVertical` 的细粒度滚轮路径改用同一函数。
+2. `widgets/mod.zig::update` 记住 `was_animating`：**落点那一 tick 照常 `invalidateScroll` + `UpdateWindow`**，
+   落点状态立刻上屏，不再依赖之后偶然发生的全量重绘。
+3. 失焦路径抽成具名函数 `main.zig::onKillFocus(a)`（只清 IME 组合门闩），供回归用例走**真实**失焦路径。
+
+**回归（本提交，均可无人值守跑）**：
+
+- `src/main.zig` 的 `the cursor-follow tween lands on the last row and a focus loss leaves it there`：
+  真实几何（1110 行 + 末行有字、lh=55.138466、dpi=2、rows=26）；断言 `scroll_line == max_scroll`、
+  `rowFromPx(scroll_px) == scroll_line`、末行行底在窗格内、caret 行 == `rows-1`，
+  以及 `onKillFocus` 前后 `scroll_line/scroll_px/scroll_px_target` 全不动。
+  **修复前**：`expected 1085, found 1084`。
+- `src/test_render.zig` 的 `a full repaint after a focus loss keeps the last line's pixels on screen`：
+  走真实 `onKillFocus` 后**全量重绘**，断言末行行带（x 跳过 caret、避开滚动条列）的 gutter ink 与文本 ink
+  都在、且两次重绘逐像素同值。实测 `gutter_ink=122 / text_ink=1369`；**修复前**：`gutter_ink=0`
+  （末行那一行连行号都没画）。
+
+
 

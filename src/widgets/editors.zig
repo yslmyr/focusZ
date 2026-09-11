@@ -744,9 +744,7 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
         ));
         a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
         a.workspace.editor.viewport.scroll_anim_active = false;
-        a.workspace.editor.viewport.scroll_line = @intFromFloat(@max(0.0, @floor(a.workspace.editor.viewport.scroll_px / lineHeight(
-            a,
-        ))));
+        a.workspace.editor.viewport.scroll_line = viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px);
         noteScrollActivity(
             a,
         );

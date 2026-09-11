@@ -20,6 +20,18 @@ Input.input_application_has_focus` 只改绘制外观）。失焦只是**触发�
 而落点那一 tick 因为 `scroll_anim_active` 已变 false 走了"滚动条保持期"分支**没有排帧**，屏幕就停在上一帧。
 于是**下一次全量重绘**（失焦/exposure 必然带来）才把真相画出来。诊断细节与命令见 FINDINGS #19。
 
+**修法**（两处，都在滚动模型内）：
+1. `viewport.rowFromPx(a, px)` 成为**唯一的 px -> 行**换算；tween 每帧（含落点）都从**最终生效的 px** 取行 ——
+   落点先吸附 `scroll_px = target`，再由它取 `scroll_line`（`floor(px/lh)` 与 `activePaneYOff` 从此同源）；
+   细粒度滚轮路径也改走同一函数。
+2. 帧泵记住 `was_animating`：**落点那一 tick 照常排帧**（`invalidateScroll` + `UpdateWindow`），
+   落点位置立刻上屏，不再依赖后面偶然发生的全量重绘。失焦路径同时抽成具名函数 `main.zig::onKillFocus`
+   （语义不变：只清 IME 组合门闩），供回归用例走真实路径。
+
+**红/绿**：`zig build test` 的 `the cursor-follow tween lands on the last row and a focus loss leaves it there`
+修复前红（`expected 1085, found 1084`）；`zig build test-render` 的
+`a full repaint after a focus loss keeps the last line's pixels on screen` 修复前红（`gutter_ink=0`）。
+
 
 ## 滚屏卡顿：交互帧等 vsync + 保持期空转重绘（用户第三轮复测，2026-09-10）
 

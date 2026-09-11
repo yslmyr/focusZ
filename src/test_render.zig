@@ -43,6 +43,9 @@ const splitPane = @import("editor_manager.zig").splitPane;
 const stripCrlf = @import("editor_manager.zig").stripCrlf;
 const updateTitle = @import("editor_manager.zig").updateTitle;
 const viewport = @import("viewport.zig");
+// The REAL focus-loss handler the window proc runs (main.zig WM_KILLFOCUS):
+// the regression test below drives it instead of a hand-rolled stand-in.
+const onKillFocus = @import("main.zig").onKillFocus;
 const paneRect = viewport.paneRect;
 const maxScrollPx = viewport.maxScrollPx;
 const syncScrollPx = viewport.syncScrollPx;
@@ -1718,4 +1721,109 @@ test "palette IME anchor sits on the palette's own input row" {
     try std.testing.expect(p.renderer.imeFontHeight() > 0);
     try std.testing.expect(p.renderer.imeFamily().len > 0);
     p.syncIme(); // no window in this test: must be a silent no-op
+}
+
+/// Glyph ink inside a client rect: bright pixels (the theme background is
+/// 0x0D0D0D and the row highlights are dark, text art is bright).
+fn brightInk(pixels: []const u32, wpx: usize, x0: usize, y0: usize, x1: usize, y1: usize) usize {
+    var n: usize = 0;
+    var y = y0;
+    while (y < y1 and y < pixels.len / wpx) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const p = pixels[y * wpx + x] & 0x00FFFFFF;
+            const sum = (p & 0xFF) + ((p >> 8) & 0xFF) + ((p >> 16) & 0xFF);
+            if (sum > 300) n += 1;
+        }
+    }
+    return n;
+}
+
+test "a full repaint after a focus loss keeps the last line's pixels on screen" {
+    // Pixel half of the user report (2026-09-10): with the caret on the last
+    // line of the file, the editor window losing the focus hid that last line -
+    // only the second-to-last stayed at the bottom. The focus loss never moved
+    // the viewport; it forced the next FULL repaint, which drew what the scroll
+    // tween's LANDING had left behind: scroll_line one row short of max_scroll
+    // while scroll_px sat exactly ON the max_scroll row boundary, so the paint
+    // covered rows [max_scroll-1, max_scroll+rows-2] and never drew the last
+    // line. State half, same geometry, without a renderer: main.zig
+    // "the cursor-follow tween lands on the last row and a focus loss leaves it
+    // there".
+    var fx: CaretFx = .{};
+    try fx.setup(("line of text\n" ** 1110) ++ "THE LAST LINE");
+    defer fx.teardown();
+    const a = &fx.app;
+    a.window.client_w = 700;
+    a.window.client_h = 1529;
+    a.renderer.line_height = 55.138466;
+    a.renderer.dpi_scale = 2.0;
+    // Borrow a stack slot for app.workspace.file_paths.items (afterEdit ->
+    // updateTitle reads items[active]).
+    var paths = [_]?[]u8{null};
+    const saved_paths = a.workspace.file_paths.items;
+    defer a.workspace.file_paths.items = saved_paths;
+    a.workspace.file_paths.items = paths[0..];
+    defer a.workspace.editor.viewport.scroll_anim_active = false;
+
+    const rows = visibleRows(a);
+    try std.testing.expectEqual(@as(usize, 26), rows);
+    const last_line = a.workspace.buffer.lineCount() - 1;
+    // Ctrl+End, exactly like the user: caret to the end, the cursor follow
+    // starts the 0.1s chase tween.
+    a.workspace.editor.cursor = a.workspace.buffer.len;
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    afterEdit(a, null);
+    a.workspace.editor.viewport.scroll_anim_t0 = qpcNow() -| (viewport.qpcFreqCached(a) / 4);
+    _ = updateScrollTween(a);
+
+    // The row of the last line, in client pixels, exactly as the paint places
+    // it (row index below the first visible row + the sub-row offset).
+    const r = paneRect(a, 0);
+    const row_off = last_line - a.workspace.editor.viewport.scroll_line;
+    const row_y = r.y + padTop(a) + @as(f32, @floatFromInt(row_off)) * lineHeight(a) + activePaneYOff(a);
+    const y0: usize = @intFromFloat(@ceil(row_y));
+    const y1: usize = @intFromFloat(@floor(@min(row_y + lineHeight(a) - 1.0, r.y + r.h - 1.0)));
+    a.window.last_input_tick = platform.nowTicks(); // caret visible (5s blink)
+    const before = try fx.paintAndRead();
+    defer std.testing.allocator.free(before);
+    const bw: usize = @intCast(a.renderer.backSize().w);
+    const x0: usize = @as(usize, @intFromFloat(viewport.textOriginX(a))) + 40; // past the caret block
+    const x1: usize = @min(bw - 60, x0 + 400); // and short of the scrollbar column
+    // Gutter band of the SAME row: the line number is drawn there for every row
+    // the paint covers and nothing else is (the caret block sits right of the
+    // gutter), so it is an exact witness of "this row was drawn at all".
+    const gx0: usize = 20;
+    const gx1: usize = @as(usize, @intFromFloat(gutterWidth(a))) - 8;
+    const ink_before = brightInk(before, bw, x0, y0, x1, y1);
+    const gut_before = brightInk(before, bw, gx0, y0, gx1, y1);
+    std.debug.print("last-line row {d} px y={d:.1}..{d:.1} (pane h={d:.1}) band x={d}..{d} text_ink={d} gutter_ink={d}\n", .{
+        last_line, row_y, row_y + lineHeight(a), r.h, x0, x1, ink_before, gut_before,
+    });
+    // 1) PIXEL: the last line is on screen (pre-fix: scroll_line was 1084, the
+    //    paint covered rows 1084..1109, so this row carried no line number and
+    //    no text at all).
+    try std.testing.expect(gut_before > 30); // the row exists (gutter number)
+    try std.testing.expect(ink_before > 200); // and so does the line's text
+    // 2) STATE: the landing sits ON max scroll and row and pixel agree.
+    try std.testing.expectEqual(a.workspace.buffer.lineCount() - rows, a.workspace.editor.viewport.scroll_line);
+    try std.testing.expectEqual(a.workspace.editor.viewport.scroll_line, viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px));
+    // 3) GEOMETRY: the last line's row ends INSIDE the pane (nothing is clipped
+    //    away at max scroll).
+    try std.testing.expect(row_y + lineHeight(a) <= r.y + r.h + 0.01);
+
+    // Losing the focus (the real handler), then the full repaint the exposure
+    // triggers: the row must still be there, unchanged.
+    onKillFocus(a);
+    a.window.last_input_tick = platform.nowTicks();
+    const after = try fx.paintAndRead();
+    defer std.testing.allocator.free(after);
+    const ink_after = brightInk(after, bw, x0, y0, x1, y1);
+    const gut_after = brightInk(after, bw, gx0, y0, gx1, y1);
+    try std.testing.expect(gut_after > 30);
+    try std.testing.expect(ink_after > 200);
+    // Byte-for-byte the same row: the focus loss moved NOTHING.
+    try std.testing.expectEqual(ink_before, ink_after);
+    try std.testing.expectEqual(gut_before, gut_after);
+    try std.testing.expectEqual(a.workspace.buffer.lineCount() - rows, a.workspace.editor.viewport.scroll_line);
 }

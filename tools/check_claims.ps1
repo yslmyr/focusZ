@@ -151,6 +151,22 @@ $fnd = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
 $fndOk = ($fnd -match 'ImmSetCandidateWindow') -and ($fnd -match '## 14\.')
 Check 'A10f FINDINGS #14 registers the IME fix (human check pending)' $fndOk 'FINDINGS #14 names the IMM calls'
 
+# ---- A11: the scroll tween lands consistently (last line stays visible) ---
+# User report 2026-09-10: with the caret on the last line of the file, the
+# window losing the focus hid that last line. Root cause: the tween's landing
+# derived scroll_line from the ROUNDED intermediate px and only then snapped px
+# to the target, so @round(max_scroll*lh) dropped below the f32 product and the
+# pair (scroll_line, scroll_px) ended one row apart - the paint covered rows
+# [max_scroll-1, max_scroll+rows-2] and never drew the last line, while the
+# stale pixels of the scroll fast path kept it on screen until the next FULL
+# repaint (which is exactly what a focus loss triggers).
+$vpFix = ($vpSrc -match 'pub fn rowFromPx') -and ($vpSrc -match 'vp\.scroll_line = rowFromPx\(a, vp\.scroll_px\);')
+Check 'A11a every applied px yields its row' $vpFix 'viewport.zig: rowFromPx + the tween landing derives scroll_line from the FINAL px'
+$landFix = ((ReadText (Join-Path $SrcDir 'widgets\mod.zig')) -match 'was_animating')
+Check 'A11b the tick that lands the tween still paints' $landFix 'widgets/mod.zig: was_animating keeps the landing frame from being skipped'
+$fnd19 = ($fnd -match '## 19\.') -and ($fnd -match 'rowFromPx')
+Check 'A11e FINDINGS #19 registers the last-line/focus defect' $fnd19 'FINDINGS #19 names the landing pair + rowFromPx'
+
 Write-Output ('== check_claims: ' + ($script:checks - $script:fail) + '/' + $script:checks + ' passed ==')
 if ($script:fail -gt 0) {
   Write-Output ('RESULT: FAIL (' + $script:fail + ' assertion(s))')

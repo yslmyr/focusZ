@@ -129,8 +129,15 @@ pub fn update(a: *App) void {
         platform.killTimer(.{ .handle = hwnd }, .frame_pump);
         return;
     }
+    // The tick that LANDS the tween must paint too. Once scroll_anim_active
+    // goes false the code below takes the "scrollbar hold" early return, so the
+    // final position never reached the screen: the window kept showing the last
+    // fractional frame until an unrelated full repaint (a focus loss, an
+    // exposure) drew the truth — the other half of the 2026-09-10 "last line
+    // disappears on blur" report.
+    const was_animating = a.workspace.editor.viewport.scroll_anim_active;
     _ = viewport.updateScrollTween(a);
-    if (a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging) {
+    if (a.workspace.editor.viewport.scroll_anim_active or was_animating or a.viewport.sb_dragging) {
         @import("../paint.zig").invalidateScroll(a, hwnd); // content moved: incremental
     } else if (viewport.sbPaintNeeded(a)) {
         @import("../paint.zig").invalidateScrollbar(a, hwnd); // just the fade walking

@@ -134,6 +134,21 @@ pub fn maxScrollPx(a: *App) f32 {
     );
 }
 
+/// First visible row of an APPLIED pixel scroll — the ONE px -> row
+/// conversion the whole editor shares (paint geometry, cursor follow,
+/// clamping, the wheel/wheel-tween writers). Every px writer must set
+/// scroll_line through it, or the pair (scroll_line, scroll_px) drifts apart:
+/// the rows are then drawn one row away from where the pixels say they are.
+/// That is exactly how the LAST line of a file ended up outside the drawn
+/// range at max scroll (user report 2026-09-10: "the last line disappears when
+/// the window loses focus" — the focus loss only forced the next full repaint,
+/// which drew the drifted pair honestly).
+pub fn rowFromPx(a: *App, px: f32) usize {
+    const lh = lineHeight(a);
+    if (lh <= 0) return 0;
+    return @intFromFloat(@max(0.0, @floor(px / lh)));
+}
+
 /// Snap the pixel scroll to app.workspace.editor.viewport.scroll_line and stop any tween. Runs from
 /// clampScroll(a, ), so every logic-driven scroll change (cursor follow, page
 /// up/down, scrollbar drag, buffer/pane switch) cancels the wheel tween.
@@ -197,13 +212,22 @@ pub fn updateScrollTween(a: *App) bool {
     // via an integer-pixel BitBlt shift; fractional interpolation would
     // force a full pane recompose on every tween frame.
     vp.scroll_px = @round(vp.scroll_anim_start + (vp.scroll_px_target - vp.scroll_anim_start) * t);
-    vp.scroll_line = @intFromFloat(@max(0.0, @floor(vp.scroll_px / lineHeight(
-        a,
-    ))));
     if (t >= 1.0) {
         a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
         a.workspace.editor.viewport.scroll_anim_active = false;
     }
+    // Derive the row from the px that is ACTUALLY applied — the landing frame
+    // included. Deriving it from the rounded intermediate value and only then
+    // snapping px to the target left the pair one row apart whenever the target
+    // is a row boundary: @round(rows*lineHeight) drops below the f32 product,
+    // floor(rounded/lh) says rows-1, while the applied px sits exactly ON the
+    // rows boundary (yoff == 0, no partial row peeking in). The paint then drew
+    // rows [scroll_line, scroll_line+rows-1] — one row short of the file end —
+    // so the last line was never drawn, the NEXT full repaint (the one a
+    // window losing focus triggers) removed the stale pixels the scroll fast
+    // path had left there, and the user saw the second-to-last line at the
+    // bottom (report 2026-09-10).
+    vp.scroll_line = rowFromPx(a, vp.scroll_px);
     return a.workspace.editor.viewport.scroll_anim_active;
 }
 
@@ -414,7 +438,22 @@ pub fn clampScroll(a: *App) void {
         a,
     );
     const max_scroll = a.workspace.buffer.lineCount() -| rows;
-    if (a.workspace.editor.viewport.scroll_line > max_scroll) a.workspace.editor.viewport.scroll_line = max_scroll;
+    if (a.workspace.editor.viewport.scroll_line > max_scroll) {
+        // FOCUSZ_TRACE witness: every scroll_line reduction names its cause.
+        // A window that merely LOSES FOCUS must never appear here (focus only
+        // changes how the editor is drawn).
+        render.trace("clamp scroll_line {d}->{d} rows={d} lines={d} client={d}x{d} pane_h={d:.1} lh={d:.2}", .{
+            a.workspace.editor.viewport.scroll_line,
+            max_scroll,
+            rows,
+            a.workspace.buffer.lineCount(),
+            a.window.client_w,
+            a.window.client_h,
+            paneRect(a, a.layout.active_pane).h,
+            a.renderer.line_height,
+        });
+        a.workspace.editor.viewport.scroll_line = max_scroll;
+    }
     // ALWAYS re-sync px: every logic scroll (drag, PgUp/Dn, cursor follow)
     // updates a.workspace.editor.viewport.scroll_line, and the thumb/content are drawn from a.workspace.editor.viewport.scroll_px.
     // The wheel tween is the only px writer that must NOT come through here,

@@ -206,6 +206,43 @@ const VK_OEM_COMMA: u32 = 0xBC;
 
 // ---- window proc ----
 
+/// Losing the focus: cancel the IME composition gate and NOTHING else. focus
+/// (draw.jai:915 editor_is_active := editor_id == active_editor_id &&
+/// Input.input_application_has_focus) only changes how the editor is DRAWN
+/// when the window is inactive - it never touches the viewport, the caret or
+/// the buffer. Kept as a named entry point so the regression test can run the
+/// REAL focus-loss path (main.zig "losing the focus leaves the viewport...").
+pub fn onKillFocus(a: *App) void {
+    a.window.ime_composing = false;
+}
+
+/// Viewport/focus diagnostics (FOCUSZ_TRACE, a no-op unless the variable is
+/// set). One line carries every input of visibleRows()/clampScroll, so a trace
+/// can answer "who moved the first visible row, and which metric moved it":
+/// the blur regression scenario (tools/_regctl.ps1 -Scenario blur) asserts
+/// that losing the focus leaves all of it untouched, exactly like focus, where
+/// a window losing focus only changes how the editor is DRAWN
+/// (draw.jai:915 editor_is_active := ... && Input.input_application_has_focus).
+fn traceViewport(a: *App, tag: []const u8) void {
+    const r = paneRect(a, a.layout.active_pane);
+    render.trace("viewport {s} scroll_line={d} scroll_px={d:.4} scroll_px_target={d:.4} yoff={d:.4} rows={d} lines={d} client={d}x{d} client_real={d}x{d} pane_y={d:.4} pane_h={d:.4} lh={d:.6}", .{
+        tag,
+        a.workspace.editor.viewport.scroll_line,
+        a.workspace.editor.viewport.scroll_px,
+        a.workspace.editor.viewport.scroll_px_target,
+        activePaneYOff(a),
+        visibleRows(a),
+        a.workspace.buffer.lineCount(),
+        a.window.client_w,
+        a.window.client_h,
+        platform.clientSize(.{ .handle = a.window.hwnd }).w,
+        platform.clientSize(.{ .handle = a.window.hwnd }).h,
+        r.y,
+        r.h,
+        a.renderer.line_height,
+    });
+}
+
 /// Platform window handle with no extra state (what the timer/paint helpers take).
 fn winOf(h: w.HWND) platform.Window {
     return .{ .handle = h };
@@ -329,7 +366,22 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // missed ENDCOMPOSITION from leaving the per-frame syncs switched on.
         // The message still reaches DefWindowProc (no interception).
         w.WM_KILLFOCUS => {
-            a.window.ime_composing = false;
+            onKillFocus(a);
+            render.trace("msg 0x{X} wp={d} lp={d}", .{ msg, wparam, lparam });
+            traceViewport(a, "killfocus");
+        },
+        // Gaining the focus is traced for symmetry: the regression scenario
+        // (tools/_regctl.ps1 -Scenario blur) compares the viewport state before
+        // and after the whole blur/activate round trip.
+        w.WM_SETFOCUS => {
+            render.trace("msg 0x{X} wp={d} lp={d}", .{ msg, wparam, lparam });
+            traceViewport(a, "setfocus");
+        },
+        // Every other message class that can move the viewport or re-layout the
+        // panes: the blur bug hunt needs to know whether Windows sent a WM_SIZE
+        // (or a DPI/frame change) while the window was losing the focus.
+        w.WM_ACTIVATE, w.WM_NCACTIVATE, w.WM_ACTIVATEAPP, w.WM_WINDOWPOSCHANGED, w.WM_DPICHANGED, w.WM_SHOWWINDOW, w.WM_MOVE => {
+            render.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
         },
         // ---- input messages (P2b-2) ----
         // Every input message becomes an Event in the frame table; the effects
@@ -891,4 +943,93 @@ test "a consumed chord does not eat the next typed character" {
     a.input.collect(@import("c.zig").w.WM_CHAR, 'c', 0);
     drainInputFrame(a);
     try std.testing.expectEqual(before + 1, a.workspace.buffer.len);
+}
+
+test "the cursor-follow tween lands on the last row and a focus loss leaves it there" {
+    // User report (2026-09-10): with the caret on the last line of the file,
+    // the editor window losing the focus hid that last line - only the
+    // second-to-last line stayed at the bottom. The focus loss itself never
+    // moved the viewport (focus only changes how the editor is DRAWN,
+    // draw.jai:915): it forced the next FULL repaint, and that repaint drew the
+    // truth. The truth was that the scroll tween's LANDING had left
+    // (scroll_line, scroll_px) one row apart:
+    //
+    //   @round(max_scroll * lineHeight) drops below the f32 product, so
+    //   floor(rounded / lineHeight) == max_scroll - 1, and only THEN was px
+    //   snapped to the target - which sits exactly ON the max_scroll row
+    //   boundary (activePaneYOff == 0, no partial row peeking in at the
+    //   bottom). The paint therefore covered rows
+    //   [max_scroll-1, max_scroll-1+rows-1] and never drew the last line; the
+    //   stale pixels the scroll fast path had left from the fractional tween
+    //   frames kept it "visible" until something repainted fully.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    // The geometry of the report: 200% DPI, real Consolas line height
+    // (55.138466px), 1529px client area -> 26 visible rows. The LAST line
+    // carries text, so a row that is not drawn is visible as missing pixels.
+    var buffer = try Buffer.init(alloc, ("line of text\n" ** 1110) ++ "THE LAST LINE");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 55.138466;
+    app_local.renderer.dpi_scale = 2.0;
+    app_local.window.client_w = 700;
+    app_local.window.client_h = 1529;
+    try app_local.workspace.file_paths.append(alloc, null); // updateTitle reads it
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+    defer app_local.workspace.editor.viewport.scroll_anim_active = false;
+
+    const rows = visibleRows(a);
+    try std.testing.expectEqual(@as(usize, 26), rows);
+    try std.testing.expectEqual(@as(usize, 1111), buffer.lineCount());
+
+    // Ctrl+End: caret to the very end, then the cursor follow
+    // (afterEdit -> clampScroll -> ensureCursorVisible -> scrollToLineTarget)
+    // retargets the 0.1s chase tween - the same path a wheel burst to the
+    // bottom ends in.
+    editor.cursor = buffer.len;
+    editor.anchor = editor.cursor;
+    afterEdit(a, null);
+    try std.testing.expect(app_local.workspace.editor.viewport.scroll_anim_active);
+    // Land the tween (0.1s of qpc time in the app; jump the tween clock here).
+    app_local.workspace.editor.viewport.scroll_anim_t0 = qpcNow() -| (qpcFreqCached(a) / 4);
+    _ = updateScrollTween(a);
+    try std.testing.expect(!app_local.workspace.editor.viewport.scroll_anim_active);
+
+    const vp = &app_local.workspace.editor.viewport;
+    // 1) The landing sits ON max scroll: the last line is the bottom row.
+    try std.testing.expectEqual(buffer.lineCount() - rows, vp.scroll_line);
+    // 2) ... and row and pixel agree (floor(px/lh) == scroll_line). Breaking
+    //    this is what silently dropped the last line: pre-fix the landing left
+    //    scroll_line == 1084 with px == 1085*lineHeight.
+    try std.testing.expectEqual(vp.scroll_line, viewport.rowFromPx(a, vp.scroll_px));
+    // 3) The paint window reaches the last line and its row ends INSIDE the
+    //    pane (the P0 invariant of "last line is fully visible at max scroll").
+    try std.testing.expect(vp.scroll_line + rows >= buffer.lineCount());
+    const r = paneRect(a, 0);
+    try std.testing.expect(padTop(a) + @as(f32, @floatFromInt(rows)) * lineHeight(a) <= r.h + 0.01);
+    // ... and the caret's row is one of the rows that fit.
+    const lc = buffer.byteToLineCol(editor.cursor);
+    try std.testing.expectEqual(@as(usize, rows - 1), @import("paint.zig").caretRowOffset(a, lc));
+
+    // Losing the focus runs the REAL handler the window proc calls.
+    const sl = vp.scroll_line;
+    const px = vp.scroll_px;
+    const target = vp.scroll_px_target;
+    onKillFocus(a);
+    try std.testing.expectEqual(sl, vp.scroll_line);
+    try std.testing.expectEqual(px, vp.scroll_px);
+    try std.testing.expectEqual(target, vp.scroll_px_target);
+    try std.testing.expect(!vp.scroll_anim_active);
+    try std.testing.expect(!a.window.ime_composing); // the one thing it does do
 }
