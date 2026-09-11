@@ -292,7 +292,14 @@ pub fn paint(a: *App, hdc: w.HDC) void {
         a.painter.last_painted_px = a.workspace.editor.viewport.scroll_px;
     }
 
-    if (!a.renderer.present(hdc, wpx, hpx)) {
+    // Interactive frames (the incremental paths: scroll tween, scrollbar drag,
+    // scrollbar fade) present WITHOUT waiting for vblank: the 10ms frame pump
+    // already paces them, and blocking there only adds latency. Measured with
+    // FOCUSZ_FRAME_DUMP off (its 14.5MB/frame write dominates any A9 number):
+    // present p50 0.58ms with sync 0, frame dt p50 15.3ms / 65fps.
+    const animated = rendered_incrementally or a.workspace.editor.viewport.scroll_anim_active or
+        a.viewport.sb_dragging or a.viewport.sb_fade_active;
+    if (!a.renderer.present(hdc, wpx, hpx, animated)) {
         // D2D device lost and recovery left no working surface: force a
         // full repaint next tick through whatever backend survived.
         a.painter.need_full = true;

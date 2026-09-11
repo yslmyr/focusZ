@@ -1,5 +1,51 @@
 # focusZ (Zig + GDI+)
 
+## 滚屏卡顿：交互帧等 vsync + 保持期空转重绘（用户第三轮复测，2026-09-10）
+
+用户确认前两项已修复（组合串字号 ✓、palette/overlay 跟随 ✓），第三项「滚轮/拖动滚动条滚屏有明显卡顿」
+仍在。这一轮先解决**度量问题**，再修真正的两处浪费。
+
+**度量更正（重要）**：A9 的 `paint()` 帧耗时一直被**受控驱动自己的帧转储**污染 —— `_regctl.ps1` 默认
+开 `FOCUSZ_FRAME_DUMP`，应用每一帧都要 GPU→CPU 读回 2374x1529（≈14.5MB）再写盘，于是每帧凭空多出
+15–25ms；此前「20–30ms 抖动」的结论都建立在这上面。性能测量必须 `-FrameDump $false`。
+（更正登记在 FINDINGS #17，真因与修法在 FINDINGS #18。）
+
+**真因（帧转储关闭后实测，per-frame trace）**：
+
+1. **交互帧每帧都在等 vblank**：`Renderer.present` 用 `Present(sc, 1, 0)`，滚动 tween / 拖动滚动条
+   的每一帧都在里面阻塞一个 vsync 周期（`present` p50 16.8ms，而 D2D 绘制工作只有 1.4–2.4ms）。
+   应用被合成器节拍钉住，下一轮输入只能排队 —— 这就是「拖不动/一顿一顿」的来源。
+2. **1s 保持期内空转重绘**：滚完一次后滚动条进入 1s「保持期」，此间像素完全不变，帧泵却每 10ms
+   重绘一帧（152 帧里 112 帧是这种滚动条-only 重绘），应用在这 1.3s 内一直卡在 vsync 上。
+
+**修法**：
+
+- `viewport.sbPaintNeeded`：跑 `sbOpacity`（推进保持→淡出状态机）但**不绘制**；帧泵在保持期/已淡出时
+  直接 return，不再 `UpdateWindow`。淡出真正开始时仍会画（状态机就在这一步推进）。一次滚轮爆发的
+  帧数 **152 → 69**。
+- `Renderer.present(dst, w, h, animated)`：交互帧（tween / 拖动 / 淡出）用 **sync interval 0**，不再等
+  vblank；普通重绘仍用 1。窗口化 flip-model swapchain 由 DWM 合成最新完成帧，不撕裂。
+
+**实测**（`tools/_regctl.ps1 -Scenario wheel -Scroll down -FrameDump $false -FrameStats …`，解锁桌面）：
+
+| 构建 | 帧数 | p50 | p95 | max |
+|---|---|---|---|---|
+| 修复前 | 152 | **16.51ms** | 16.89ms | 30.14ms |
+| 修复后 | 69 | **3.75 / 4.11ms** | 7.21 / 7.83ms | 17.5 / 29.4ms |
+
+16.51ms ≈ 一个 60Hz vsync 周期，正是「每帧等 vblank」的签名。原始数字见
+`tools/baseline/frame_stats_wheel_nodump_ab.txt`。
+
+**A6**：smoke / overlay / wheel / split / fonts 五场景与上一批、与同一二进制的另一次运行逐像素对比
+（`tools/baseline/_ime_perf_pairs.txt`），差异仍只有既有三类（光标 5s 闪烁相位 / 单行文本 1px / 无），
+**没有新的差异类别**；帧内容本身不变（改的只是呈现时机与是否重绘）。
+
+**验收**：`zig build` ✓；`zig build test` **69/69**；`zig build test-render` **83/83**（D2D）/ gdip 81/83+2skip；
+`zig fmt --check src` 干净；`check_layers.ps1` 严格模式全 0；`check_claims.ps1` **33/33**（新增 A10l/A10m）；
+A6 五场景 10/10 断言。
+
+**仍需你人工确认**：滚轮滚屏 / 拖动滚动条是否还卡（自动化只能证到帧耗时与帧内容，卡顿感是主观的）。
+若仍有，下一步可查硬件/驱动、多显示器 DPI，或把帧泵从 10ms 定时器改成 focus 那样的连续 vsync 循环。
 ## IME 复测反馈修复：组合串字号 + palette/overlay 跟随 + 首字被吃 + 滚屏卡顿（2026-09-10，用户复测）
 
 用户复测确认**候选列表已跟随光标 ✓**，随后报告四件事，逐条定位并修复：

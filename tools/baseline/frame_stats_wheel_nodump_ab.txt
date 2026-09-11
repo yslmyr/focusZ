@@ -1,0 +1,16 @@
+# Wheel frame stats (A9) for the scroll-performance fix, same machine, unlocked desktop,
+# scenario: tools/_regctl.ps1 -Scenario wheel -Scroll down -FrameDump $false -FrameStats <file>
+#
+# FrameDump MUST be off for performance numbers: with it on, every painted frame does a
+# GPU->CPU readback (2374x1529 = 14.5MB) plus a file write inside paint(), which added
+# 15-25ms/frame and made every earlier wheel p50 meaningless (see FINDINGS #17).
+#
+# before the fix (every interactive frame waited for vblank, 1s hold repainted identical frames):
+#   frames=152 overflow=0 p50=16.51ms p95=16.89ms max=30.14ms
+# after the fix (interactive present sync 0 + hold skipped):
+#   frames=69 overflow=0 p50=3.75ms p95=7.21ms max=17.47ms
+#   frames=69 overflow=0 p50=4.11ms p95=7.83ms max=29.40ms
+#
+# per-frame trace of the before state (FOCUSZ_TRACE, dump off) showed:
+#   paint work p50 1.4-2.4ms, present() p50 ~16.8ms (= one vsync),
+#   112 of 152 frames scrollbar-only during the post-scroll hold.

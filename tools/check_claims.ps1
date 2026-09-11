@@ -142,6 +142,11 @@ $palOk = ($palSrc -match 'WM_IME_STARTCOMPOSITION') -and ($palSrc -match 'pub fn
 Check 'A10j palette pins the IME to its own input row' $palOk 'palette.zig: WM_IME_* + inputCaretPos + composition font'
 $ovOk = ($paintSrc -match 'pub fn overlayInputCaretPos') -and ($paintSrc -match 'pub fn overlayPrompt')
 Check 'A10k overlay input row is an IME anchor' $ovOk 'paint.zig: overlayInputCaretPos/caretClientPos share the prompt table'
+$perfOk = ($paintSrc -match 'const animated') -and ((ReadText (Join-Path $SrcDir 'render.zig')) -match 'if \(animated\) 0 else 1')
+Check 'A10l interactive frames present without a vblank wait' $perfOk 'paint passes animated; render picks sync interval 0/1'
+$vpSrc = ReadText (Join-Path $SrcDir 'viewport.zig')
+$holdOk = ($vpSrc -match 'pub fn sbPaintNeeded') -and ((ReadText (Join-Path $SrcDir 'widgets\mod.zig')) -match 'sbPaintNeeded')
+Check 'A10m post-scroll hold does not repaint identical frames' $holdOk 'viewport.sbPaintNeeded gates the frame-pump paint'
 $fnd = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
 $fndOk = ($fnd -match 'ImmSetCandidateWindow') -and ($fnd -match '## 14\.')
 Check 'A10f FINDINGS #14 registers the IME fix (human check pending)' $fndOk 'FINDINGS #14 names the IMM calls'

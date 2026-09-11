@@ -96,6 +96,18 @@ pub fn sbOpacity(a: *App) f32 {
     return prox;
 }
 
+/// Does the frame pump owe a scrollbar repaint? Runs sbOpacity WITHOUT
+/// painting, so the pump can skip frames whose scrollbar pixels cannot change.
+/// The 1s hold after a scroll used to repaint ~60 identical, vsync-blocked
+/// frames per second (measured: 112 of 123 active wheel frames were
+/// scrollbar-only), which also made the editor feel unresponsive right after a
+/// scroll. sbOpacity still runs every tick, so the hold -> fade transition is
+/// noticed exactly when it happens.
+pub fn sbPaintNeeded(a: *App) bool {
+    _ = sbOpacity(a);
+    return a.viewport.sb_needs_repaint;
+}
+
 /// Any scroll activity (wheel, drag, PgUp/Dn, cursor follow) keeps the
 /// scrollbar visible for scrollbar_fade_out_delay_seconds (focus
 /// start_scrollbar_fade_out_animation).

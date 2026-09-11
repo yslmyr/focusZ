@@ -402,7 +402,18 @@ pub const Renderer = struct {
     /// D2D device was lost and recovery produced no working surface — the
     /// caller must invalidate for a full repaint next tick (the surviving
     /// backend, possibly GDI+, will handle it).
-    pub fn present(self: *Renderer, dst: gdip.HDC, wpx: i32, hpx: i32) bool {
+    ///
+    /// `animated` is for the interactive frames (scroll tween, scrollbar drag,
+    /// scrollbar fade): they present with sync interval 0 instead of waiting for
+    /// the next vblank. Blocking there does NOT make the motion smoother — the
+    /// 10ms frame pump already paces it — it only quantizes the cadence to
+    /// vblank multiples and makes it irregular. Measured on an unlocked desktop
+    /// during a wheel scroll (frame trace, 123 active frames): paint work
+    /// p50 = 1.4ms while present() blocked p50 = 16.8ms, so the frame dt was
+    /// 18.5ms p50 / 28ms max — i.e. every other frame missed a vblank. A
+    /// windowed flip-model swapchain queues the frame for DWM, which composites
+    /// the newest completed one, so sync 0 does not tear here.
+    pub fn present(self: *Renderer, dst: gdip.HDC, wpx: i32, hpx: i32, animated: bool) bool {
         if (self.backend == .d2d) {
             if (self.frame_draw_open) self.endFrameDraw();
             // Windowed GPU present: one CopyResource carries the canvas
@@ -412,7 +423,7 @@ pub const Renderer = struct {
             // ID2D1GdiInteropRenderTarget::GetDC corrupts the device
             // context, so it is not an option here either way.
             if (self.swapchain != null) {
-                if (!self.d2d_device_lost and self.presentSwapchain()) {
+                if (!self.d2d_device_lost and self.presentSwapchain(animated)) {
                     self.d2d_recover_failures = 0;
                     return true;
                 }
@@ -448,7 +459,7 @@ pub const Renderer = struct {
     /// CopyResource canvas -> back buffer, then flip. Every failure means
     /// the device chain is gone (DXGI_ERROR_DEVICE_REMOVED/RESET) or
     /// unsalvageable; the caller rebuilds.
-    fn presentSwapchain(self: *Renderer) bool {
+    fn presentSwapchain(self: *Renderer, animated: bool) bool {
         const sc = self.swapchain orelse return false;
         const d3d = self.d3d_ctx orelse return false;
         const canvas = self.canvas_tex orelse return false;
@@ -456,7 +467,9 @@ pub const Renderer = struct {
         if (sc.lpVtbl[0].GetBuffer.?(sc, 0, &gdip.IID_ID3D11Texture2D, @ptrCast(&back)) != 0) return false;
         defer comRelease(back.?);
         d3d.lpVtbl[0].CopyResource.?(d3d, @ptrCast(back.?), @ptrCast(canvas));
-        return sc.lpVtbl[0].Present.?(sc, 1, 0) == 0;
+        // 0 = hand the frame over immediately (interactive animation), 1 = wait
+        // for vblank (single repaints, where the latency does not matter).
+        return sc.lpVtbl[0].Present.?(sc, if (animated) 0 else 1, 0) == 0;
     }
 
     /// Release every device-dependent resource (bitmap targets, brushes'

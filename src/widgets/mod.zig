@@ -132,8 +132,14 @@ pub fn update(a: *App) void {
     _ = viewport.updateScrollTween(a);
     if (a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging) {
         @import("../paint.zig").invalidateScroll(a, hwnd); // content moved: incremental
-    } else {
+    } else if (viewport.sbPaintNeeded(a)) {
         @import("../paint.zig").invalidateScrollbar(a, hwnd); // just the fade walking
+    } else {
+        // The scrollbar is in its post-scroll HOLD (or fully faded): no pixel
+        // can change before the hold expires, so skip the paint instead of
+        // burning a vsync-blocked frame every 10ms. The timer stays armed -
+        // sbPaintNeeded above is what notices the expiry and starts the fade.
+        return;
     }
     platform.updateWindow(.{ .handle = hwnd });
     // The tween slid the content under the caret: keep a running IME

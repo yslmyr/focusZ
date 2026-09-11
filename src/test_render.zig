@@ -462,7 +462,7 @@ test "d2d windowed swapchain present path works" {
         r.beginFrame();
         r.clear(th.background);
         r.drawText("swap", 4, 4, r.white_brush);
-        try std.testing.expect(r.present(dc, 320, 64));
+        try std.testing.expect(r.present(dc, 320, 64, false));
     }
     const px = try r.readbackPixels(alloc);
     defer alloc.free(px);
@@ -1574,6 +1574,23 @@ test "IME anchor sync only pushes when the caret moved" {
     try std.testing.expectEqual(before - 1, a.window.ime_anchor_y);
 }
 
+test "the scrollbar hold skips repaints until the fade starts" {
+    // The 1s post-scroll hold used to repaint ~60 identical, vsync-blocked
+    // frames per second (measured: 152 frames for one wheel burst, 112 of them
+    // scrollbar-only). Nothing can change during the hold, so the frame pump
+    // must skip the paint - and must still notice the expiry that starts the
+    // fade (that transition is what sbPaintNeeded runs sbOpacity for).
+    var fx: CaretFx = .{};
+    try fx.setup("hello world abcdefgh\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    viewport.noteScrollActivity(a);
+    try std.testing.expect(a.viewport.sb_hold_until != 0);
+    try std.testing.expect(!viewport.sbPaintNeeded(a)); // hold: no pixels can change
+    a.viewport.sb_hold_until = 1; // ... until the hold expires
+    try std.testing.expect(viewport.sbPaintNeeded(a));
+    try std.testing.expect(a.viewport.sb_fade_active); // the fade just started
+}
 test "IME positioning no-ops without a window and survives a real HWND" {
     // Machines without an IME, the palette/notify popups (separate windows)
     // and every headless test app walk this path: no HWND or no input context

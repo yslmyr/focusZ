@@ -191,15 +191,29 @@
   （TTL 临时改大即红：`expected 721, found 720`）＋ `input.zig` 的 `a stale suppression budget never`
   `eats a real character`（同一窗口内仍会丢弃回声，原意不变）。
 
-## 17. A9 帧耗时在解锁桌面下受 vsync 支配、单轮不可判定（本批登记）
+## 17. A9 帧耗时数字曾被驱动的 FOCUSZ_FRAME_DUMP 污染（本批更正）
 
-- 实测（同一台机、解锁桌面、同一场景 `wheel -Scroll down`）：p50 在 **20.0 / 24.4 / 24.7 / 25.9 / 30.2ms**
-  之间跳动（各轮 frames=99..127），p95 26.4..39.7ms。原因是 `present()` 用 `Present(sc, 1, 0)`
-  （sync interval 1）等 vsync，而帧泵是 10ms 定时器 + 同步 `UpdateWindow`：每帧的 paint 至少一个
-  vsync 周期，落在什么相位决定了单轮 p50。
-- 结论/纪律：**不要用单轮 wheel p50 判定性能回归**（±25% 抖动）。要判回归得用低方差的度量：
-  本批改用「单次平台调用耗时 + 每帧调用次数」的微基准（`setImeCompositionPos` 29.3µs/次、
-  `syncImePos` 0.6µs/次；门化后滚屏路径 0 次），比在 vsync 抖动里找 3ms 靠谱。
-- 未处理（登记）：若用户仍感到滚屏卡顿，可评估滚动期间改用 `Present(0, 0)` + 自定帧率的方案，
-  但那会改 A9 基线与撕裂表现，属另一个批次。
+- **更正（本批复核）**：上面这段把抖动归因于 vsync 相位是**不完整**的 —— 那些数字里很大一部分是
+  **受控驱动自己的帧转储开销**：`tools/_regctl.ps1` 默认开 `FOCUSZ_FRAME_DUMP`，应用**每一帧**都要
+  `readbackPixels`（GPU→CPU 读回 2374x1529 ≈ 14.5MB）+ 写盘，A9 的 `paint()` 因此多出 15–25ms/帧。
+- **正确口径**：性能测量必须 `-FrameDump $false`（只有像素/断言对比才需要转储）。关掉后实测
+  （解锁桌面、同一场景 `wheel -Scroll down`）：修复前 **152 帧 / p50 16.51ms / p95 16.89ms / max 30.14ms**；
+  修复后（见 #18）**69 帧 / p50 3.75 & 4.11ms / p95 7.21 & 7.83ms**。
+- 修复前的 16.51ms 正好是一个 vsync 周期：交互帧每帧都在 `Present(sc, 1, 0)` 等 vblank，而 152 帧里
+  有 112 帧是保持期内**逐像素相同**的滚动条重绘（见 #18）。历史 `frame_stats_wheel*.txt` 都含这份
+  转储开销，只能同口径自比，METRICS.md 的绝对值不能当真实帧耗时。
+
+## 18. 交互帧等 vsync + 保持期空转重绘 —— 滚屏卡顿的真因（本批修复，用户第三轮复测）
+
+- **现象**：滚轮滚屏与拖动滚动条滚屏都有「明显的卡顿」（用户 2026-09-10 第三轮反馈）。
+- **定位**（临时 per-frame trace，帧转储关闭）：`present()` 的耗时 99% 是等 vblank（p50 16.8ms），
+  而 D2D 绘制工作只有 1.4–2.4ms；一次滚轮爆发 152 帧中有 **112 帧**是 1s「保持期」里像素完全相同
+  的滚动条重绘 —— 应用在这 1.3s 内一直卡在合成器节拍上，下一轮滚轮/拖动只能排队。
+- **修法**：①`viewport.sbPaintNeeded`（跑 `sbOpacity` 但不绘制）让帧泵在保持期/已淡出时**跳过重绘**
+  （152 → 69 帧）；②`Renderer.present(..., animated)`：交互帧（tween / 拖动滚动条 / 淡出）用
+  **sync interval 0**，不再等 vblank（p50 16.51 → 3.75ms，p95 16.89 → 7.21ms）。
+- 证据：`tools/baseline/frame_stats_wheel_nodump_ab.txt`（同场景开关转储 + 修复前后）、
+  `tools/baseline/_ime_perf_pairs.txt`（A6 五场景像素对比：与上一批/`_ime_run4` 比只有既有差异类别）。
+- 单测：`src/test_render.zig` 的 `the scrollbar hold skips repaints until the fade starts`；
+  `check_claims` 的 A10l/A10m 断言这两处不再被改回去。
 
