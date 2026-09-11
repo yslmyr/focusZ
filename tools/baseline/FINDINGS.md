@@ -145,3 +145,36 @@
 - 处置（P6）：`overlay-mouse` 场景断言可达路径（点条内不关闭、点框外关闭并回到开面板前的底带状态）；
   行点击逻辑**当前没有任何测试覆盖**（本轮只登记；生产路径不可达，要覆盖需直接构造 `.files` overlay 的
   in-process 单测）；README 的措辞相应收紧为"鼠标：框外关闭可达；列表行点击为未接线路径"。
+
+## 14. IME 候选窗不跟随光标（用户实机报告，2026-09-10；本批已实现定位，候选窗跟随待人工确认）
+
+- **缺陷**：中文输入法可以输入，但**输入法的候选选择列表出现在窗口左上角**，不跟随编辑器光标。
+- **根因**：全项目（含参考实现 focus，Jai 原版）**从未处理 IME 窗口定位** ——
+  `grep -i 'Imm|WM_IME' src/` 与 `focus/src/` 均为空，`ImmSetCompositionWindow` /
+  `ImmSetCandidateWindow` 一次都没被调用过，Windows 只能把组合窗与候选窗放在它自己的默认位置。
+- **修法**（两次提交）：
+  - `ea26a75`：光标客户区像素位置抽成**单一纯函数** `paint.caretClientPos`（`caretRowOffset` +
+    `caretOrigin`），`drawPaneBody` 的光标块绘制改为复用同一函数（只有一处真相）；取整用 `@floor`，
+    与 `Renderer.fillRect` 对 x/y 的 floor 一致 → 锚点就是绘制块的首个像素。
+  - `35787ef`：平台层 `setImeCompositionPos(win, x, y)`（`ImmGetContext` 失败即 return →
+    `COMPOSITIONFORM{CFS_FORCE_POSITION}` + `CANDIDATEFORM{dwIndex=0, CFS_CANDIDATEPOS}` →
+    `defer ImmReleaseContext`），`paint.syncImePos` 带位置缓存（没移动就不进 IMM）；触发点为
+    `WM_IME_STARTCOMPOSITION` / `WM_IME_COMPOSITION`（**不拦截，仍走 DefWindowProc**）、
+    每输入帧尾、帧泵 tween 帧、`WM_SIZE`；`build.zig` 三个目标都链 `imm32`。
+- **自动化证据**：`src/test_render.zig` 7 个新用例（锚点与**绘制块像素 bbox** 逐像素相等、多窗格、
+  gutter/水平滚动、折行段行、滚动亚像素余量、锚点只在移动时才推、无 HWND no-op + 真实 HWND 不泄漏
+  上下文）。本机真实 HWND 上 `ImmGetContext` 成功（用例打印 `context=true`），即两次 `ImmSet*Window`
+  真的执行了；`cjk` 场景证明 `WM_CHAR` 路径未回归。
+- **待人工确认**：候选窗/组合窗**是否真的贴着光标**。自动化只能证明"锚点 == 绘制块首像素"与
+  "IMM 调用成功且上下文未泄漏" —— 候选窗是系统/输入法自己画的顶层窗口，无法在进程内断言。
+  人工验证步骤见 `README.md` 首节「IME 组合窗/候选窗跟随光标」。
+
+## 15. GDI+ 回退后端的 fillRect 比 D2D 偏移 1px（本批实测登记）
+
+- 实测（`src/test_render.zig` 的光标用例，同一份代码、同一个整数矩形 `fillRect(10, 12, 20, 8)`）：
+  D2D 后端实心像素 bbox = (10,12)-(29,19)；GDI+ 后端 = (11,13)-(28,19)（GDI+ 把矩形画在半像素处，
+  抗锯齿后实心区上下左右各缩 1px）。
+- 影响面：只在 GDI+ 回退路径（`FOCUSZ_BACKEND=gdip` 或 D2D 不可用）可见 1px 位移；既有像素用例
+  都是同后端自比，所以从未暴露。新光标用例因此在 D2D 下要求逐像素相等、GDI+ 下允许 1px（用例内注明）。
+- 未处理：不改 `Renderer.fillRect`（会动全部 A6 基线像素），登记备查。
+

@@ -105,6 +105,34 @@ $rw = ReadText (Join-Path $root 'tools\baseline\REMAINING-WORK.md')
 $rwOk = ($rw -match 'overlay-mouse') -and ($rw -match 'palette-keys') -and ($rw -match 'notify-stack') -and ($rw -match 'global-keys')
 Check 'A9a REMAINING-WORK lists the four new scenarios' $rwOk 'overlay-mouse/palette-keys/notify-stack/global-keys'
 
+
+# ---- A10: IME window anchoring (candidate list follows the caret) --------
+# The 2026-09-10 report: the candidate list stayed in the window's top-left
+# corner. The fix is one caret anchor function plus a real IMM call from the
+# platform layer; if any of these disappear the README claim is stale.
+$platWin = ReadText (Join-Path $SrcDir 'platform\windows.zig')
+$imeOk = ($platWin -match 'pub fn setImeCompositionPos') -and ($platWin -match 'ImmSetCompositionWindow') -and
+         ($platWin -match 'ImmSetCandidateWindow') -and ($platWin -match 'CFS_FORCE_POSITION') -and
+         ($platWin -match 'CFS_CANDIDATEPOS') -and ($platWin -match 'ImmGetContext')
+Check 'A10a platform pins composition + candidate window' $imeOk 'setImeCompositionPos: ImmGetContext guard + CFS_FORCE_POSITION + CFS_CANDIDATEPOS'
+$paintSrc = ReadText (Join-Path $SrcDir 'paint.zig')
+$anchorOk = ($paintSrc -match 'pub fn caretClientPos') -and ($paintSrc -match 'pub fn caretOrigin') -and
+            ($paintSrc -match 'pub fn syncImePos') -and ($paintSrc -match '@floor\(p\.x\)')
+Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint.zig: caretRowOffset/caretOrigin/caretClientPos/syncImePos'
+$cSrc = ReadText (Join-Path $SrcDir 'c.zig')
+Check 'A10c c.zig includes imm.h' ($cSrc -match '@cInclude\("imm\.h"\)') 'imm.h import present'
+$buildSrc = ReadText (Join-Path $root 'build.zig')
+# Two targets call linkSystemLibrary("imm32") directly and the render tests
+# carry it inside their library list, so count the quoted name: 3 targets.
+$immLinks = CountMatches $buildSrc '"imm32"'
+Check 'A10d imm32 linked on all three targets' ($immLinks -eq 3) ('imm32 references in build.zig=' + $immLinks + ' (exe/test/test-render)')
+$mainSrc = ReadText (Join-Path $SrcDir 'main.zig')
+$trigOk = ($mainSrc -match 'WM_IME_STARTCOMPOSITION') -and ($mainSrc -match 'WM_IME_COMPOSITION') -and ($mainSrc -match 'syncImePos')
+Check 'A10e WM_IME_* trigger points wired' $trigOk 'wndProc re-anchors on IME messages (no interception)'
+$fnd = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
+$fndOk = ($fnd -match 'ImmSetCandidateWindow') -and ($fnd -match '## 14\.')
+Check 'A10f FINDINGS #14 registers the IME fix (human check pending)' $fndOk 'FINDINGS #14 names the IMM calls'
+
 Write-Output ('== check_claims: ' + ($script:checks - $script:fail) + '/' + $script:checks + ' passed ==')
 if ($script:fail -gt 0) {
   Write-Output ('RESULT: FAIL (' + $script:fail + ' assertion(s))')

@@ -1,5 +1,80 @@
 # focusZ (Zig + GDI+)
 
+## IME 组合窗/候选窗跟随光标（缺陷修复，2026-09-10 用户实机报告）
+
+**缺陷**：中文输入法可以输入，但**输入法的候选选择列表出现在窗口左上角**，不跟随编辑器光标。
+
+**根因**：全项目（含参考实现 focus，Jai 原版）**从未处理 IME 窗口定位** —— `grep -i 'Imm|WM_IME' src/`
+与 `focus/src/` 均为空，从没调用过 `ImmSetCompositionWindow` / `ImmSetCandidateWindow`。IMM 的默认行为
+就是把组合窗与候选窗放在它自己的默认位置（窗口左上角附近），与光标在哪无关。
+
+**修法**（两次提交，各自完整验收）：
+
+1. `ea26a75` — 光标客户区像素位置抽成**单一纯函数**：`paint.caretRowOffset`（折行取段行，否则取距首行
+   的行数）+ `paint.caretOrigin`（x = 窗格原点 + gutter + padLeft − scroll_x + `measurePrefixBytes`；
+   y = 窗格原点 + padTop + 行 × lineHeight + 亚像素偏移）+ `paint.caretClientPos`（活动窗格、`paneRect`
+   原点、`activePaneYOff` 亚像素余量）。`drawPaneBody` 的光标块绘制**改为复用同一函数**（只有一处真相）；
+   取整用 `@floor`，与 `Renderer.fillRect` 对 x/y 的 floor 一致 → 锚点就是绘制块的首个像素。
+2. `35787ef` — 接入 IMM：平台层 `platform.setImeCompositionPos(win, x, y)`（`ImmGetContext` 失败即
+   return；`COMPOSITIONFORM{CFS_FORCE_POSITION}` 钉组合窗 + `CANDIDATEFORM{dwIndex=0,
+   CFS_CANDIDATEPOS}` 钉候选列表；`defer ImmReleaseContext`），`paint.syncImePos(a, force)` 带位置缓存
+   （**没移动就不进 IMM**）。触发点：`WM_IME_STARTCOMPOSITION` / `WM_IME_COMPOSITION`（**不拦截消息**，
+   仍交回 DefWindowProc）、每个输入帧尾（打字/退格/方向键/Home/End/PgUp/PgDn/Ctrl+G/鼠标点击/滚轮/
+   切窗格/折行开关）、帧泵 tween 帧、`WM_SIZE`。`build.zig` 的 exe / test / test-render **三个目标**
+   都链 `imm32`（少一个 `zig build test` 就链不上）。
+
+**不变量**：不拦截任何 `WM_IME_*`、`TranslateMessage` 调用点不变 → `WM_CHAR` 路径、代理对合并、
+`text_input_count` 抑制全部未动（`cjk` 场景不回归）；palette/notify 是独立窗口，本轮不做其 IME 定位
+（保持系统默认行为，无回归）。
+
+**新增单测**（`src/test_render.zig`，7 例）：①锚点与**绘制块像素 bbox** 逐像素相等（D2D；GDI+ 回退
+后端本身把矩形画在 +0.5px 处、允许 1px，见 FINDINGS #15）；②多窗格（左右/上下）含窗格原点；
+③gutter 开关与水平滚动；④折行段行；⑤滚动亚像素余量；⑥锚点只在光标移动时才推（缓存 + force）；
+⑦无 HWND 时 no-op、真实 HWND 上连续定位不泄漏上下文（本机实测 `ImmGetContext` 成功：`context=true`）。
+
+**验收**：`zig build` ✓；`zig build test` 68/68；`zig build test-render` D2D 76/78、gdip 74/78 + 2skip
+—— 唯一失败的 2 例是 FINDINGS #10 的**剪贴板环境问题**（桌面锁屏、`LogonUI` 占用剪贴板），已用
+`git stash` 在父提交 `ea26a75` 上复现**同样 2 例**失败，与本批无关；`zig fmt --check src` 干净；
+`check_layers.ps1` 严格模式 hard-A/B/C 全 0。
+
+**A6 本批实测**（`tools/run_scenarios.ps1`：**12/12 场景、60/60 断言通过**，与 P6 基线一致；
+帧像素对比 `powershell -File tools/imgdiff.ps1 -PairList tools/baseline/_ime_pairs.txt`，容忍区沿用 5s
+光标闪烁的 `125,55,40,70`）：
+
+| 对比组 | 结果 |
+|---|---|
+| 改前基线 vs 本批（12 场景 + 通知窗） | overlay / split / wheel / palette-keys / cjk / 通知窗 **IDENTICAL**；其余 7611 / 1265 / 1210 / 636 / 1416 / 7666 / 1109 像素差异 |
+| 同一新二进制跑两遍（run1 vs run2，方差基线） | typing / overlay / build / split / wheel / 通知窗 **IDENTICAL**；smoke 7611（**同 bbox**）、overlay-mouse 1210、fonts 1416、palette-keys 1210、notify-stack 6401、global-keys 1210、cjk 1265 |
+
+差异**逐条定性**，全部落在改前就存在的跑批方差内（改前的两次同二进制对比：`ctl_typing_r1` vs
+`ctl_typing_r2` = 7666 像素、`ctl_typing_run` vs `ctl_typing_r2` = 17547 像素）：
+
+1. **光标闪烁相位**（1210 / 1265 / 1416 像素，bbox 就是光标块）：闪烁是墙钟 5s 周期
+   （`since_input < 1000 or blink_on`），两次运行的相位不可控；候选窗是系统顶层窗口，不在应用自绘帧里，
+   与「候选窗跟随光标」这件事无关；
+2. **某一行文本整体下移 1px**（6401 像素，bbox y=1004..1043；把 A 的 y 行与 B 的 y+1 行比较差异为 0）：
+   条带缓存/子像素余量的既有抖动 —— 改前 `ctl_typing_r1` vs `ctl_typing_r2` 在同一区间也是 **6401**；
+3. **构建耗时文案**（build 场景 636 像素：面板里 `2.1s` vs `0.8s`；global-keys 场景 1109 像素：状态栏
+   `exit code 1 in 2.0s` vs `0.8s`）：真实编译时长每次不同。
+
+结论：本批**没有引入任何新的像素差异类别**；光标绘制与改前逐像素一致（`zig build test-render` 的像素
+用例同样通过）。
+
+**候选窗是否真的贴着光标：必须人工确认**（自动化只能证到「锚点 == 绘制块首像素」+「IMM 调用成功」；
+候选窗是系统/输入法自己画的顶层窗口，进程内无法断言）：
+
+1. `zig build` 后运行 `zig-out\bin\focusZ.exe`（或 `zig build run`），打开一个文本文件；
+2. 切到中文输入法，在**编辑器中部**输入拼音 —— 候选列表窗口的左上角应落在**光标块**上（Microsoft
+   拼音把候选窗左上角放在该点；不同输入法可自行微调，但绝不该再停在窗口左上角）；
+3. **窗口底部**（光标在最后一行）再打几个字；
+4. **右侧窗格**：Ctrl+Alt+X 分屏 → 点右窗格 → 再输入，候选列表应贴着右窗格里的光标；
+5. `Alt+Z` 打开折行、滚轮滚到别处，再输入一次，确认候选列表跟着**新光标位置**；
+6. 组合进行中用方向键/Home/End 移动光标，确认候选窗跟着走（这是 `WM_IME_COMPOSITION` + 每输入帧尾
+   两个触发点的作用）。
+
+注意：IMM 的这两个调用是**建议**（`CFS_FORCE_POSITION` / `CFS_CANDIDATEPOS`），个别第三方输入法可能
+完全自绘候选窗而忽略它；此时表现与修复前一致（不是回归）。
+
 ## P6 收尾：声称对账 + 驱动断言化 + 通知可见性 + CJK 实机路径（2026-09-11）
 
 对抗审查判定"主体验收通过、3 项收尾未闭环"后的收尾批次，四件事各自独立提交：
@@ -23,8 +98,9 @@
    不改 ShowWindow 时机、不抢焦点、不升级 D2D。
 4. **CJK / emoji 的 WM_CHAR 路径实机验证**（`cjk` 场景）：用 `WM_CHAR` 注入「你好，世界」+
    surrogate pair 😀，断言字形墨迹像素 + `FOCUSZ_TRACE` 的 `text_input cp=0x4F60 / cp=0x1F600`。
-   **注意**：这覆盖的是 **IME 提交之后的 WM_CHAR 路径**；真实 IME 组合（候选窗、`WM_IME_*`）
-   仍需人工确认（见文末未覆盖清单）。
+   **注意**：这覆盖的是 **IME 提交之后的 WM_CHAR 路径**；真实 IME 组合（候选窗、`WM_IME_*`）的
+   **窗口定位**已在后续批次实现（见文首「IME 组合窗/候选窗跟随光标」一节），候选窗是否贴着光标
+   仍需人工确认。
 
 **验收**：`zig build test` 68/68；`zig build test-render` 71/71（D2D）/ 69+2skip（gdip）；
 `zig fmt --check src` 干净；`check_layers.ps1` 严格模式 hard-A/B/C 全 0；
@@ -244,7 +320,8 @@ overlay/build 全过。测试侧 renderer 也补上 `tryUpgradeToD2d()`，否则
   > 非 notdef）；中文/emoji 的 **WM_CHAR 路径**（IME 提交之后的输入）已由
   > `tools/_regctl.ps1 -Scenario cjk` 实机覆盖 —— trace 收到 `text_input cp=0x4F60 bytes=3`
   > …`cp=0x1F600 bytes=4`（代理对合并成一个 4 字节码点、光标落在 15），字形墨迹 diff=18137 / 17147。
-  > **仍未覆盖**的是**真实 IME 组合**：候选窗、`WM_IME_*` 消息、组合串上下屏，必须人工用输入法确认；
+  > **真实 IME 组合**（候选窗、`WM_IME_*` 消息、组合串上下屏）：**已实现定位，待人工确认候选窗跟随**
+  > —— P6 时这里是"未验证"，缺陷修复批次补上了 IMM 定位（见文首「IME 组合窗/候选窗跟随光标」一节）；
   > 另外本轮未观测到 emoji 的色彩墨迹增量（回退字体给的是单色字形）。
 ## D2D/DWrite 后端本体（2026-09-10，c10-d2d-backend）
 
@@ -803,6 +880,8 @@ focus 原项目是 Jai 语言。本仓库是 Zig 0.16.0 重写。0.16 相比 0.1
 - 检索为 ASCII 大小写不敏感（非 ASCII 按字节精确匹配）
 - 构建命令同步执行（等待期间泵消息，UI 半响应）；Ctrl-Shift-D 在带 IME 的系统被系统吞掉，用 Alt-D
 - 行操作的 undo 按单条编辑记录（focus 会分组）；多光标/分屏/折行/项目会话仍未做
+- IME 候选窗跟随光标：**已实现 IMM 定位，但尚未人工确认**（验证步骤见文首「IME 组合窗/候选窗跟随光标」）；
+  palette/notify 两个独立窗口的输入行未做定位，保持系统默认行为
 
 ## 已知 GDI+ 平台细节
 
