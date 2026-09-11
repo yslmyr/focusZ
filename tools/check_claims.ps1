@@ -1,0 +1,114 @@
+<#
+  tools/check_claims.ps1 - assert the facts the docs claim (P6 claims audit)
+
+  The claims audit (tools/baseline/CLAIMS-AUDIT.md) found several
+  "already done / measured / passing" statements that had drifted from the
+  code. This script keeps the drift-prone ones honest: every assertion below
+  maps to a sentence in README.md / tools/baseline/METRICS.md /
+  tools/baseline/FINDINGS.md.
+
+  Usage:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\check_claims.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check_claims.ps1
+
+  Exit code 1 when any assertion fails. Keep this file ASCII-only: Windows
+  PowerShell 5.1 decodes BOM-less UTF-8 as ANSI/GBK (FINDINGS #8).
+#>
+param([string]$SrcDir = '')
+$ErrorActionPreference = 'Continue'
+$root = Split-Path $PSScriptRoot -Parent
+if ($SrcDir -eq '') { $SrcDir = Join-Path $root 'src' }
+$script:fail = 0
+$script:checks = 0
+
+function Check([string]$name, [bool]$ok, [string]$detail) {
+  $script:checks++
+  if ($ok) { Write-Output ("PASS  " + $name + "  [" + $detail + "]") }
+  else { $script:fail++; Write-Output ("FAIL  " + $name + "  [" + $detail + "]") }
+}
+
+function ReadText([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return '' }
+  return [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+}
+
+function CountMatches([string]$text, [string]$pattern) { return ([regex]::Matches($text, $pattern)).Count }
+
+# ---- A1: the F8-hide wording is gone, the Ctrl+B wording is in place ------
+# README "P2b-1" section + commit 467a5a1: paint.zig must not advertise F8 as
+# the panel toggle; both the running and the complete title say Ctrl+B.
+$paint = ReadText (Join-Path $SrcDir 'paint.zig')
+$f8 = CountMatches $paint 'F8 hide'
+Check 'A1a src has no (F8 hide) wording' ($f8 -eq 0) ('paint.zig (F8 hide) count=' + $f8)
+$ctrlb = CountMatches $paint 'Ctrl\+B hide'
+Check 'A1b paint.zig carries both Ctrl+B labels' ($ctrlb -eq 2) ('paint.zig Ctrl+B hide count=' + $ctrlb + ' (running + complete title)')
+$f4hint = CountMatches $paint 'F4 next / Shift-F4 prev / Ctrl\+B hide'
+Check 'A1c complete title keeps the reachable F4/Shift-F4 hint' ($f4hint -eq 1) ('complete-title hint count=' + $f4hint)
+
+# ---- A2: layering hard checks all zero, whitelist empty ------------------
+$layersTxt = (& (Join-Path $PSScriptRoot 'check_layers.ps1') 2>&1 | Out-String)
+Check 'A2a check_layers strict PASS' ($layersTxt -match 'RESULT: PASS') 'strict mode reports PASS'
+Check 'A2b hard-A violations = 0 files / 0 calls' ($layersTxt -match 'violations: 0 file\(s\), 0 call\(s\)') 'hard-A block reports 0/0'
+Check 'A2c hard-B violations = 0 files / 0 calls' (([regex]::Matches($layersTxt, 'violations: 0 file\(s\), 0 call\(s\)')).Count -ge 2) 'hard-B block reports 0/0 too'
+Check 'A2d hard-C upward imports none' ($layersTxt -match '\[hard-C\] upward imports\s*none') 'hard-C reports none'
+$clSrc = ReadText (Join-Path $PSScriptRoot 'check_layers.ps1')
+Check 'A2e whitelist default is empty' ($clSrc -match "Whitelist = ''") 'default whitelist literal is empty'
+Check 'A2f no file reported as whitelisted' (-not ($layersTxt -match '\(whitelist\)')) 'allowed list has no (whitelist) entry'
+$allowedOk = ($layersTxt -match 'src/build\.zig=') -and ($layersTxt -match 'src/file_io\.zig=') -and ($layersTxt -match 'src/platform/windows\.zig=') -and ($layersTxt -match 'src/test_render\.zig=')
+Check 'A2g allowed boundary set is build/file_io/platform/test_render' $allowedOk 'the four boundary files appear in the hard-A allowed list'
+
+# ---- A3: README architecture table documents the four layers -------------
+$readme = ReadText (Join-Path $root 'README.md')
+$archOk = ($readme -match 'src/platform/') -and ($readme -match 'src/input/') -and ($readme -match 'src/widgets/') -and ($readme -match 'src/render/')
+Check 'A3a README names all four layers' $archOk 'README mentions src/platform/, src/input/, src/widgets/, src/render/'
+Check 'A3b README has the four-layer boundary section' ($readme -match '### ' + [char]0x56DB + [char]0x5C42 + [char]0x8FB9 + [char]0x754C) 'heading 四层边界 present'
+
+# ---- A4: widget layer API the README claims -----------------------------
+$wmod = ReadText (Join-Path $SrcDir 'widgets\mod.zig')
+$apiOk = ($wmod -match 'pub const ActiveWidget') -and ($wmod -match 'pub fn activeWidget') -and ($wmod -match 'pub fn dispatch') -and ($wmod -match 'pub fn update') -and ($wmod -match 'pub fn hotAt')
+Check 'A4a widgets/mod.zig exposes the P4 API' $apiOk 'ActiveWidget/activeWidget/dispatch/update/hotAt'
+Check 'A4b GenericConfirmDialog exists' ((ReadText (Join-Path $SrcDir 'widgets\dialog.zig')) -match 'pub fn GenericConfirmDialog') 'widgets/dialog.zig declares GenericConfirmDialog'
+
+# ---- A5: F8 / Ctrl+B default bindings (FINDINGS #2 authority) ------------
+$keymap = ReadText (Join-Path $SrcDir 'input\keymap.zig')
+Check 'A5a keymap maps F8 to go_to_next_build_error' ($keymap -match 'go_to_next_build_error') 'keymap.zig mentions go_to_next_build_error'
+Check 'A5b keymap maps Ctrl+B to toggle_build_panel' ($keymap -match 'toggle_build_panel') 'keymap.zig mentions toggle_build_panel'
+
+# ---- A6: build stamp is the registered stale one (FINDINGS #5) -----------
+# While FINDINGS #5 stays open the stamp must still be the c9 literal: a batch
+# that advances it has to close that finding in the same commit.
+$app = ReadText (Join-Path $SrcDir 'app.zig')
+Check 'A6a build stamp still the registered literal' ($app -match 'build_stamp = "c9-render-abstraction"') 'app.zig build_stamp = c9-render-abstraction (FINDINGS #5 open)'
+
+# ---- A7: A6/A9 tool scripts stay parseable by Windows PowerShell 5.1 -----
+# FINDINGS #8: BOM-less non-ASCII breaks 5.1 parsing. Parse (do not run) each
+# script with the parser that both shells expose.
+$parseErrors = 0
+foreach ($tool in @('check_layers.ps1', 'imgdiff.ps1', '_regctl.ps1')) {
+  $p = Join-Path $PSScriptRoot $tool
+  $tokens = $null; $errs = $null
+  [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+  if ($errs.Count -gt 0) { $parseErrors++; Write-Output ('      ' + $tool + ': ' + $errs[0].Message) }
+}
+Check 'A7a A6/A9 scripts parse cleanly' ($parseErrors -eq 0) ('parse errors in check_layers/imgdiff/_regctl = ' + $parseErrors)
+
+# ---- A8: the controlled driver implements the documented scenario set ----
+$ctl = ReadText (Join-Path $PSScriptRoot '_regctl.ps1')
+$scenOk = $true
+foreach ($s in @('smoke', 'typing', 'overlay', 'build', 'split', 'fonts', 'wheel', 'overlay-mouse', 'palette-keys', 'notify-stack', 'global-keys', 'cjk')) {
+  if (-not ($ctl -match ("'" + [regex]::Escape($s) + "'"))) { $scenOk = $false; Write-Output ('      missing scenario: ' + $s) }
+}
+Check 'A8a _regctl.ps1 implements the documented scenario set' $scenOk 'smoke/typing/overlay/build/split/fonts/wheel + overlay-mouse/palette-keys/notify-stack/global-keys/cjk'
+
+# ---- A9: REMAINING-WORK documents the new scenarios ---------------------
+$rw = ReadText (Join-Path $root 'tools\baseline\REMAINING-WORK.md')
+$rwOk = ($rw -match 'overlay-mouse') -and ($rw -match 'palette-keys') -and ($rw -match 'notify-stack') -and ($rw -match 'global-keys')
+Check 'A9a REMAINING-WORK lists the four new scenarios' $rwOk 'overlay-mouse/palette-keys/notify-stack/global-keys'
+
+Write-Output ('== check_claims: ' + ($script:checks - $script:fail) + '/' + $script:checks + ' passed ==')
+if ($script:fail -gt 0) {
+  Write-Output ('RESULT: FAIL (' + $script:fail + ' assertion(s))')
+  exit 1
+}
+Write-Output 'RESULT: PASS'
+exit 0

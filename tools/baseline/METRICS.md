@@ -4,7 +4,14 @@
 - 被测二进制：`zig-out/bin/focusZ.exe`（ReleaseFast，GUI 子系统）
 - 后端：**D2D/DWrite**（`FOCUSZ_TRACE` 确认 `renderer up: backend=d2d`）；对照跑 `FOCUSZ_BACKEND=gdip`
 - 显示器：1440x900（逻辑）；应用 DPI 缩放 200%% → 默认窗口 2026x1471 物理像素（**越界**，见 FINDINGS #4）
-- 工具链：Zig 0.16.0；`tools/check_layers.ps1` 需用 pwsh 7 运行（Windows PowerShell 5.1 解析不过，见 FINDINGS #8）
+- 工具链：Zig 0.16.0
+- **P6 更正**：`tools/check_layers.ps1` 在 pwsh 7 与 Windows PowerShell 5.1 下都能解析并 PASS
+  （ASCII 重写后 5.1 也能跑，见 FINDINGS #8）。但它的 `[metrics]` 行数**随 shell 变**：
+  同一文件 pwsh 7 报 `render.zig=1476 / main.zig=725`，PS 5.1 报 `1471 / 724`（5.1 按 ANSI 解码
+  BOM-less UTF-8，整文件少读 5 行）；两个 shell 的 `Measure-Object -Line` 都不计空行。
+  本文档与 README 里的历史行数取 **PS 5.1 口径**，引用时请注明（FINDINGS #12）。
+  另：`tools/imgdiff.ps1` 用的是 `Add-Type -ReferencedAssemblies System.Drawing`，**必须用
+  Windows PowerShell 5.1** 运行；在 pwsh 7 下会因 `System.Drawing.Common` 未引用而编译失败。
 
 ## 1. 测试基线
 
@@ -39,6 +46,12 @@
 | wheel down（8 格 + tween 收敛） | 83 | **16.51 ms** | 16.91 ms | 79.75 ms |
 | typing（HELLO） | 7 | **5.98 ms** | 6.59 ms | 23.72 ms |
 | smoke（静态，仅首帧） | 2 | **5.86 ms** | 5.86 ms | 18.15 ms |
+| **P6 复测** wheel down | 75 | **11.98 ms** | 16.81 ms | 25.65 ms |
+| **P6 复测** typing（HELLO） | 7 | **8.48 ms** | 15.74 ms | 18.26 ms |
+
+> P6 复测条件：桌面处于锁屏（DWM 合成不同）、`tools/_regctl.ps1 -FrameStats`。wheel 的 p50/p95 都在
+> P0 基线 ±10% 内且更快；typing 的 p50 高于基线 42%，但样本仅 7 帧 —— 已登记 FINDINGS #11 待复测，
+> 本轮不作为回归结论。
 
 采集命令（重构后照跑同一脚本并与本表比较）：
 
@@ -86,19 +99,39 @@ P1a 明细（hard-A 调用数）：`main.zig`=68、`build.zig`=36、`file_io.zig
 `editor.zig`=1344、`paint.zig`=1060、`keymap.zig`=1022、`palette.zig`=893、`editor_manager.zig`=709、`build.zig`=518。
 （后续阶段用 `tools/check_layers.ps1 -Baseline` 的 [metrics] 段对照同一条曲线。）
 
-## 5. A6 受控对比协议
+## 5. A6 受控对比协议（P6 v2：先断言状态变化，再比像素）
 
-**驱动**：`tools/_regctl.ps1`（P0b 新增）
+**驱动**：`tools/_regctl.ps1`（P6 重写；批量入口 `tools/run_scenarios.ps1`）
 
 1. `-ResetFixture`：确定性 fixture（1110 行）重写 `_t.txt`
 2. 固定几何：`SetWindowPos(0,0,1200,800)` —— 使窗口完全落在屏幕内
 3. 收敛等待：`-SettleMs 1600`（滚轮 tween 0.1s + 滚动条 1s hold + 0.35s fade）
-4. 场景动作：`smoke / typing / overlay / build / split / fonts` + `-Scroll down|up`
+4. 场景动作：`smoke / typing / overlay / overlay-mouse / build / split / fonts / wheel`
+   `+ palette-keys / notify-stack / global-keys / cjk`
+5. **每个"应有变化"的动作后面跟一条 ASSERT**，判据是三选一（全部可复现、失败即 exit 1）：
+   - 窗口内容差异像素数（`ASSERT_OK <name> diff=N bbox=...`）
+   - 窗口可见性/尺寸（`DumpWindows`：palette / notify 是独立 OS 窗口）
+   - `FOCUSZ_TRACE` 行（`action <id>` / `build done ...` / `build error jump ...` /
+     `notify push|paint|hide` / `text_input cp=0x..` / `palette option ...`）
 
-**比较**：`tools/imgdiff.ps1 -A <base> -B <new> [-Ignore x,y,w,h]`
-判据：`IDENTICAL`，或差异**全部**落在 `-Ignore` 矩形内时 `PASS(ignored=N)`；否则 `FAIL`。
+**抓取（P6 起默认）**：`FOCUSZ_FRAME_DUMP=<path>` —— 应用每画完一帧就把 back buffer 写成
+raw BGRA + `<path>.size`；驱动先 `InvalidateRect + UpdateWindow` 强制一次同步重绘再读文件，
+因此拿到的**一定是当前状态的应用自绘帧**，且不受锁屏/遮挡影响。
+`-ScreenCapture` 回到旧的 `CopyFromScreen`；`PrintWindow(PW_RENDERFULLCONTENT)` 只作为 `-FrameDump:$false`
+的备选 —— 实测它对 D2D flip-model swapchain 会返回**旧表面**（面板已出现却拍不到，见 FINDINGS #2b ②）。
 
-**可重复性实测**（同一场景连跑两遍，D2D，受控驱动）：
+**比较**：`tools/imgdiff.ps1 -A <base> -B <new> [-Ignore x,y,w,h]`（PNG 之间）或驱动内建的
+`[Drv]::Diff/DiffRegion`（raw 帧之间）。判据：`IDENTICAL`，或差异**全部**落在 `-Ignore` 矩形内时
+`PASS(ignored=N)`；否则 `FAIL`。caret 容忍区仍是 `125,55,40,70`。
+
+> **P6 警告（务必先读 FINDINGS #2b）**：v1 时代"同一场景两次 IDENTICAL"**不等于**场景正确 ——
+> 交叉比对 `tools/baseline/ctl_*.png` 可得：`ctl_overlay_a ≡ ctl_smoke_b`（IDENTICAL）、
+> `ctl_build_a ≡ ctl_overlay_a`，两者与 `ctl_smoke_a` 的差异只有 caret 区 1210 px。
+> 也就是说 v1 的 overlay/build 场景**按键从未送达应用**，那些"IDENTICAL 通过"是空断言。
+> 真实发生变化的场景：typing（diff=16058）、split（26418）、fonts（201376）、wheel（205626）。
+> v2 的断言就是为杜绝这种情况加的。
+
+**可重复性实测**（同一场景连跑两遍，D2D，受控驱动；⚠️ 见下方 v2 警告：overlay/build 两行是空断言）：
 
 | 场景 | 结果 |
 |---|---|

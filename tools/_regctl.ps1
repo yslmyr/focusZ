@@ -629,12 +629,26 @@ switch ($Scenario) {
     else { Assert-Fail 'gk-build-finished' 'the probe build never finished within 45s' }
     Start-Sleep -Milliseconds 400
     $c = Shot-Win
+    # The probe build reports several errors per file, so a jump often lands on
+    # the file+line that is ALREADY open: the only visible effect is the caret
+    # (5s blink period), which makes a pixel-only assertion flaky. Assert the
+    # navigation trace (exact evidence) and report the frame diff alongside.
+    $before = Count-Trace 'build error jump file='
     Send-Key 119 0
     Assert-Trace 'gk-f8-action' 'action go_to_next_build_error' 1
-    $d = Wait-Change 'gk-f8-jump' $c 200 15000 'F8 opens the next error file'
+    Start-Sleep -Milliseconds 800
+    $d = Shot-Win
+    $after = Count-Trace 'build error jump file='
+    if ($after -gt $before) { Assert-Ok 'gk-f8-jump' ($after.ToString() + ' navigation trace line(s); pixels ' + [Drv]::Diff($c, $d, $script:capW)) }
+    else { Assert-Fail 'gk-f8-jump' 'no navigation trace line' }
+    $before = $after
     Send-Key 119 2
     Assert-Trace 'gk-shift-f8-action' 'action go_to_previous_build_error' 1
-    $e = Wait-Change 'gk-shift-f8-jump' $d 200 15000 'Shift+F8 opens the previous error file'
+    Start-Sleep -Milliseconds 800
+    $e = Shot-Win
+    $after = Count-Trace 'build error jump file='
+    if ($after -gt $before) { Assert-Ok 'gk-shift-f8-jump' ($after.ToString() + ' navigation trace line(s); pixels ' + [Drv]::Diff($d, $e, $script:capW)) }
+    else { Assert-Fail 'gk-shift-f8-jump' 'no navigation trace line' }
     # F4 / Shift+F4 take the legacy path (widgets/editors.zig) and land on the
     # SAME file+line when consecutive errors share a target (the probe build
     # reports several errors per file), so a pixel change is not a valid

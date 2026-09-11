@@ -31,23 +31,47 @@
   `(Ctrl+B hide)`、完成态 `(F4 next / Shift-F4 prev / Ctrl+B hide)`；`F4 / Shift-F4` 是**可达且真实**的行为
   （`main.zig:733` 的 `!shift` 参数），保持不动。`F5`（`main.zig:725`）同样可达。
 
-## 2b. 受控驱动的 build 场景没有真正打开面板（P2b-1 发现，驱动待修）
+## 2b. 受控驱动的 build 场景没有真正打开面板（P2b-1 发现；**P6 已闭环**）
 
 - 三次采集（P0a/P1b/P1c 的 `ctl_build_*`）与最新一次（文案修正后）**全部 IDENTICAL**，
-  说明 `tools/_regctl.ps1` 的 build 场景里 `Ctrl+B` 没有生效（面板从未出现），因此该场景
-  既没有覆盖面板绘制，也无法用作文案变更的判据。
-- 文本修正本身由代码审查 + `zig build` 确认；"面板标题文案"的像素级验证需要修好驱动
-  （例如按键后断言面板高度变化，或用 `_reg.ps1` 的 build 场景做人工确认）。
-- 同类风险：任何"按键后应有状态变化"的场景都应在截图前断言该变化（RECT/状态栏/面板高度），
-  否则 A6 只证明了"两次都一样"，而不是"两次都对"。
+  说明 `tools/_regctl.ps1` 的 build 场景里 `Ctrl+B` 没有生效（面板从未出现）。
+- **P6 定性：三条独立缺陷叠加**（对账证据见 `CLAIMS-AUDIT.md` §5）：
+  1. **注入路径**：`Drv::Key` 用 20ms 间隔连发 keybd_event（Ctrl↓ B↓ B↑ Ctrl↑），应用线程
+     取到 `WM_KEYDOWN(B)` 时同步键态里 Ctrl 已经松开（focusZ 的修饰位来自 `GetKeyState`）；
+     对照 split 场景用的 `Mods`+`Tap`（45ms 保持 + 两次 Tap 之间不松）是成功的。桌面锁屏时更彻底：
+     注入的修饰键进入安全桌面，应用侧 `GetKeyState` 恒为 0。
+     修法：驱动改为 **queued `PostMessage`**（真实 `WM_KEYDOWN`/`WM_CHAR`/`WM_*BUTTON`，应用照常
+     pump→collect→dispatch），修饰位由 `FOCUSZ_TEST_INPUT=1` 下的 `WM_APP_TEST_KEY` 显式携带；
+     未设该环境变量时应用完全忽略这条消息。
+  2. **抓取路径**：`CopyFromScreen` 在锁屏时只能抓到锁屏壁纸；`PrintWindow(PW_RENDERFULLCONTENT)`
+     对 D2D flip-model swapchain 返回**旧表面**——实测 Ctrl+B 后应用自绘帧里面板已出现（占客户区
+     底部 25%），同一时刻的 PrintWindow 图里完全没有。
+     修法：新增 `FOCUSZ_FRAME_DUMP=<path>`（应用画完一帧就把 back buffer 写成 raw BGRA + `<path>.size`），
+     驱动在每次断言前 `InvalidateRect + UpdateWindow` 强制同步重绘再读该文件。
+  3. **没有断言**：场景只看"两次截图像不像"，不检查"该变的变了没有"。
+- 现状（P6）：`build` 场景 6/6 断言通过 —— `build-panel-open diff=906660`（bbox 正是 1200x800 里
+  面板所在的底部 25%）、`action toggle_build_panel` trace、`build done exit=1 errors=9` trace。
 
-## 3. 通知窗口从不显示（观察；P4 迁移 notify 前需定性）
+## 3. 通知窗口从不显示（**P6 已定性并修复**）
 
-- `notifywin` 场景的 `DumpWindows`：`FocusedNotify|FocusedNotify|vis=False|100,100,300x80` —— 窗口类已注册、
-  窗口已创建，但可见性始终 false；`notify` / `notifyearly` 场景抓图同样报 "not visible"。
-- 场景动作是：输入 `Z` → `Ctrl+S` 保存 → 等 2 s；`editor_manager.zig:753` 确有 `a.notify.push(note)` 调用点。
-- 影响：P4 迁移 notify 组件时，若把它当作"工作正常的基线"会把缺陷一并搬过去。建议 P4 动工前单独定性
-  （push 未触发 / ShowWindow 时机 / 10 ms 淡出计时器把窗口提前隐藏）。
+- 原观察：`notifywin` 场景 `DumpWindows` 显示 `vis=False`；`notify`/`notifyearly` 抓图报 "not visible"。
+  场景动作是：输入 `Z` → `Ctrl+S` 保存 → 等 2 s（`editor_manager.zig` 确有 `a.notify.push(note)`）。
+- **P6 定性：两个独立原因**
+  1. 那个场景的 `Ctrl+S` **根本没有到达应用**（驱动注入失效，同 #2b ①）→ push 从未发生。
+     修好注入后 `DumpWindows` 稳定给出 `FocusedNotify ... vis=True`。
+  2. **真缺陷在 `notify.zig` 的 `alphaNow()`**：累加器初值写成 255，于是"保持期"也走进了淡出分支，
+     返回 `255-255 = 0`。`LayeredSurface.present(alpha)` 把它当 `UpdateLayeredWindow` 的
+     `SourceConstantAlpha`——**0 = 全透明**。即窗口 `WS_VISIBLE`、内容也画了，但整段 hold（2.5s）
+     完全透明，只在最后 350ms 淡出时闪一下，与"从不显示"的观察完全一致。
+- **修复**：累加器初值 255 → 0（淡出仍走 0→255，外层 `255 - a` 得到 255→0），函数注释里本来就写明的
+  "hold 全不透明、fade 255→0"恢复成立。**不改** ShowWindow 时机（仍是 `SW_SHOWNOACTIVATE`）、
+  不抢焦点（`WM_MOUSEACTIVATE = MA_NOACTIVATE`、`SWP_NOACTIVATE` 未动）、不升级 D2D
+  （notify 依旧持有独立 GDI+ renderer）。
+- 证据（`tools/_regctl.ps1 -Scenario notify-stack -TraceOut tools/baseline/trace_notify.txt`）：
+  `notify push count=1 text="Saved _t.txt"`；`notify paint count=1 alpha=255`（**回归守卫**：修复前是 0）；
+  `FocusedNotify vis=True`；三条消息后堆叠高度 44 → 113；通知窗自绘帧 ink=1815，截图
+  `ctl_notify_stack_notify.png` 可读到 "Saved" 文本。
+  （`-OutFile` 的主帧是编辑窗口；通知窗另存 `<out>_notify.png`。）
 
 ## 4. 窗口几何越界 —— A6 早期不可重复的根因
 
@@ -84,3 +108,39 @@
   语法问题）。
 - 规则：`tools/*.ps1` 一律 ASCII（英文注释）；必须写中文时存 UTF-8 with BOM，或用 pwsh 7 运行。
 - `tools/check_layers.ps1` / `tools/_regctl.ps1` / `tools/imgdiff.ps1` 已按此规则重写为 ASCII 版。
+  **P6 更正**：这三个文件仍含少量非 ASCII 字节（实测 check_layers=2、imgdiff=207 字节，来自头部中文说明），
+  但都能在 PS 5.1 下**解析并运行**（`tools/check_claims.ps1` 的 A7 断言用 5.1 解析器逐个 ParseFile）。
+  规则因此精确化为"参与验收的脚本必须能在 Windows PowerShell 5.1 下解析通过"，而不是"必须全 ASCII"；
+  仍含非 ASCII 且未验证的脚本：`_f8_probe.ps1`(186 字节)、`_copy_jump_check.ps1`(3 字节)。
+
+
+## 10. `zig build test-render` 的剪贴板用例会因剪贴板被占用而失败（环境相关抖动，P6 登记）
+
+- 现象：`zig build test-render` 偶发 `69 pass, 2 fail`，两条失败用例是
+  `overlay and palette input fields accept clipboard paste` 与 `copy never scrolls the viewport`
+  —— 两者都走**真实剪贴板**（`clipboardCopy`/`clipboardReadText`）。同一二进制 `--listen` 之外
+  连跑 3 次全绿；随后 D2D 20/20 + gdip 20/20 全绿。
+- 定性：`OpenClipboard` 失败（其它进程占着剪贴板）时用例直接失败而不是跳过；与代码无关。
+- 建议（未做）：把"剪贴板不可用"降级为 `error.SkipZigTest`，与 gdip 下 2 个 D2D 专属用例同一处理方式。
+
+## 11. typing 帧耗时 p50 高于 P0 基线（待复测，P6 登记）
+
+- METRICS §3 基线：typing p50 5.98ms（7 帧）；P6 复测：p50 8.48ms / p95 15.74ms / max 18.26ms（7 帧）。
+- 超出 ±10% 阈值，但样本只有 7 帧，且本轮桌面处于锁屏（DWM 合成条件不同）；同一轮 wheel 场景测得
+  p50 11.98ms（基线 16.51ms，反而更快）。**不作为回归结论**，解锁桌面后复测。
+
+## 12. `check_layers.ps1` 的行数指标随 PowerShell 版本变化（P6 登记）
+
+- 同一提交、同一文件：**pwsh 7** 给 `render.zig=1476 / main.zig=725`，**Windows PowerShell 5.1** 给
+  `1471 / 724`（5.1 按 ANSI 解码 BOM-less UTF-8，整文件少读 5 行）。另外 `Measure-Object -Line`
+  在两个 shell 里都**不计空行**（render.zig 有 118 个空行，1594 行的文件因此报 1476）。
+- README/METRICS 里的历史数字取的是 5.1 口径；引用行数时必须注明运行 shell。
+
+## 13. 组件层 overlay 的"列表行点击/提交"当前不可达（P6 登记）
+
+- `src/overlay.zig` 的 `rowAt`/`mousePress`/`mouseRelease` 只对 `.commands`/`.files` 生效，但
+  `openOverlay` 的全部调用点只有 `.find`/`.replace`/`.go_to_line`/`.confirm`（`actions.zig:214-220`），
+  而 `.commands`/`.files` 走的是**独立 palette 窗口**（`a.palette.open(...)`）。因此行点击路径在生产里
+  不可达（与 #2 的 F8 死分支同类），只有"框外关闭"可达。
+- 处置（P6）：`overlay-mouse` 场景断言可达路径（点条内不关闭、点框外关闭并回到开面板前的底带状态）；
+  行点击逻辑由 in-process 单测覆盖；README 的措辞相应收紧为"鼠标：框外关闭可达；列表行点击为未接线路径"。

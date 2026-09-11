@@ -1,5 +1,35 @@
 # focusZ (Zig + GDI+)
 
+## P6 收尾：声称对账 + 驱动断言化 + 通知可见性 + CJK 实机路径（2026-09-11）
+
+对抗审查判定"主体验收通过、3 项收尾未闭环"后的收尾批次，四件事各自独立提交：
+
+1. **声称 vs 代码逐条对账**（`tools/baseline/CLAIMS-AUDIT.md` + `tools/check_claims.ps1`）：
+   把 README/METRICS/FINDINGS 里所有"已改/已做/已实测/已通过"逐条用 grep 或重跑核对，
+   20 条最易漂移的事实落成可执行断言（失败即 exit 1）。**最重要的发现是 A6 空断言**：
+   `ctl_overlay_a ≡ ctl_smoke_b`（IDENTICAL）、`ctl_build_a ≡ ctl_overlay_a`，与 smoke 的差异只有
+   caret 区 1210 px —— v1 驱动的 overlay/build 场景按键从未送达应用，那些"IDENTICAL 通过"
+   只证明"两次一样"，不证明"两次都对"（FINDINGS #2b）。
+2. **受控驱动修好 + 新增 5 个受控场景**（`tools/_regctl.ps1`、`tools/run_scenarios.ps1`）：
+   ①注入改 queued `PostMessage`（真实 WM_KEYDOWN/WM_CHAR/WM_*BUTTON），修饰位由测试开关
+   `FOCUSZ_TEST_INPUT=1` 下的 `WM_APP_TEST_KEY` 显式携带（锁屏时注入的修饰键进不了应用线程）；
+   ②抓取改用 `FOCUSZ_FRAME_DUMP`（应用自绘帧，锁屏/遮挡下依然有效且必定是最新 —— PrintWindow
+   对 D2D flip-model swapchain 会返回旧表面）；③**每个动作后跟 ASSERT**（差异像素 / 窗口可见性 /
+   `FOCUSZ_TRACE` 行），失败即非零退出。新场景：`overlay-mouse`、`palette-keys`、`notify-stack`、
+   `global-keys`、`cjk`。
+3. **通知可见性定性并修复**（FINDINGS #3 闭环）：真因是 `notify.zig` 的 `alphaNow()` 把保持期也算进
+   淡出（累加器初值 255），返回给 `UpdateLayeredWindow` 的 `SourceConstantAlpha` 恒为 0 —— 窗口
+   `WS_VISIBLE`、内容也画了，但整段 2.5s hold 全透明。修法：初值改 0（淡出 255→0 不变）。
+   不改 ShowWindow 时机、不抢焦点、不升级 D2D。
+4. **CJK / emoji 的 WM_CHAR 路径实机验证**（`cjk` 场景）：用 `WM_CHAR` 注入「你好，世界」+
+   surrogate pair 😀，断言字形墨迹像素 + `FOCUSZ_TRACE` 的 `text_input cp=0x4F60 / cp=0x1F600`。
+   **注意**：这覆盖的是 **IME 提交之后的 WM_CHAR 路径**；真实 IME 组合（候选窗、`WM_IME_*`）
+   仍需人工确认（见文末未覆盖清单）。
+
+**验收**：`zig build test` 68/68；`zig build test-render` 71/71（D2D）/ 69+2skip（gdip）；
+`zig fmt --check src` 干净；`check_layers.ps1` 严格模式 hard-A/B/C 全 0；
+`tools/run_scenarios.ps1` 12 个场景 **64/64 断言通过**（逐项数字见该脚本输出与 CLAIMS-AUDIT.md）。
+
 ## 四层架构落地（2026-09-10，P2b-2 / P3 / P4 / P5）
 
 focus 的四层封装在本批次全部就位：**平台层 `src/platform/`**（P1：窗口/消息/系统服务 + 29 个同形
@@ -15,8 +45,11 @@ focus 的四层封装在本批次全部就位：**平台层 `src/platform/`**（
   `update`/`hotAt`（focus `main.jai:298` 语义：活动组件先于全局键位表）；overlay（含鼠标列表
   点击/框外关闭）、build_panel（仅面板可见时的面板内事件）、palette（保留独立窗口 + `Scope.palette`
   默认键位表，字符输入与 Ctrl+V 仍自处理）、notify（只 update + draw）、editors（`main.hitTest`
-  迁移，**命中数学逐行不变**）；`overlay.kind == .confirm` 泛型化为 `GenericConfirmDialog`；
-  palette/notify 的 raw 调用清零，check_layers 白名单清空。
+  迁移，**命中数学逐行不变**）；`overlay` 的鼠标收件里只有**"框外关闭"可达**（列表行点击只对
+  `.commands`/`.files` 生效，而这两个 kind 走独立 palette 窗口——见 FINDINGS #13）；
+  `overlay.kind == .confirm` 泛型化为 `GenericConfirmDialog`；
+  palette/notify 的 raw 调用清零，check_layers 白名单清空。notify 不属组件层调度：它由自己的 10ms
+  `WM_TIMER` 驱动 `update`/淡出，组件层只负责 editors/overlay/build_panel/dialog。
 - **P3 渲染器缩小拆分**（`90d5898`）：抽出 `src/render/text.zig`（字体集合 / DWrite 回退构建 /
   测量缓存 / UTF-16 / `fallbackGlyphAvailable`）与 `src/render/strips.zig`（strip 条目 / 每帧预算 /
   gen 失效 / `drawStrip`）；**双后端与 frame/back buffer/present/shiftFrame 不动**，不可变项
@@ -40,10 +73,14 @@ focus 的四层封装在本批次全部就位：**平台层 `src/platform/`**（
 
 **验收（每阶段同一套命令）**：`zig build`；`zig build test` **68/68**；`zig build test-render`
 **71/71**（D2D）；`FOCUSZ_BACKEND=gdip zig build test-render` **69 pass + 2 skip**；
-`zig fmt --check src` 干净；A6 受控对比（`tools/_regctl.ps1` + `imgdiff.ps1 -Ignore 125,55,40,70`
-对 `tools/baseline/ctl_*_a.png`）smoke 仅 caret 区 1210 px（PASS），typing/overlay/build/split/fonts/wheel
-全 **IDENTICAL**；帧耗时（wheel down）p50 10.13ms / p95 16.69ms / max 37.36ms（P0 基线
-16.51 / 16.91 / 79.75）。**未覆盖**：中文输入法实机打字（需人工交互）。
+`zig fmt --check src` 干净；帧耗时（wheel down）p50 10.13ms / p95 16.69ms / max 37.36ms
+（P0 基线 16.51 / 16.91 / 79.75）。
+
+> ⚠️ **本段原先声称的 A6 结论（"overlay/build … 全 IDENTICAL"）在 P6 对账中被判定为空断言**：
+> v1 驱动用 `keybd_event` 注入，overlay/build 两个场景的按键从未送达应用，两次跑的都是"什么都没发生"
+> 的同一状态（`ctl_overlay_a ≡ ctl_smoke_b`、`ctl_build_a ≡ ctl_overlay_a`，与 smoke 的差异只有
+> caret 区 1210 px）。详见 `tools/baseline/CLAIMS-AUDIT.md` §5 与 FINDINGS #2b；
+> P6 重写了驱动并给每个动作加了断言，正确结果见下方「P6 收尾」一节。
 
 ## F8 死分支删除 + 构建面板文案修正（2026-09-10，P2b-1）
 
@@ -203,6 +240,12 @@ overlay/build 全过。测试侧 renderer 也补上 `tryUpgradeToD2d()`，否则
   （场景：smoke typing cursor jumpend wheel split splitprobe overlay build fonts）。
 - **未覆盖**：中文/emoji 输入与字体回退、多光标选词（Ctrl+D）、工程级查找
   （Ctrl+Shift+F）、会话恢复、长时间打字/滚动稳定性。
+  > **P6 更新**：字体回退已由 `test_render.zig` 的 d2d 字体回退用例覆盖（断言回退链给出真实字形，
+  > 非 notdef）；中文/emoji 的 **WM_CHAR 路径**（IME 提交之后的输入）已由
+  > `tools/_regctl.ps1 -Scenario cjk` 实机覆盖 —— trace 收到 `text_input cp=0x4F60 bytes=3`
+  > …`cp=0x1F600 bytes=4`（代理对合并成一个 4 字节码点、光标落在 15），字形墨迹 diff=18137 / 17147。
+  > **仍未覆盖**的是**真实 IME 组合**：候选窗、`WM_IME_*` 消息、组合串上下屏，必须人工用输入法确认；
+  > 另外本轮未观测到 emoji 的色彩墨迹增量（回退字体给的是单色字形）。
 ## D2D/DWrite 后端本体（2026-09-10，c10-d2d-backend）
 
 c9 的抽象层把渲染收敛到 render.zig 的同一组入口，本批次把 Direct2D +
