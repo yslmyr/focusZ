@@ -319,6 +319,8 @@ focus 的四层封装在本批次全部就位：**平台层 `src/platform/`**（
 
 ## 测试工具优先级（用户决策，2026-09-10）
 
+<!-- test-tool-priority: orca-first -->
+
 **优先 orca computer-use，行不通再用 PowerShell 脚本（`tools/_regctl.ps1` / `run_scenarios.ps1` / `imgdiff.ps1` 等）。**
 
 理由（本会话实证）：

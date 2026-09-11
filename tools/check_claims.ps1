@@ -171,6 +171,13 @@ Check 'A11d run_scenarios runs the blur scenario' ($rsSrc -match "'blur'") 'run_
 $fnd19 = ($fnd -match '## 19\.') -and ($fnd -match 'rowFromPx')
 Check 'A11e FINDINGS #19 registers the last-line/focus defect' $fnd19 'FINDINGS #19 names the landing pair + rowFromPx'
 
+# ---- A12: testing-tool priority (user decision 2026-09-10) ------------------
+# orca computer-use first, PowerShell scripts as the fallback. A machine-readable
+# marker keeps this rule from silently rotting out of the docs.
+$readmeDoc = ReadText (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md')
+$rwDoc = ReadText (Join-Path (Split-Path $PSScriptRoot -Parent) 'tools/baseline/REMAINING-WORK.md')
+$prioOk = ($readmeDoc -match 'test-tool-priority: orca-first') -and ($rwDoc -match 'test-tool-priority: orca-first')
+Check 'A12a testing-tool priority recorded (orca first, PS fallback)' $prioOk 'marker test-tool-priority: orca-first in README + REMAINING-WORK'
 Write-Output ('== check_claims: ' + ($script:checks - $script:fail) + '/' + $script:checks + ' passed ==')
 if ($script:fail -gt 0) {
   Write-Output ('RESULT: FAIL (' + $script:fail + ' assertion(s))')

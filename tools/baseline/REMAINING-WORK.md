@@ -96,6 +96,8 @@ A6 受控对比（下述命令）关键场景 IDENTICAL 或差异可解释；中
 
 ## 测试工具优先级（用户决策，2026-09-10）
 
+<!-- test-tool-priority: orca-first -->
+
 **优先 orca computer-use，行不通再用 PowerShell 脚本（`tools/_regctl.ps1` / `run_scenarios.ps1` / `imgdiff.ps1` 等）。**
 
 理由（本会话实证）：
