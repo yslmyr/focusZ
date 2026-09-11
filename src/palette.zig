@@ -543,16 +543,21 @@ pub const Palette = struct {
                 if (self.mode != .search) return false;
                 // first press flips the current behavior, then toggles
                 self.case_override = !self.effectiveCaseSensitive();
+                // Opt-in diagnostics (FOCUSZ_TRACE): the controlled driver
+                // asserts the option state, not just a repaint.
+                @import("render.zig").trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
                 self.rerunSearch();
             },
             .toggle_whole_word => {
                 if (self.mode != .search) return false;
                 self.whole_word = !self.whole_word;
+                @import("render.zig").trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
                 self.rerunSearch();
             },
             .toggle_regex_search => {
                 if (self.mode != .search) return false;
                 self.regex_search = !self.regex_search;
+                @import("render.zig").trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
                 self.rerunSearch();
             },
             // Tab has no palette meaning today (focus keeps it for the dialog
@@ -779,6 +784,25 @@ pub const Palette = struct {
                 self.input.collect(msg, wparam, lparam);
                 const consumed = self.drainInput();
                 if (msg == w.WM_SYSKEYDOWN and !consumed) return platform.defaultProc(h, msg, wparam, lparam);
+                return 0;
+            },
+            // Driver-only synthetic key (FOCUSZ_TEST_INPUT=1): the palette
+            // window has its own input table, so it needs the same hook the
+            // main window has (wparam = vk, lparam = modifier bits).
+            w.WM_APP + 0x51 => {
+                // The palette proc runs "message == frame" (collect + drain in
+                // one step, see the WM_KEYDOWN case), so the synthetic key has
+                // to be drained right here as well.
+                if (platform.testInputEnabled()) {
+                    const bits: usize = @intCast(lparam);
+                    self.input.beginFrame();
+                    self.input.collectSyntheticKey(@intCast(wparam), .{
+                        .ctrl = (bits & 1) != 0,
+                        .shift = (bits & 2) != 0,
+                        .alt = (bits & 4) != 0,
+                    });
+                    _ = self.drainInput();
+                }
                 return 0;
             },
             w.WM_PAINT => {

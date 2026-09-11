@@ -107,12 +107,16 @@ zig fmt --check src
 # 2) 分层判据（硬判据失败即 exit 1；基线模式只报告）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check_layers.ps1 -Baseline
 
-# 3) A6 受控对比（关键场景 vs P0 基线；caret 容忍区 125,55,40,70）
-$b='\tools\baseline'  # 实际用绝对路径
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\_regctl.ps1 -Scenario smoke -OutFile "$b\ctl_smoke_x.png"
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\_regctl.ps1 -Scenario wheel -Scroll down -OutFile "$b\ctl_wheel_x.png"
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\imgdiff.ps1 -A "$b\ctl_smoke_a.png" -B "$b\ctl_smoke_x.png" -Ignore '125,55,40,70'
-# 场景：smoke/typing/overlay/build/split/fonts + -Scroll down|up
+# 3) A6 受控对比（P6 起：先断言状态变化，再比像素）
+#    每个场景都会 ASSERT（窗口内容差异像素 / 窗口可见性 / FOCUSZ_TRACE 行），
+#    任一断言失败即非零退出 —— 不再可能出现"两次都一样（因为按键从未生效）"的空断言。
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_scenarios.ps1     # 12 个场景一次跑完 + 断言汇总
+# 单场景（-OutFile 必填；PNG 是应用自绘帧，2374x1529@200%DPI）：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\_regctl.ps1 -Scenario build -OutFile "$b\_x.png"
+# 场景：smoke/typing/overlay/overlay-mouse/build/split/fonts/wheel(-Scroll down|up)/
+#       palette-keys/notify-stack/global-keys/cjk
+# 抓取模式：默认 frame（FOCUSZ_FRAME_DUMP：应用自绘帧，锁屏/遮挡下依然有效且必定是最新）；
+#           -ScreenCapture 回到旧的 CopyFromScreen；不指定时不再用 PrintWindow（对 D2D swapchain 会返回旧表面）。
 
 # 4) 帧耗时（A9；阈值 ±10%%，对照 tools/baseline/frame_stats_*.txt）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\_regctl.ps1 -Scenario wheel -Scroll down -FrameStats "$b\frame_stats_wheel_new.txt" -OutFile "$b\ctl_wheel_fs.png"
@@ -129,8 +133,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\_regctl.ps1 -Scenari
    `[System.IO.File]::ReadAllText($p,[Text.Encoding]::UTF8)` + `WriteAllText($p,$t,$utf8NoBom)`。
 3. **Zig `.{ }` 与枚举**：非穷尽枚举（`_,`）才允许 `@enumFromInt`；`platform.Handle`（HWND）与
    `w.HANDLE` 是不同类型，文件/进程句柄类薄封装用 `w.HANDLE`。
-4. **A6 前先断言状态变化**（FINDINGS #2b）：`_regctl.ps1` 的 build 场景 `Ctrl+B` 从未生效，
-   三次采集全 IDENTICAL——修好它（或改用 `_reg.ps1` 人工确认）再把它当判据。
+4. **A6 前先断言状态变化**（FINDINGS #2b，P6 已闭环）：`_regctl.ps1` 的 build 场景 `Ctrl+B` 曾从未生效，
+   三次采集全 IDENTICAL。P6 的根因与修法（见 FINDINGS #2b/CLAIMS-AUDIT §5）：
+   ①驱动注入路径（改用 queued PostMessage + `FOCUSZ_TEST_INPUT` 合成修饰位）；
+   ②抓取路径（PrintWindow 对 D2D flip-model swapchain 返回旧表面，改用 `FOCUSZ_FRAME_DUMP`）；
+   ③每个"应有变化"的动作都跟一条 ASSERT。**任何新场景都必须带断言**，否则视为未完成。
 5. **caret 容忍区**：`-Ignore 125,55,40,70`（块状光标 5s 闪烁周期，相位不可控）；不要把容忍区放大到整行。
 6. **不要回退既定设计**：palette/notify 保留独立 OS 窗口；`render.zig` 双后端不搬；`paint.zig` 不改名；
    不做 hwnd 隐式化（除非按 FINDINGS #9 单独评估）。

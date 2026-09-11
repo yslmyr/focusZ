@@ -128,6 +128,17 @@ pub const Input = struct {
         return self.events[self.count - 1];
     }
 
+    /// Driver-only synthetic key (WM_APP_TEST_KEY, see the FOCUSZ_TEST_INPUT
+    /// switch in platform). Identical to a plain key press except that the
+    /// modifiers come from the message instead of GetKeyState - the controlled
+    /// driver needs that when the desktop is locked and injected modifiers
+    /// never reach this thread. Not reachable in a normal run: main.zig only
+    /// forwards the message when the switch is on.
+    pub fn collectSyntheticKey(self: *Input, vk: u32, mods: Mods) void {
+        self.mods = mods;
+        self.push(windows.fromKey(vk, 0, mods, false));
+    }
+
     /// Collection from a raw window message: every input message class the main
     /// window sees becomes an Event (non-input messages are ignored). The
     /// modifiers are sampled HERE, while the message is the newest one - the

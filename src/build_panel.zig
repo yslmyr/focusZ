@@ -192,6 +192,13 @@ pub fn finishBuild(a: *App, hwnd: w.HWND) void {
 
     a.build.error_count = build.parseErrors(a.build.text, &a.build.errors);
     a.build.error_idx = 0;
+    // Opt-in diagnostics (FOCUSZ_TRACE): the controlled driver asserts the
+    // whole build lifecycle on this line instead of guessing from pixels.
+    @import("render.zig").trace("build done exit={d} errors={d} bytes={d}", .{
+        work.build_exit_code,
+        a.build.error_count,
+        a.build.text.len,
+    });
 
     var msg: [96]u8 = undefined;
     const note = blk: {
@@ -239,6 +246,14 @@ pub fn gotoBuildError(a: *App, hwnd: w.HWND, forward: bool) void {
         a.build.error_idx = (a.build.error_idx + a.build.error_count - 1) % a.build.error_count;
     }
     const err = a.build.errors[a.build.error_idx];
+    // Opt-in diagnostics (FOCUSZ_TRACE): exact error-navigation evidence (the
+    // pixel effect is only a caret move when the target file is already open).
+    @import("render.zig").trace("build error jump file={s} line={d} idx={d}/{d}", .{
+        err.file,
+        err.line,
+        a.build.error_idx,
+        a.build.error_count,
+    });
     openFile(a, err.file) catch {
         // relative path? try as-is relative to cwd (already the case)
         return;

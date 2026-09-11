@@ -62,6 +62,7 @@ pub const setFullscreen = impl.setFullscreen;
 pub const dcClientRect = impl.dcClientRect;
 pub const postRaw = impl.postRaw;
 pub const readEnv = impl.readEnv;
+pub const testInputEnabled = impl.testInputEnabled;
 pub const writeFile = impl.writeFile;
 pub const createFileW = impl.createFileW;
 pub const closeHandle = impl.closeHandle;

@@ -434,6 +434,27 @@ pub fn readEnv(name: [*:0]const u16, buf: []u16) usize {
     return n;
 }
 
+/// Test-only input switch (FOCUSZ_TEST_INPUT=1), resolved once.
+///
+/// The controlled regression driver (tools/_regctl.ps1) sometimes runs against
+/// a LOCKED desktop. Injected modifier state then goes to the secure desktop,
+/// so GetKeyState in this thread stays 0 and windows.modsNow() cannot drive
+/// Ctrl/Alt bindings. With this switch on, the driver may post WM_APP_TEST_KEY
+/// (vk in wparam, modifier bits in lparam) and input.zig will collect the key
+/// with those explicit modifiers. Unset in normal runs, so the hook is inert
+/// in production; it never changes what a real key press does.
+var test_input_checked: bool = false;
+var test_input_enabled: bool = false;
+pub fn testInputEnabled() bool {
+    if (!test_input_checked) {
+        test_input_checked = true;
+        var buf: [8]u16 = @splat(0);
+        const n = readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_TEST_INPUT"), &buf);
+        test_input_enabled = n == 1 and buf[0] == '1';
+    }
+    return test_input_enabled;
+}
+
 /// Overwrite `path` with `bytes`; false on any failure.
 pub fn writeFile(path: [*:0]const u16, bytes: []const u8) bool {
     const h = w.CreateFileW(

@@ -109,6 +109,10 @@ pub fn executeCommand(a: *App, cmd: commands.Command) void {
 }
 
 pub fn execute(a: *App, action: commands.CommandId) void {
+    // Opt-in diagnostics (FOCUSZ_TRACE): one line per executed command. The
+    // controlled driver asserts on this for keys whose effect is not a pixel
+    // change (F8/Shift-F8 error navigation with no error list yet).
+    render.trace("action {s}", .{@tagName(action)});
     const hwnd = a.window.hwnd;
     // Shift comes from the event that triggered the command (P2b-2): the
     // dispatcher installs the triggering event's modifiers on a.input before

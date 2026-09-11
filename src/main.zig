@@ -277,6 +277,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         w.WM_SIZE => {
             a.window.client_w = @intCast(lparam & 0xFFFF);
             a.window.client_h = @intCast((lparam >> 16) & 0xFFFF);
+            // Opt-in diagnostics: the controlled driver needs the APP's client
+            // size (it is DPI aware, the driver process is not, so GetClientRect
+            // is virtualized there and cannot be used for click coordinates).
+            render.trace("client {d}x{d}", .{ a.window.client_w, a.window.client_h });
             clampScroll(
                 a,
             );
@@ -302,6 +306,21 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // keep their synchronous handling above and below.
         w.WM_KEYDOWN, w.WM_SYSKEYDOWN, w.WM_KEYUP, w.WM_SYSKEYUP, w.WM_CHAR, w.WM_LBUTTONDBLCLK, w.WM_LBUTTONDOWN, w.WM_LBUTTONUP, w.WM_MOUSEMOVE, w.WM_MOUSEWHEEL, 0x020E, 0x02A3 => {
             a.input.collect(msg, wparam, lparam);
+            return 0;
+        },
+        // Driver-only synthetic key (FOCUSZ_TEST_INPUT=1): wparam = vk,
+        // lparam = modifier bits (1 ctrl, 2 shift, 4 alt). See
+        // Input.collectSyntheticKey for why the controlled driver needs it and
+        // why it is inert without the switch.
+        w.WM_APP + 0x51 => {
+            if (platform.testInputEnabled()) {
+                const bits: usize = @intCast(lparam);
+                a.input.collectSyntheticKey(@intCast(wparam), .{
+                    .ctrl = (bits & 1) != 0,
+                    .shift = (bits & 2) != 0,
+                    .alt = (bits & 4) != 0,
+                });
+            }
             return 0;
         },
         w.WM_PAINT => {

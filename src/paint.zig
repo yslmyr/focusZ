@@ -201,6 +201,45 @@ pub fn lineContentBig(a: *App, line: usize, stack: []u8, heap: *?[]u8) []const u
     return a.workspace.buffer.lineSlice(line, h);
 }
 
+/// Opt-in frame dump (FOCUSZ_FRAME_DUMP=<path>): after every presented frame
+/// write the back buffer as raw BGRA (top-down, w*h*4 bytes) plus
+/// "<path>.size" holding "WxH". The controlled regression driver compares
+/// these dumps: it is the frame the APP rendered, independent of DWM
+/// composition (PrintWindow returns a stale surface for the flip-model
+/// swapchain while the desktop is locked or the window is occluded).
+/// Nothing happens unless the variable is set; it is a diagnostic, like
+/// FOCUSZ_FRAME_STATS / FOCUSZ_TRACE.
+var frame_dump: [512]u16 = @splat(0);
+var frame_dump_len: usize = 0;
+var frame_dump_checked: bool = false;
+fn frameDumpPath() ?[*:0]const u16 {
+    if (!frame_dump_checked) {
+        frame_dump_checked = true;
+        const n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_FRAME_DUMP"), &frame_dump);
+        if (n > 0 and n < frame_dump.len - 1) frame_dump_len = n;
+    }
+    if (frame_dump_len == 0) return null;
+    return @ptrCast(&frame_dump);
+}
+
+fn dumpFrame(a: *App, wpx: i32, hpx: i32) void {
+    const path = frameDumpPath() orelse return;
+    if (wpx <= 0 or hpx <= 0) return;
+    const pixels = a.renderer.readbackPixels(a.allocator) catch return;
+    defer a.allocator.free(pixels);
+    _ = platform.writeFile(path, std.mem.sliceAsBytes(pixels));
+    // "<path>.size" carries the dimensions the raw dump does not.
+    var sbuf: [512]u16 = @splat(0);
+    var i: usize = 0;
+    while (i < frame_dump_len and i + 8 < sbuf.len) : (i += 1) sbuf[i] = frame_dump[i];
+    const suffix = std.unicode.utf8ToUtf16LeStringLiteral(".size");
+    for (suffix, 0..) |c, k| sbuf[i + k] = c;
+    sbuf[i + suffix.len] = 0;
+    var nbuf: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&nbuf, "{d}x{d}\n", .{ wpx, hpx }) catch return;
+    _ = platform.writeFile(@ptrCast(&sbuf), text);
+}
+
 pub fn paint(a: *App, hdc: w.HDC) void {
     // P0b: 帧耗时样本（FOCUSZ_FRAME_STATS 未设置时 record 是空操作）
     const frame_t0 = viewport.qpcNow();
@@ -268,7 +307,7 @@ pub fn paint(a: *App, hdc: w.HDC) void {
     a.painter.inc_pending = .none;
     a.painter.need_full = false;
     a.painter.scroll_frame_clean = true; // back buffer matches current state
-
+    dumpFrame(a, wpx, hpx); // FOCUSZ_FRAME_DUMP: no-op unless set
 }
 
 /// Full (non-incremental) render of the whole window into the back buffer.
