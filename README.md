@@ -1,5 +1,46 @@
 # focusZ (Zig + GDI+)
 
+## Ctrl+F 查找框直输英文无效、仅 IME 可进：overlay 吞字符键武装回声预算（用户实机报告，2026-09-11）
+
+**现象**：Ctrl+F 打开的查找框里直接敲英文**一个都不进**；切到输入法（中文模式）组字提交反而能正常入框。
+
+**真因**：`overlay.handleKey` 对所有按键无条件 `return true`（`overlay.zig`）。分发器
+`drainInputFrame → noteKeyboardOutcome(handled=true)` 据此给**可打印键**武装 1 个回声抑制额度
+（`text_input_count`），于是每个字符 keydown 紧随到达的**真实 WM_CHAR** 在 50ms TTL 内被
+`Input.next()` 当回声丢弃，永远到不了 `overlay.handleText`。IME 侥幸能进：组字吃掉了 keydown 的
+回声时机，提交串晚于 TTL，额度已作废。FINDINGS #16 修的"首字被吃"是同一机制的预算**挂起**，
+本条是预算**每键必中**。诊断细节见 FINDINGS #20。
+
+**对照 focus**：`go_to_line_dialog.jai:16` 把普通键交还内层 Text_Input（返回 **false**），字符经
+TEXT_INPUT 事件入框；只有真正消费的键返回 true。
+
+**修法**（两处）：
+1. `overlay.handleKey` 尾部 `wantsTextInput(ev)`：无 Ctrl/Alt 且产生文本的键（printable KeyCode；
+   OEM/小键盘键 KeyCode 非 printable、按 VK 段补齐）返回 **false** 放行，其余维持原消费。
+2. 删掉 `widgets/mod.zig keyEvent` 里对 overlay 的二次路由：widget 分支已给过 overlay 首否决权，
+   落空的键按 focus 的主循环走**全局键表**（裸键表无字母绑定、legacy switch 默认 false，穿透安全）。
+
+**红/绿**：新增单测 `plain characters typed in an overlay reach its field`（main.zig，逐字符
+KEYDOWN+WM_CHAR —— 既有测试只投裸 WM_CHAR，真键盘从不产生那种序列，所以一直绿着）
+修复前红：字段只剩 `"."`（OEM 键 count=0 幸存、字母被吃）；`zig build test-render` 修复后 **86/86**。
+
+**受控场景**：`overlay` 追加 `Send-Key` 直输两键 + `overlay text cp=` trace 计数断言（恰 7 条：
+`const` 5 + keydown 直输 2），单跑 **5/5**。全量 `run_scenarios.ps1`：键盘相关场景全绿
+（typing 2/2、overlay 5/5、global-keys 13/13、palette-keys 12/12、cjk 5/5）；失败均为环境/既有：
+`blur` 5 条（前台被抢，需空闲桌面，见上一节）、`overlay-mouse-still-open` 1 条（100000 阈值对本次
+24450 的开框像素差失配 —— **用修复前二进制复跑同样失败**，与本修复无关；其意图已由同场景
+`inside-keeps-open` 覆盖）。
+
+**同批登记（未修）**：用户先报"Ctrl+Shift+F 直接卡死"，复测不能复现。嫌疑是 `openSearchPalette`
+在 UI 线程同步枚举 + 读盘（上限 64MB），冷盘时表现为秒级以上停顿；复现脚本
+`tools/repro_csF.ps1` 已留库，复现前不动代码。见 FINDINGS #21。
+
+**验收（本批）**：`zig build` ✓；`zig build test` **69/69**；`zig build test-render` **86/86**；
+`zig fmt --check src` 干净；`check_layers.ps1` PASS。
+
+**仍需人工确认**：Ctrl+F / Ctrl+G / Ctrl+H 各 overlay 直接敲英文、数字、空格、`./[` 等 OEM 符号
+是否入框；带 Shift 的符号（`?` `>`）与中文 IME 提交是否照常。
+
 ## 失焦"隐藏末行"：滚动 tween 落点把 (scroll_line, scroll_px) 拆成一行（用户实机报告，2026-09-10）
 
 **现象**：光标停在文件最后一行时，编辑器窗口**失去焦点**后末行消失，只剩倒数第二行贴在底部。

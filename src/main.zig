@@ -894,6 +894,91 @@ test "one input frame drives the key table, the overlay and the buffer" {
     try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor); // untouched: no cut
 }
 
+test "plain characters typed in an overlay reach its field" {
+    // User report (2026-09-11): with the find overlay open, direct English
+    // typing never reached the field; IME commits did. overlay.handleKey
+    // claimed EVERY key press, so noteKeyboardOutcome armed the echo budget
+    // for each character key and Input.next() dropped the WM_CHAR that
+    // followed its keydown (within the 50 ms TTL). The IME path worked only
+    // because its commit lands after the TTL. The older "one input frame"
+    // test above collects bare WM_CHARs without the per-character keydowns -
+    // a sequence a real keyboard never produces - which is why it never
+    // caught this.
+    const alloc = std.testing.allocator;
+    const ev = @import("input/event.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello const world\n" ** 40);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Frame 1: Ctrl+F opens the find overlay; its 0x06 echo spends the budget
+    // the keydown armed (the same message sequence as the test above).
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('F'),
+        .vk = 'F',
+        .mods = .{ .ctrl = true },
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x06, 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
+
+    // Frame 2: type "ok." the way a real keyboard does - a KEYDOWN then its
+    // WM_CHAR per character. The '.' keydown carries an OEM vk (0xBE) whose
+    // KeyCode is not printable, covering the OEM half of the text-key test.
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('O'),
+        .vk = 'O',
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 'o', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('K'),
+        .vk = 'K',
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 'k', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = .oem_period,
+        .vk = 0xBE,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, '.', 0);
+    drainInputFrame(a);
+    try std.testing.expectEqualStrings("ok.", a.overlay.text[0..a.overlay.len]);
+
+    // Frame 3: Enter still commits (the overlay keeps consuming it) and its
+    // 0x0D echo never becomes field text. "ok." is not in the buffer, so a
+    // correct commit finds no match and leaves the cursor untouched.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13, .text_input_count = 0 });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x0D, 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.anchor);
+}
+
 test "a consumed chord does not eat the next typed character" {
     // User report (2026-09-10): after Ctrl+Alt+X (split) the FIRST character
     // typed in the new pane vanished, later ones were fine. The chord is

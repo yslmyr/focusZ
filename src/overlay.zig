@@ -149,7 +149,30 @@ pub fn handleKey(a: *App, ev: input.Event) bool {
         else => {},
     }
     invalidate(a, hwnd);
+    // focus's dialogs type through the TEXT_INPUT event: go_to_line_dialog
+    // returns the inner Text_Input's verdict - false for plain keys - and the
+    // character arrives as WM_CHAR (go_to_line_dialog.jai:16). Claiming such a
+    // key here instead arms the echo budget in noteKeyboardOutcome, and
+    // Input.next() drops that WM_CHAR within its 50 ms TTL: the 2026-09-11
+    // report "Ctrl+F accepts IME commits but no direct English" (the IME only
+    // worked because its commit lands after the TTL).
+    if (wantsTextInput(ev)) return false;
     return true;
+}
+
+/// Whether this keydown's WM_CHAR is text the field should receive: no
+/// Ctrl/Alt, and a key that types a character. KeyCode.isPrintable covers
+/// A-Z / 0-9 / space / punctuation; OEM and numpad keys get named KeyCode
+/// values (not printable) but their WM_CHAR is the typed character, so they
+/// are matched by vk.
+fn wantsTextInput(ev: input.Event) bool {
+    if (ev.mods.ctrl or ev.mods.alt) return false;
+    if (ev.key.isPrintable()) return true;
+    const vk = ev.vk;
+    return (vk >= 0x60 and vk <= 0x69) or // VK_NUMPAD0..9 (NumLock on)
+        (vk >= 0xBA and vk <= 0xC0) or // VK_OEM_1..VK_OEM_8 (;=,-./` etc.)
+        (vk >= 0xDB and vk <= 0xDF) or // VK_OEM_4..VK_OEM_8 ([ \ ] ')
+        vk == 0xE2; // VK_OEM_102 (<>| on non-US layouts)
 }
 
 /// WM_CHAR while an overlay is open: the replace overlay's second field edits
@@ -160,6 +183,10 @@ pub fn handleText(a: *App, cp: u16) bool {
     if (cp >= 0x20 and cp != 0x7F) {
         var buf: [4]u8 = undefined;
         if (a.window.surrogate_combiner.feed(cp, &buf)) |s| {
+            // Opt-in diagnostics (FOCUSZ_TRACE): a character reached the
+            // overlay's field through the WM_CHAR path. The controlled driver
+            // asserts on this line for direct (non-IME, non-paste) typing.
+            render.trace("overlay text cp=0x{X} bytes={d} kind={s}", .{ cp, s.len, @tagName(a.overlay.kind) });
             if (into_replace and a.overlay.replace_len + s.len < a.overlay.replace_text.len) {
                 @memcpy(a.overlay.replace_text[a.overlay.replace_len..][0..s.len], s);
                 a.overlay.replace_len += s.len;

@@ -507,7 +507,19 @@ switch ($Scenario) {
     Start-Sleep -Milliseconds 500
     $c = Shot-Win
     Assert-Change 'overlay-typed' $b $c 100 'the filter text is drawn'
-    $frameA = $c
+    # Direct typing: Send-Key posts keydown + WM_CHAR + keyup per character -
+    # the sequence a real keyboard sends (Send-Text above posts bare WM_CHARs,
+    # which is why it never caught the 2026-09-11 regression where the overlay
+    # claimed the character keydowns and the echo budget ate their WM_CHARs;
+    # only IME commits landed). The trace asserts the characters really
+    # reached overlay.handleText: 5 from 'const' + 2 keydown-driven.
+    Send-Key 79 0
+    Send-Key 75 0
+    Start-Sleep -Milliseconds 500
+    $d = Shot-Win
+    Assert-Change 'overlay-keydown-typed' $c $d 100 'keydown-driven characters are drawn'
+    Assert-Trace 'overlay-keydown-trace' 'overlay text cp=' 7
+    $frameA = $d
   }
   'overlay-mouse' {
     $a = Shot-Win

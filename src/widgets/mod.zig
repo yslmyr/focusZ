@@ -91,9 +91,11 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
     // (what used to be GetKeyState(VK_SHIFT)), so with a batched press/release
     // pair the key's own state wins over the state at dispatch time.
     a.input.mods = ev.mods;
-    // System keys never take the overlay branch (the old WM_SYSKEYDOWN path
-    // went straight to the focus keymap).
-    if (!ev.system and a.overlay.kind != .none) return overlay.handleKey(a, ev);
+    // No overlay branch here: dispatch already gave the overlay (the active
+    // widget) first refusal above. A key it declined - a plain character whose
+    // WM_CHAR is the field's input - must reach the global key table like
+    // focus's main loop (main.jai: "if !handled ... map_event_to_action"), not
+    // bounce back into the overlay.
     const decision = a.keymap.mapEventToAction(.editors, ev);
     if (decision.build_index) |idx| {
         @import("../build_panel.zig").runBuildIndex(a, a.window.hwnd, idx);

@@ -306,3 +306,34 @@
 
 
 
+
+## 20. overlay 声称消费了字符键 —— 回声预算吃掉查找框的直输英文（用户报告；本批已修）
+
+- **现象**（2026-09-11 用户报告）：Ctrl+F 打开的查找框里**直接敲英文无效**，切输入法反而能进。
+- **根因**：`overlay.handleKey` 对**所有**按键 `return true`（含普通字符键）。分发器据此在
+  `noteKeyboardOutcome` 里武装 `text_input_count`（可打印键 = 1）个回声抑制额度，于是紧随 keydown
+  到达的**真实 WM_CHAR**（50ms TTL 内）被 `Input.next()` 当回声丢弃 —— 字符永远到不了
+  `overlay.handleText`。IME 能进只是侥幸：组字吞掉了 keydown 的回声时机，提交串晚于 TTL 到达，
+  额度已作废。OEM 键（`.` `/` `[`）当时反而幸存：其 KeyCode 非 printable，`text_input_count=0`，
+  武装 0 个额度。
+- **对照 focus**（`go_to_line_dialog.jai:16`）：dialog 把普通键交还给内层 Text_Input（返回 false），
+  字符经 TEXT_INPUT 事件入框；只有真正消费的键（Enter/Esc/Backspace/方向…）返回 true。
+- **修法**：① `overlay.handleKey` 尾部判定 `wantsTextInput`（无 Ctrl/Alt 且产生文本：printable
+  KeyCode + OEM/小键盘 VK 段）→ 返回 false 放行；② 删掉 `widgets/mod.zig keyEvent` 里对 overlay 的
+  二次路由（widget 分支已给过 overlay 首否决权，落空键应按 focus 走全局键表，而不是弹回 overlay）。
+- **测试盲区（为什么一直没发现）**：单测 `one input frame drives...` 与场景 `Send-Text` 都只投
+  **裸 WM_CHAR**（真键盘从不产生这种序列——每个字符自带 KEYDOWN）。新增单测
+  `plain characters typed in an overlay reach its field` 逐字符模拟 KEYDOWN+WM_CHAR（修复前红：
+  字段只剩 `"."`）；场景 `overlay` 追加 `Send-Key` 直输 + `overlay text cp=` trace 计数断言（=7）。
+
+## 21. Ctrl+Shift+F "直接卡死"（用户报告；未复现，未修）
+
+- **现象**（2026-09-11 用户报告，紧接 #20 之前）：Ctrl+Shift+F（`search_in_project` →
+  `openSearchPalette`）"直接卡死"。随后用户复测**不能复现**。
+- **已做**：`tools/repro_csF.ps1`（起 exe → 投 Ctrl+Shift+F → 轮询 `IsHungAppWindow`/WM_NULL 探针/
+  CPU 时间 30 秒）保留在库；本机在 focusZ 仓库文件上跑无挂起。
+- **嫌疑（未证实，按系统化调试流程不下结论）**：`openSearchPalette` 在 UI 线程**同步**做
+  `refreshFileList`（向上找项目根后 `listFilesRecursive` 深度 8 递归枚举）+ `buildSearchCache`
+  （逐文件读盘，上限 64MB）。冷缓存/慢盘/解析出超大根目录时表现为秒级到分钟级的"卡死"。
+  复现前不动代码；若再发，先跑 repro 脚本看 CPU 是否在涨（忙等 vs 阻塞），再决定是否把
+  快照挪后台线程。
