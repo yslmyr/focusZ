@@ -155,6 +155,17 @@ pub fn handleText(a: *App, cp: u16) bool {
     if (cp >= 0x20 and cp != 0x7F) {
         var buf: [4]u8 = undefined;
         if (a.window.surrogate_combiner.feed(cp, &buf)) |s| {
+            // Opt-in diagnostics (FOCUSZ_TRACE): the WM_CHAR path delivered a
+            // complete character. The controlled driver asserts on this line
+            // for CJK/emoji injection (a surrogate pair reports once, with the
+            // combined codepoint) and that the buffer really grew by the UTF-8
+            // length of that codepoint.
+            const full_cp = std.unicode.utf8Decode(s) catch 0xFFFD;
+            @import("../render.zig").trace("text_input cp=0x{X} bytes={d} cursor={d}", .{
+                full_cp,
+                s.len,
+                a.workspace.editor.cursor,
+            });
             // focus: auto-close brackets/quotes + surround selection
             if (handleAutoClose(a, hwnd, s)) {
                 afterEdit(a, hwnd);

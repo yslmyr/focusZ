@@ -658,6 +658,20 @@ switch ($Scenario) {
     Assert-Ok 'gk-alive' ('process alive=' + (-not $proc.HasExited))
     $frameA = $g
   }
+  'cjk' {
+    $a = Shot-Win
+    Send-Chars @(0x4F60, 0x597D, 0xFF0C, 0x4E16, 0x754C)
+    Start-Sleep -Milliseconds 600
+    $b = Shot-Win
+    Assert-Change 'cjk-glyphs-painted' $a $b 800 'CJK glyphs drawn in the first text row'
+    Send-Chars @(0xD83D, 0xDE00)
+    Start-Sleep -Milliseconds 600
+    $c = Shot-Win
+    Assert-Change 'emoji-glyph-painted' $b $c 200 'emoji glyph drawn'
+    Assert-Trace 'cjk-text-input-traced' 'text_input cp=0x4F60' 1
+    Assert-Trace 'emoji-text-input-traced' 'text_input cp=0x1F600' 1
+    $frameA = $c
+  }
   default {
     Write-Output ('UNKNOWN_SCENARIO ' + $Scenario)
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
