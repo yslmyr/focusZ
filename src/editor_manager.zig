@@ -131,8 +131,19 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
 // ---- clipboard (CF_UNICODETEXT via Win32) ----
 pub fn clipboardCopy(a: *App, text: []const u8) void {
     if (text.len == 0) return;
-    var wbuf: [1024 * 64]u16 = undefined;
-    const n = render.toUtf16(text, &wbuf);
+    // Exact UTF-16 sizing: the fixed 64K-unit stack buffer silently
+    // truncated ~128KB+ selections (toUtf16 just stops at the edge) - pasting
+    // that elsewhere lost the tail, and pasting it back + saving overwrote
+    // the file with the truncation (adversarial review r2, P0-4).
+    var units: usize = 0;
+    var it = std.unicode.Utf8Iterator{ .bytes = text, .i = 0 };
+    while (it.nextCodepoint()) |cp| units += if (cp < 0x10000) @as(usize, 1) else 2;
+    if (units == 0) return;
+    // +2 headroom: toUtf16 stops while fewer than 2 units remain, so an
+    // exact-size buffer would drop a trailing surrogate pair.
+    const wbuf = a.allocator.alloc(u16, units + 2) catch return;
+    defer a.allocator.free(wbuf);
+    const n = render.toUtf16(text, wbuf);
     if (n == 0) return;
     platform.clipboardWrite(a.window.hwnd, wbuf[0..n]);
 }
@@ -485,16 +496,24 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
 
 // ---- copy/cut/paste (focus: no selection copies/cuts the whole line) ----
 pub fn doCopy(a: *App) void {
-    var buf: [1024 * 64]u8 = undefined;
-    var text: []const u8 = undefined;
+    var start: usize = undefined;
+    var end: usize = undefined;
     if (a.workspace.editor.hasSelection()) {
         const sel = a.workspace.editor.selection();
-        text = a.workspace.buffer.copyRange(sel.start, sel.end, &buf);
+        start = sel.start;
+        end = sel.end;
     } else {
         const lr = a.workspace.editor.currentLineRange(a.workspace.buffer);
-        text = a.workspace.buffer.copyRange(lr.start, lr.end, &buf);
+        start = lr.start;
+        end = lr.end;
     }
-    clipboardCopy(a, text);
+    // Exact-size copy, same as doCut: the fixed 64KB stack buffer silently
+    // truncated bigger selections (doCut was fixed earlier, doCopy was
+    // missed - adversarial review r2, P0-4).
+    const text = a.allocator.alloc(u8, end - start) catch return;
+    defer a.allocator.free(text);
+    const copied = a.workspace.buffer.copyRange(start, end, text);
+    clipboardCopy(a, copied);
 }
 
 pub fn doCut(a: *App, hwnd: w.HWND) void {
@@ -738,4 +757,26 @@ pub fn saveFile(a: *App) !void {
     var msg: [128]u8 = undefined;
     const note = std.fmt.bufPrint(&msg, "Saved {s}", .{std.fs.path.basename(path)}) catch "Saved";
     a.notify.push(note);
+}
+
+/// A save failure the user can see (adversarial review r2, P0-5): the bare
+/// `catch {}` at the call sites made read-only files, locked targets, full
+/// disks and overlong paths look like a silent no-op while the success path
+/// pushed "Saved ...".
+pub fn notifySaveFailure(a: *App, e: anyerror) void {
+    const path = if (a.workspace.file_paths.items.len > a.workspace.active)
+        a.workspace.file_paths.items[a.workspace.active]
+    else
+        null;
+    var msg: [160]u8 = undefined;
+    const note = std.fmt.bufPrint(&msg, "Save failed ({s}): {s}", .{
+        @errorName(e),
+        if (path) |p| std.fs.path.basename(p) else "untitled",
+    }) catch "Save failed";
+    a.notify.push(note);
+}
+
+/// saveFile with the failure notification attached.
+pub fn saveFileNotify(a: *App) void {
+    saveFile(a) catch |e| notifySaveFailure(a, e);
 }

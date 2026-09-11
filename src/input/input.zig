@@ -233,7 +233,10 @@ pub const Input = struct {
                 self.push(windows.fromHorizontalWheel(wparam));
             },
             0x02A3 => self.push(windows.fromMouseLeave()), // WM_MOUSELEAVE
-            W.WM_CLOSE => self.push(.{ .kind = .quit }),
+            // WM_CLOSE is NOT collected: wndProc handles it directly (the
+            // quit confirm, adversarial review r2 P0-6). The old push of a
+            // .quit event here was dead code - the message never reached
+            // collect(), and dispatch ignored .quit anyway.
             else => {},
         }
     }

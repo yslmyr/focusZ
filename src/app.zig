@@ -349,6 +349,13 @@ pub const App = struct {
     /// Close-unsaved-changes confirm dialog (P4: the generic confirm widget
     /// owns the answer state; OverlayKind.confirm is its painted form).
     confirm: dialog_mod.CloseDialog = .{},
+    /// Quit-unsaved-changes variant: same generic widget, its own answer
+    /// state, shown by dialog.requestQuit when any buffer is dirty
+    /// (adversarial review r2, P0-6: neither exit path asked before).
+    quit_confirm: dialog_mod.QuitDialog = .{},
+    /// A quit is waiting on the quit_confirm answer (drawn as the confirm
+    /// overlay with the quit wording, withdrawn by Cancel).
+    quit_pending: bool = false,
 
     qpc_freq: u64 = 0,
 

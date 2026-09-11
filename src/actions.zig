@@ -68,6 +68,8 @@ const rebuildRendererResources = @import("theme_manager.zig").rebuildRendererRes
 const refreshFileList = @import("search.zig").refreshFileList;
 const refreshThemeList = @import("theme_manager.zig").refreshThemeList;
 const saveFile = @import("editor_manager.zig").saveFile;
+const saveFileNotify = @import("editor_manager.zig").saveFileNotify;
+const notifySaveFailure = @import("editor_manager.zig").notifySaveFailure;
 const scrollToLineTarget = @import("viewport.zig").scrollToLineTarget;
 const splitPane = @import("editor_manager.zig").splitPane;
 const stripCrlf = @import("editor_manager.zig").stripCrlf;
@@ -123,7 +125,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .do_nothing => {},
 
         // ---- app / workspace ----
-        .quit => platform.postQuitMessage(0),
+        // The single quit choke point (adversarial review r2, P0-6): posting
+        // WM_QUIT here skipped WM_DESTROY entirely (no build shutdown, no
+        // session save, no cleanup), and neither path asked about unsaved
+        // buffers. requestQuit confirms when dirty and tears down via
+        // DestroyWindow -> WM_DESTROY otherwise.
+        .quit => @import("widgets/dialog.zig").requestQuit(a),
         .open_another_editor_instance => {
             platform.spawnSelf();
         },
@@ -645,9 +652,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.workspace.had_crlf.items.len > a.workspace.active) a.workspace.had_crlf.items[a.workspace.active] = false;
             a.workspace.editor.dirty = true;
         },
-        .save => saveFile(
+        .save => saveFileNotify(
             a,
-        ) catch {},
+        ),
         .save_as => {
             const picked = promptSaveAs(
                 a,
@@ -655,9 +662,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.workspace.file_paths.items[a.workspace.active]) |old| a.allocator.free(old);
             a.workspace.file_paths.items[a.workspace.active] = picked;
             updateTitle(a, hwnd);
-            saveFile(
+            saveFileNotify(
                 a,
-            ) catch {};
+            );
         },
         .save_all => {
             var i: usize = 0;
@@ -665,9 +672,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 if (a.workspace.file_paths.items[i] != null and a.workspace.editors.items[i].dirty) {
                     const saved = a.workspace.active;
                     a.workspace.active = i;
-                    saveFile(
+                    saveFileNotify(
                         a,
-                    ) catch {};
+                    );
                     a.workspace.active = saved;
                 }
             }
@@ -696,7 +703,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.workspace.file_paths.items[a.workspace.active] = picked;
             saveFile(
                 a,
-            ) catch {
+            ) catch |e| {
+                notifySaveFailure(
+                    a,
+                    e,
+                );
                 a.workspace.file_paths.items[a.workspace.active] = saved_path;
                 _ = saved_active;
                 return;

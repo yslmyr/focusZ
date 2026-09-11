@@ -310,11 +310,15 @@ pub fn clipboardReadUtf16(alloc: std.mem.Allocator, owner: Handle) ?[]u16 {
     if (src == null) return null;
     defer _ = w.GlobalUnlock(handle);
     const src16: [*]align(1) const u16 = @ptrCast(src);
+    // Bound the NUL scan by the allocation's real size (adversarial review
+    // r2, P0-4/P1-6): the old loop tested src16[len] BEFORE its 32768 cap,
+    // reading past a non-NUL-terminated HGLOBAL written by another process,
+    // and the cap itself silently truncated big pastes.
+    const cap = w.GlobalSize(handle) / 2;
     var len: usize = 0;
-    while (src16[len] != 0 and len < 1024 * 32) len += 1;
+    while (len < cap and src16[len] != 0) len += 1;
     const out = alloc.alloc(u16, len) catch return null;
-    var i: usize = 0;
-    while (i < len) : (i += 1) out[i] = src16[i];
+    @memcpy(out, src16[0..len]);
     return out;
 }
 

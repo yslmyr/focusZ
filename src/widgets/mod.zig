@@ -28,7 +28,7 @@ pub const ActiveWidget = enum { editors, overlay, dialog, build_panel };
 /// editors and build_panel to the same handler - the panel is a view of the
 /// editors, not a separate focus owner).
 pub fn activeWidget(a: *const App) ActiveWidget {
-    if (a.confirm.isActive()) return .dialog;
+    if (a.confirm.isActive() or a.quit_confirm.isActive()) return .dialog;
     if (a.overlay.kind != .none) return .overlay;
     return .editors;
 }

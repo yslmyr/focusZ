@@ -1366,7 +1366,12 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
     a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
 
-    const prompt: []const u8 = overlayPrompt(a.overlay.kind);
+    const prompt: []const u8 = if (a.overlay.kind == .confirm and a.quit_pending)
+        // The quit confirm shares OverlayKind.confirm with the close
+        // confirm; only the wording differs (adversarial review r2, P0-6).
+        "Unsaved changes. Quit anyway? (Y/N)"
+    else
+        overlayPrompt(a.overlay.kind);
     const px = padLeft(
         a,
     ) * 2;

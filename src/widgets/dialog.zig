@@ -137,8 +137,21 @@ pub const CloseDetails = struct {
 };
 pub const CloseDialog = GenericConfirmDialog(CloseDetails);
 
+/// Quit with unsaved changes (the X button / Alt+F4, adversarial review r2
+/// P0-6): Y discards and quits, N/Escape withdraws the quit.
+pub const QuitDetails = struct {
+    pub const question = "Unsaved changes. Quit anyway? (Y/N)";
+    pub const buttons = &[_]Button{
+        // FIRST button = the focused one = Enter's answer = the safe choice
+        .{ .label = "Cancel", .result = .cancel, .key_codes = &.{ .escape, input.KeyCode.fromAscii('N') } },
+        .{ .label = "Quit", .result = .ok, .key_codes = &.{input.KeyCode.fromAscii('Y')} },
+    };
+};
+pub const QuitDialog = GenericConfirmDialog(QuitDetails);
+
 /// Host glue: one key event while the close confirm is up.
 pub fn handleEvent(a: *App, ev: input.Event) bool {
+    if (a.quit_confirm.isActive()) return quitHandleEvent(a, ev);
     if (!a.confirm.isActive()) return false;
     if (ev.kind == .text_input) {
         _ = a.confirm.handleText(ev.utf32);
@@ -149,6 +162,64 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
     _ = a.confirm.handleKey(ev);
     answer(a, a.confirm.result);
     return true;
+}
+
+/// Same glue for the quit variant: the answer either tears the app down or
+/// withdraws the pending quit.
+fn quitHandleEvent(a: *App, ev: input.Event) bool {
+    if (ev.kind == .text_input) {
+        _ = a.quit_confirm.handleText(ev.utf32);
+        quitAnswered(a, a.quit_confirm.result);
+        return true;
+    }
+    if (ev.kind != .keyboard) return true;
+    _ = a.quit_confirm.handleKey(ev);
+    quitAnswered(a, a.quit_confirm.result);
+    return true;
+}
+
+/// Apply the quit dialog's answer. ok = discard and quit; anything pending
+/// keeps waiting; cancel withdraws the quit and keeps the session.
+fn quitAnswered(a: *App, result: ?Result) void {
+    if (result == null or result.? == .pending) return;
+    const quit = result.? == .ok;
+    a.quit_confirm.close(result.?);
+    a.quit_pending = false;
+    a.overlay.kind = .none;
+    a.overlay.len = 0;
+    if (!quit) {
+        @import("../paint.zig").invalidate(a, a.window.hwnd);
+        return;
+    }
+    finalQuit(a);
+}
+
+/// The ONE place a quit may proceed (adversarial review r2, P0-6): every
+/// path (X button's WM_CLOSE, Alt+F4's .quit action, the dialog's Y) funnels
+/// here, and teardown always happens through DestroyWindow -> WM_DESTROY so
+/// shutdownBuild / saveSession / destroyBackBuffer / cleanupGlobals cannot
+/// be skipped the way a raw PostQuitMessage did.
+pub fn finalQuit(a: *App) void {
+    a.quit_pending = false;
+    if (a.window.hwnd) |h| {
+        platform.destroyWindowRaw(h);
+    }
+    // No window (unit tests): nothing to destroy; the caller's session
+    // simply carries on.
+}
+
+/// Entry point for every quit request. Dirty buffers get the confirm first.
+pub fn requestQuit(a: *App) void {
+    for (a.workspace.editors.items) |ed| {
+        if (ed.dirty) {
+            a.quit_pending = true;
+            a.quit_confirm.show();
+            @import("../overlay.zig").openOverlay(a, .confirm);
+            a.window.last_input_tick = platform.nowTicks();
+            return;
+        }
+    }
+    finalQuit(a);
 }
 
 /// Apply the answer: only the focused/safe path keeps the buffer.

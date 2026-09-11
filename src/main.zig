@@ -274,6 +274,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             platform.quit();
             return 0;
         },
+        w.WM_CLOSE => {
+            // The X button (and any WM_CLOSE-generating path) funnels into
+            // the single quit choke point: unsaved buffers are confirmed
+            // first, and teardown always runs via DestroyWindow ->
+            // WM_DESTROY (adversarial review r2, P0-6). Passing WM_CLOSE to
+            // DefWindowProc here used to destroy the window without asking.
+            @import("widgets/dialog.zig").requestQuit(a);
+            return 0;
+        },
         w.WM_APP + 1 => {
             finishAsyncLoad(a, hwnd);
             return 0;
@@ -1079,6 +1088,61 @@ test "converting indentation to tabs emits tabs and keeps the tail honest" {
     var out2: [16]u8 = undefined;
     const text2 = buffer2.copyRange(0, buffer2.len, &out2);
     try std.testing.expectEqualStrings("\ta", text2);
+}
+
+test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
+    // Adversarial review r2, P0-6: neither exit path checked for unsaved
+    // buffers (X button: WM_CLOSE -> DefWindowProc -> DestroyWindow with no
+    // question; Alt+F4: raw PostQuitMessage that even skipped WM_DESTROY).
+    // requestQuit is the single choke point; the dirty case must confirm,
+    // and Cancel must withdraw the quit without touching the session.
+    const alloc = std.testing.allocator;
+    const ev = @import("input/event.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer app_local.workspace.editors.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Dirty buffer: the quit turns into the confirm question.
+    editor.dirty = true;
+    @import("widgets/dialog.zig").requestQuit(a);
+    try std.testing.expect(a.quit_pending);
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expectEqual(app_mod.OverlayKind.confirm, a.overlay.kind);
+
+    // 'N' answers Cancel: the quit is withdrawn, the session keeps running.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('N'), .vk = 'N' });
+    drainInputFrame(a);
+    try std.testing.expect(!a.quit_pending);
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqualStrings("hello\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+
+    // Clean buffers never show the dialog (with no window in the test the
+    // destroy step is inert; the point is no confirm appears).
+    editor.dirty = false;
+    @import("widgets/dialog.zig").requestQuit(a);
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expect(!a.quit_pending);
 }
 
 test "a consumed chord does not eat the next typed character" {
