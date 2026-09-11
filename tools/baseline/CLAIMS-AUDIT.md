@@ -102,7 +102,9 @@ FINDINGS #2b 的教训落地为**每个"按键后应有变化"的场景都必须
 | `global-keys` | Ctrl+B `diff=906660`、F5 `diff=35625`、F8/Shift+F8/F4/Shift+F4 → `build error jump file=` ×4 trace（帧变化随 caret 相位，作为旁证） |
 | `cjk` | `CJK glyphs diff=17193`、emoji `diff=16944`、`text_input cp=0x4F60`、`text_input cp=0x1F600` |
 
-> 合计 **64/64 断言通过**（12 个场景；`tools/run_scenarios.ps1` 退出码 0）。
+> 合计 **60/60 断言通过**（12 个场景；`tools/run_scenarios.ps1` 退出码 0，0 个失败场景）。
+> **勘误**：本文件与 README 初稿把总数写成 64（按场景数估算而非实测），上一条提交信息里也沿用了
+> 该数字；以本节实测的 60/60 为准（场景/断言数：1+2+3+5+6+2+2+2+12+7+13+5 = 60）。
 > 说明：`diff` 是应用自绘帧（2374x1529 @200% DPI）上的变化像素数。
 
 ## 7. 性能声称

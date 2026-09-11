@@ -28,7 +28,7 @@
 
 **验收**：`zig build test` 68/68；`zig build test-render` 71/71（D2D）/ 69+2skip（gdip）；
 `zig fmt --check src` 干净；`check_layers.ps1` 严格模式 hard-A/B/C 全 0；
-`tools/run_scenarios.ps1` 12 个场景 **64/64 断言通过**（逐项数字见该脚本输出与 CLAIMS-AUDIT.md）。
+`tools/run_scenarios.ps1` 12 个场景 **60/60 断言通过**（逐项数字见该脚本输出与 CLAIMS-AUDIT.md）。
 
 ## 四层架构落地（2026-09-10，P2b-2 / P3 / P4 / P5）
 

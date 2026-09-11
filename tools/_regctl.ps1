@@ -134,11 +134,16 @@ function Shot-Win {
     return $bytes
   }
   if ($FrameDump) {
-    [Drv]::Poke($script:hw)
-    Start-Sleep -Milliseconds 80
-    $b = Read-FrameDump
-    if ($null -ne $b) { return $b }
-    throw 'FOCUSZ_FRAME_DUMP produced no usable frame'
+    # The dump only exists after the app painted at least once, and a paint can
+    # be delayed while the app is busy (build output, file switch). Poke and
+    # retry instead of reading a half-written or absent file.
+    for ($i = 0; $i -lt 30; $i++) {
+      [Drv]::Poke($script:hw)
+      Start-Sleep -Milliseconds 120
+      $b = Read-FrameDump
+      if ($null -ne $b) { return $b }
+    }
+    throw 'FOCUSZ_FRAME_DUMP produced no usable frame within 3.6s'
   }
   $script:capW = $WinW
   $script:capH = $WinH
