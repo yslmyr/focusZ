@@ -739,8 +739,8 @@ pub const Palette = struct {
             },
             w.WM_MOUSEMOVE => {
                 // hover highlight (focus draws LIST_CURSOR_LITE under the cursor)
-                self.last_mouse_x = @intCast(lparam & 0xFFFF);
-                self.last_mouse_y = @intCast(@as(u32, @intCast(lparam >> 16)) & 0xFFFF);
+                self.last_mouse_x = @as(i16, @bitCast(@as(u16, @intCast(lparam & 0xFFFF))));
+                self.last_mouse_y = @as(i16, @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF))));
                 self.updateHoverFromY();
                 return 0;
             },
@@ -754,8 +754,8 @@ pub const Palette = struct {
             },
             w.WM_LBUTTONDOWN => {
                 // focus: press selects the row under the cursor.
-                const mx: i32 = @intCast(lparam & 0xFFFF);
-                const my: i32 = @intCast((lparam >> 16) & 0xFFFF);
+                const mx: i32 = @as(i16, @bitCast(@as(u16, @intCast(lparam & 0xFFFF))));
+                const my: i32 = @as(i16, @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF))));
                 self.last_mouse_x = mx;
                 self.last_mouse_y = my;
                 if (self.rowAt(mx, my)) |row| {
@@ -772,8 +772,8 @@ pub const Palette = struct {
             },
             w.WM_LBUTTONUP => {
                 // focus: releasing over the SAME row commits it.
-                const mx: i32 = @intCast(lparam & 0xFFFF);
-                const my: i32 = @intCast((lparam >> 16) & 0xFFFF);
+                const mx: i32 = @as(i16, @bitCast(@as(u16, @intCast(lparam & 0xFFFF))));
+                const my: i32 = @as(i16, @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF))));
                 _ = platform.releaseCapture();
                 if (self.press_idx != null) {
                     const pressed = self.press_idx;

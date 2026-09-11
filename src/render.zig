@@ -1092,8 +1092,13 @@ pub const Renderer = struct {
                 self.createBrushes(theme);
                 return;
             } else |_| {
-                // No usable DWrite text pipeline: drop to GDI+ for good.
-                self.backend = .gdip;
+                // No usable DWrite text pipeline: drop to GDI+ for good -
+                // through the FULL revert, while the backend flag still says
+                // d2d so every cached strip releases through its real type.
+                // The bare flag flip left COM bitmaps in the strip cache that
+                // later evictions passed to GdipDisposeImage (type confusion,
+                // adversarial review r2, P1-8).
+                self.revertToGdip();
             }
         }
 

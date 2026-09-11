@@ -359,3 +359,28 @@
   （vk 0x66 + WM_CHAR '6'），字段断言扩为 `ok.@6`。
 - **复核裁定**：评审称 focus 的 alt 清零在 handled 分支之外——查实为 **else 分支内**
   （main.jai 缩进 + 语义），focusZ 的 noteKeyboardOutcome 本就逐字对齐，未改。
+
+## 22. 审查 r2 的 P0/P1 落地记录（批次 0-3，本批）
+
+来源：tools/baseline/ADVERSARIAL-REVIEW-r2.md（1 主线自查 + 5 路子审 + 可执行验证）。
+按报告的落地顺序分批修复，每条先在仓库坐实再修：
+
+- **批次 0（451d107）**：P0-1 Enter 键位（plain(.enter)=open_entry 遮蔽换行分支，
+  改绑 break_line 对齐 focus 默认表）；P0-2 convertIndentation 写 '\n'、无条件补尾换行；
+  P1-1a _FORTIFY_SOURCE=0（ReleaseSafe 编不过）；P1-2 tab_size 钳制 [1,64]。
+- **批次 1（9201741）**：P0-4 剪贴板 copy/paste 两侧精确分配 + GlobalSize 判界；
+  P0-5 保存失败通知；P0-6 统一退出闸口 requestQuit（X/Alt+F4 都过脏检查与完整 teardown）；
+  P1-6 clipboardReadUtf16 判界顺序。
+- **批次 2（0e46afa）**：P0-7 replaceAll 先分配后释放；P0-8 nextOccurrence heap_cap；
+  P0-9 命中/测量按码点步进（utf16CodepointUnits/Bytes 唯一实现）；P0-10 insertTextMulti
+  watermark；P2-19 insert 行索引失败 panic。
+- **批次 3（本批）**：P1-4 requestKill 同时杀 job+进程、读循环 kill 后 5s 硬超时
+  （CancelIoEx 防 stack OVERLAPPED 悬挂）、out_read/spawn 错误路径句柄泄漏；P1-5
+  joinAsyncLoad 进 WM_DESTROY；P1-7 pointX/pointY + palette 坐标符号扩展；P1-8 的
+  makeResources DWrite 失败改走完整 revertToGdip（裸翻标志会让 strip 缓存里的 COM
+  位图走 GdipDisposeImage —— 类型混淆）。
+- **P1-8 未竟部分（有意）**：tryInitD2d 早退泄漏设备链、swapchain 创建失败白窗两条
+  保持现状 —— 报告自述其前置条件本机不可构造，重排初始化顺序对已验证的 D2D 主路径
+  回归风险大于收益。留待有真实复现再做。
+- 每批验收：`zig build test`、`zig build test-render` 双模式（ReleaseFast/ReleaseSafe）
+  全绿 + `zig fmt --check` + 受控场景。

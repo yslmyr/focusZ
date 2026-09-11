@@ -178,9 +178,15 @@ pub fn requestKill(work: *ThreadWork) void {
     work.lock();
     defer work.unlock();
     work.kill_requested = true;
+    // Kill BOTH the job and the direct child: an AssignProcessToJobObject
+    // that failed leaves an EMPTY job whose TerminateJobObject "succeeds"
+    // while killing nothing (and the else-if below never ran), and a
+    // grandchild that escaped the job can hold the pipe write end forever
+    // (adversarial review r2, P1-4).
     if (work.hjob != null) {
         _ = w.TerminateJobObject(work.hjob, 1);
-    } else if (work.hproc != null) {
+    }
+    if (work.hproc != null) {
         _ = w.TerminateProcess(work.hproc, 1);
     }
 }
@@ -268,7 +274,15 @@ fn spawnChild(work: *ThreadWork, command: []const u8, working_dir: []const u8) !
     }
 
     const out = try createPipePair(true, true);
+    errdefer { // every early exit below must release the pipe pair
+        _ = platform.closeHandle(out.ours);
+        _ = platform.closeHandle(out.child);
+    }
     const stdin = try createPipePair(false, true);
+    errdefer {
+        _ = platform.closeHandle(stdin.ours);
+        _ = platform.closeHandle(stdin.child);
+    }
 
     var si = w.STARTUPINFOW{
         .cb = @sizeOf(w.STARTUPINFOW),
@@ -338,8 +352,16 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
 
     const start = platform.nowTicks();
     const deadline: u64 = if (timeout_ms > 0) start + @as(u64, @intCast(timeout_ms)) else 0;
+    // After a kill, give the tree 5s to die and the pipe 5s to hit EOF; an
+    // orphaned grandchild holding the write end would otherwise spin this
+    // loop forever ("running..." for eternity + the UI thread joins it on
+    // quit, freezing the window; adversarial review r2, P1-4).
+    var kill_deadline: u64 = 0;
     const ev = w.CreateEventW(null, 0, 0, null);
     defer _ = platform.closeHandle(ev);
+    // Our read end must close too: it is a named-pipe instance that used to
+    // leak on every build (adversarial review r2, P3-1).
+    defer _ = platform.closeHandle(spawned.out_read);
 
     var result: PhaseResult = .exited;
     read_loop: while (true) {
@@ -368,11 +390,26 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                 work.unlock();
                 if (kill) {
                     requestKill(work);
+                    if (kill_deadline == 0) kill_deadline = platform.nowTicks() + 5000;
+                    if (platform.nowTicks() >= kill_deadline) {
+                        // EOF is never coming (the write end outlives the
+                        // tree). Cancel the pending read so the kernel is
+                        // not referencing our stack OVERLAPPED after return.
+                        _ = w.CancelIoEx(spawned.out_read, null);
+                        _ = w.WaitForSingleObject(ev, 2000);
+                        break :read_loop;
+                    }
                     continue; // wait for the EOF this kill produces
                 }
                 if (deadline != 0 and platform.nowTicks() >= deadline) {
                     requestKill(work);
                     result = .timed_out;
+                    if (kill_deadline == 0) kill_deadline = platform.nowTicks() + 5000;
+                    if (platform.nowTicks() >= kill_deadline) {
+                        _ = w.CancelIoEx(spawned.out_read, null);
+                        _ = w.WaitForSingleObject(ev, 2000);
+                        break :read_loop;
+                    }
                     continue; // EOF will arrive once the tree is dead
                 }
             }

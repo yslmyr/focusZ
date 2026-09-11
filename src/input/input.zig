@@ -242,12 +242,16 @@ pub const Input = struct {
     }
 };
 
+/// Client coordinates are SIGNED 16-bit pairs: a drag outside the top-left
+/// of the window arrives as e.g. 65531 when decoded unsigned, which used to
+/// jump the scrollbar drag to end-of-file (adversarial review r2, P1-7).
+/// Same sign-preserving decode as windows.zig's screenPoint.
 fn pointX(lparam: isize) i32 {
-    return @intCast(lparam & 0xFFFF);
+    return @as(i16, @bitCast(@as(u16, @intCast(lparam & 0xFFFF))));
 }
 
 fn pointY(lparam: isize) i32 {
-    return @intCast((lparam >> 16) & 0xFFFF);
+    return @as(i16, @bitCast(@as(u16, @intCast((lparam >> 16) & 0xFFFF))));
 }
 
 fn buttonVk(msg: u32) u32 {

@@ -47,6 +47,7 @@ const findNextMatch = @import("overlay.zig").findNextMatch;
 const replaceAll = @import("overlay.zig").replaceAll;
 const commitFindText = @import("overlay.zig").commitFindText;
 const finishAsyncLoad = @import("editor_manager.zig").finishAsyncLoad;
+const joinAsyncLoad = @import("editor_manager.zig").joinAsyncLoad;
 const actions = @import("actions.zig");
 const widgets = @import("widgets/mod.zig");
 const input_mod = @import("input/input.zig");
@@ -262,6 +263,9 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         w.WM_DESTROY => {
             a.frames.dump(qpcFreqCached(a)); // P0b: 帧耗时分位数（未启用时空操作）
             shutdownBuild(a);
+            // An async load still in flight would write into App state after
+            // main returns (adversarial review r2, P1-5): join it first.
+            joinAsyncLoad(a);
             saveSession(
                 a,
             );

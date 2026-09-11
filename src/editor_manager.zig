@@ -305,6 +305,22 @@ pub fn finishAsyncLoad(a: *App, hwnd: w.HWND) void {
     afterEdit(a, hwnd);
 }
 
+/// Join an in-flight async load and drop its content (adversarial review r2,
+/// P1-5): the thread writes a.loader.content/.done and posts to the hwnd -
+/// if the window dies mid-load nobody joined it, so it wrote into App state
+/// that main had already returned past (and the page_allocator content
+/// leaked). Runs on WM_DESTROY, before cleanupGlobals.
+pub fn joinAsyncLoad(a: *App) void {
+    if (a.loader.thread) |t| {
+        t.join();
+        a.loader.thread = null;
+    }
+    if (a.loader.content) |c| {
+        std.heap.page_allocator.free(c);
+        a.loader.content = null;
+    }
+}
+
 /// Open a file into a new buffer (or activate the existing one).
 pub fn openFile(a: *App, path: []const u8) !void {
     // already open?
