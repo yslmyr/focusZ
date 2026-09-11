@@ -337,3 +337,25 @@
   （逐文件读盘，上限 64MB）。冷缓存/慢盘/解析出超大根目录时表现为秒级到分钟级的"卡死"。
   复现前不动代码；若再发，先跑 repro 脚本看 CPU 是否在涨（忙等 vs 阻塞），再决定是否把
   快照挪后台线程。
+
+### #20 续：对抗审查跟进（同日）—— AltGr 残留 + 覆盖缺口
+
+- **审查方法**：独立评审子代理（对照 focus main.jai / go_to_line_dialog.jai / Input/windows.jai）
+  + 同类全量自查（dialog/palette/build_panel/config/trace/VK_PROCESSKEY）。
+- **Important（已修）**：`wantsTextInput` 把 Ctrl+Alt 一律当非文本键 → **AltGr 字符（欧陆布局的
+  `@ [ \` 等，Windows 报告为 Ctrl+Alt）在 overlay 里仍然打不出**。focus 的机制查实：dialog 把
+  Ctrl+Alt 键也交还（内层 Text_Input 对不认识的键返回 false）→ main.jai else 分支 arm 后被
+  `alt_pressed` 清零 → WM_CHAR 入框（focus 只收 WM_CHAR，AltGr 字符就是 WM_CHAR）。
+  修法：`wantsTextInput` 对 `ctrl and alt`（含 Shift 层）返回 true 交还；纯 Alt 仍消费
+  （Alt+A = replace-all / 加速键）。代价与 focus 相同：AltGr 撞上已绑定的 Ctrl+Alt 组合
+  （P/A/N/W/S/X/D 与和弦前缀）时动作触发而非字符入框 —— 原版亦然。
+- **Important（按 parity 记录，不修）**：用户 focus-config 可绑**无修饰键**（parseKeyCombo 接受
+  `Y action`），此时 overlay 打开时敲该键 = 动作在背后触发 + 字符被回声预算吃掉。focus 行为
+  逐字相同（declined → Action_Editors 表触发 + echo 被吃）。已在 parseKeyCombo doc 注释警示。
+- **Minor（不修，已优于原版）**：Alt+<字母> 被消费后预算挂 50ms（其回声是 WM_SYSCHAR，
+  focus 的收集器同样不收——windows.jai:251 只防哔声）。focus 无 TTL 会一直挂着；focusZ 有
+  FINDINGS #16 的 50ms TTL 兜底。
+- **覆盖缺口（已补）**：单测补 AltGr 帧（Ctrl+Alt+'Q' + WM_CHAR '@'）与小键盘帧
+  （vk 0x66 + WM_CHAR '6'），字段断言扩为 `ok.@6`。
+- **复核裁定**：评审称 focus 的 alt 清零在 handled 分支之外——查实为 **else 分支内**
+  （main.jai 缩进 + 语义），focusZ 的 noteKeyboardOutcome 本就逐字对齐，未改。

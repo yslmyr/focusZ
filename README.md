@@ -41,6 +41,15 @@ KEYDOWN+WM_CHAR —— 既有测试只投裸 WM_CHAR，真键盘从不产生那�
 **仍需人工确认**：Ctrl+F / Ctrl+G / Ctrl+H 各 overlay 直接敲英文、数字、空格、`./[` 等 OEM 符号
 是否入框；带 Shift 的符号（`?` `>`）与中文 IME 提交是否照常。
 
+**对抗审查（同日跟进）**：独立评审子代理 + 同类全量自查后修掉一个 Important 残留 ——
+**AltGr（Ctrl+Alt）字符此前仍打不进查找框**：focus 的机制是 dialog 把 Ctrl+Alt 键也交还、
+分发器 alt 在场即清预算；`wantsTextInput` 现对 `ctrl and alt` 交还（纯 Alt 仍消费，Alt+A =
+replace-all）。单测补 AltGr/小键盘帧（字段断言 `ok.@6`）。另两条按 parity 记录不修：用户
+config 绑**无修饰键**时 overlay 内敲该键会触发动作（focus 逐字相同，parseKeyCombo 已加警示）；
+Alt+字母消费后预算挂 50ms（focus 无 TTL 挂更久，我们占优）。评审称 focus 的 alt 清零在
+handled 分支外 —— 查实为 else 分支内，`noteKeyboardOutcome` 未动。复验：test 69/69、
+test-render 86/86、overlay 场景 5/5。详见 FINDINGS #20 续。
+
 ## 失焦"隐藏末行"：滚动 tween 落点把 (scroll_line, scroll_px) 拆成一行（用户实机报告，2026-09-10）
 
 **现象**：光标停在文件最后一行时，编辑器窗口**失去焦点**后末行消失，只剩倒数第二行贴在底部。

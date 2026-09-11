@@ -136,6 +136,12 @@ fn actionByName(name: []const u8) ?commands.CommandId {
 }
 
 /// Parse just the key part (`Ctrl-Shift-A`) of a binding line into a combo.
+/// An UNMODIFIED key parses fine (`Y action` -> vk='Y', no modifiers) - focus
+/// accepts those too, and both editors then fire the binding for every typed
+/// occurrence of the key (while a dialog/overlay is open as well, because
+/// declined text keys reach the global key table; the echo budget eats the
+/// character). Any text field becomes untypable for that key, so config files
+/// should only bind modified keys.
 pub fn parseKeyCombo(key_str: []const u8) ?build.KeyCombo {
     var ctrl = false;
     var shift = false;

@@ -160,12 +160,18 @@ pub fn handleKey(a: *App, ev: input.Event) bool {
     return true;
 }
 
-/// Whether this keydown's WM_CHAR is text the field should receive: no
-/// Ctrl/Alt, and a key that types a character. KeyCode.isPrintable covers
-/// A-Z / 0-9 / space / punctuation; OEM and numpad keys get named KeyCode
-/// values (not printable) but their WM_CHAR is the typed character, so they
-/// are matched by vk.
+/// Whether this keydown's WM_CHAR is text the field should receive. focus's
+/// dialogs decline plain keys AND AltGr combos (the inner Text_Input returns
+/// false for everything it doesn't handle), and the dispatcher's alt rule
+/// (noteKeyboardOutcome: budget cleared while alt is held) lets the character
+/// through. KeyCode.isPrintable covers A-Z / 0-9 / space / punctuation; OEM
+/// and numpad keys get named KeyCode values (not printable) but their WM_CHAR
+/// is the typed character, so they are matched by vk.
 fn wantsTextInput(ev: input.Event) bool {
+    // AltGr arrives as Ctrl+Alt (Windows synthesizes both); its WM_CHAR is a
+    // real character (@ [ \ on EU layouts). Plain Alt stays consumed: Alt+A
+    // is replace-all and Alt+<key> accelerators must not type.
+    if (ev.mods.ctrl and ev.mods.alt) return true;
     if (ev.mods.ctrl or ev.mods.alt) return false;
     if (ev.key.isPrintable()) return true;
     const vk = ev.vk;

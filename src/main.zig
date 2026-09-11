@@ -940,9 +940,11 @@ test "plain characters typed in an overlay reach its field" {
     drainInputFrame(a);
     try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
 
-    // Frame 2: type "ok." the way a real keyboard does - a KEYDOWN then its
+    // Frame 2: type "ok.@6" the way a real keyboard does - a KEYDOWN then its
     // WM_CHAR per character. The '.' keydown carries an OEM vk (0xBE) whose
-    // KeyCode is not printable, covering the OEM half of the text-key test.
+    // KeyCode is not printable, covering the OEM half of the text-key test;
+    // '@' arrives from AltGr (Windows reports Ctrl+Alt - the dialog must
+    // decline it so the alt rule clears the budget), '6' from the numpad.
     a.input.beginFrame();
     a.input.push(.{
         .kind = .keyboard,
@@ -964,11 +966,25 @@ test "plain characters typed in an overlay reach its field" {
         .vk = 0xBE,
     });
     a.input.collect(@import("c.zig").w.WM_CHAR, '.', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('Q'),
+        .vk = 'Q',
+        .mods = .{ .ctrl = true, .alt = true }, // AltGr
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, '@', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = .numpad_6,
+        .vk = 0x66,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, '6', 0);
     drainInputFrame(a);
-    try std.testing.expectEqualStrings("ok.", a.overlay.text[0..a.overlay.len]);
+    try std.testing.expectEqualStrings("ok.@6", a.overlay.text[0..a.overlay.len]);
 
     // Frame 3: Enter still commits (the overlay keeps consuming it) and its
-    // 0x0D echo never becomes field text. "ok." is not in the buffer, so a
+    // 0x0D echo never becomes field text. "ok.@6" is not in the buffer, so a
     // correct commit finds no match and leaves the cursor untouched.
     a.input.beginFrame();
     a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13, .text_input_count = 0 });
