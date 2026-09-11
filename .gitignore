@@ -12,6 +12,9 @@ _t.txt
 # regression tooling output (tools/_reg.ps1 & friends)
 tools/r_*.png
 tools/trace.txt
+# controlled driver runtime frame dump (FOCUSZ_FRAME_DUMP)
+tools/frame.raw
+tools/frame.raw.size
 
 # A6 baseline screenshots stay local (~6 MB); the text records are tracked
 tools/baseline/*.png
