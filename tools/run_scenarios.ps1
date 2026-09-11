@@ -36,6 +36,7 @@ $scenarios = [ordered]@{
   'notify-stack'  = @()
   'global-keys'   = @()
   'cjk'           = @()
+  'blur'          = @()
 }
 $want = @()
 if ($Only -ne '') { $want = $Only.Split(',') | ForEach-Object { $_.Trim() } }

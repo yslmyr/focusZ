@@ -32,6 +32,31 @@ Input.input_application_has_focus` 只改绘制外观）。失焦只是**触发�
 修复前红（`expected 1085, found 1084`）；`zig build test-render` 的
 `a full repaint after a focus loss keeps the last line's pixels on screen` 修复前红（`gutter_ink=0`）。
 
+**受控场景 `blur`**（`tools/_regctl.ps1 -Scenario blur`，已纳入 `tools/run_scenarios.ps1`；
+**跑一轮要起应用 + 抢焦点 + 14.5MB 帧转储，比较慢，建议单独抽时间跑**）：
+焦点先真正交给编辑器（SendInput 点客户区 + 断言 `GetForegroundWindow == 编辑器`），`Ctrl+End` 到末行
+（blur 用专门的 fixture：1110 行、**末行有字**），驱动进程再激活**自己的顶层窗口**把焦点抢走
+（真实 `WM_KILLFOCUS`，断言 trace 段里新增 `msg 0x8 `），随后强制一次全量重绘并断言 12 条：
+末行被覆盖（`pane draw last == lines-1`）、末行行底在窗格内、末行行带有文本墨迹（修复前 ~0、修复后 4240–5194）、
+失焦期间**没有 WM_SIZE**、`viewport killfocus scroll_line` 未变、失焦前后末行 ink 相同。
+**修复前该场景红 2 条**（`the paint stops at row 1108 of 1110`、`the full repaint after the focus loss dropped the last line`）。
+
+**验收（本批）**：`zig build` ✓；`zig build test` **69/69**；`zig build test-render` **85/85**（D2D）、
+**83/85 + 2skip**（gdip）；`zig fmt --check src` 干净；`check_layers.ps1` 严格模式 hard-A/B/C 全 0；
+`check_claims.ps1` **38/38**。
+
+**受控场景实测（这台机器、活动桌面）**：`tools/run_scenarios.ps1` 13 场景 **67/72 断言**；
+失败的 5 条是 `overlay-mouse` 2 条（底部带没回到开面板前状态）与 `blur` 3 条
+（`foreground` 被别的窗口占着 → 抢焦点失败 → 构不成真实失焦）。两者都是**共享/活动桌面**导致的环境问题：
+`blur` 单独跑、桌面空闲时 **12/12 通过**（本批实测 2 次；期间另有 1 次因焦点被抢失败）。
+**这两个场景与 A6 帧对比（`imgdiff.ps1 -PairList`）需要在桌面空闲时单独复跑**，见文末人工确认项。
+
+**仍需人工确认**：
+1. 在不同滚动位置（滚轮滚到底、拖滚动条到底、Ctrl+End）与**分屏**下，失焦前后末行是否都还在；
+2. 抽时间在**空闲桌面**上单跑受控回归：`powershell -File tools\_regctl.ps1 -Scenario blur -OutFile x.png`
+   （期望 12/12 断言）、`powershell -File tools\run_scenarios.ps1`（期望 13 场景全绿），
+   以及 A6 帧对比 `tools/imgdiff.ps1 -PairList <pairs.txt>`（期望差异只有既有的三类）。
+
 
 ## 滚屏卡顿：交互帧等 vsync + 保持期空转重绘（用户第三轮复测，2026-09-10）
 

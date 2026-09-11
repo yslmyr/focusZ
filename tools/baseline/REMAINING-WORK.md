@@ -114,7 +114,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\run_scenarios.ps1   
 # 单场景（-OutFile 必填；PNG 是应用自绘帧，2374x1529@200%DPI）：
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\_regctl.ps1 -Scenario build -OutFile "$b\_x.png"
 # 场景：smoke/typing/overlay/overlay-mouse/build/split/fonts/wheel(-Scroll down|up)/
-#       palette-keys/notify-stack/global-keys/cjk
+#       palette-keys/notify-stack/global-keys/cjk/blur
+#       （blur = 真实失焦：光标停在末行 -> 驱动激活自己的窗口把焦点拿走 -> 断言末行仍在，
+#         见 FINDINGS #19）
 # 抓取模式：默认 frame（FOCUSZ_FRAME_DUMP：应用自绘帧，锁屏/遮挡下依然有效且必定是最新）；
 #           -ScreenCapture 回到旧的 CopyFromScreen；不指定时不再用 PrintWindow（对 D2D swapchain 会返回旧表面）。
 

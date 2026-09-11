@@ -27,6 +27,12 @@
     .\tools\_regctl.ps1 -Scenario global-keys -OutFile x.png -TraceOut tools\baseline\trace_global.txt
     .\tools\run_scenarios.ps1                         # every asserted scenario + summary
 
+  Scenarios: smoke/typing/overlay/overlay-mouse/build/split/fonts/wheel/palette-keys/
+             notify-stack/global-keys/cjk/blur.
+  'blur' drives a REAL focus change (SendInput click on the desktop) and asserts
+  that the last line of the file is still painted afterwards - the 2026-09-10
+  report "the last line disappears when the window loses focus".
+
   Keep this file ASCII-only (FINDINGS #8).
 #>
 param(
@@ -247,6 +253,55 @@ function Assert-Trace([string]$name, [string]$pattern, [int]$minCount) {
   if ($n -lt $minCount) { Assert-Fail $name ("trace /" + $pattern + "/ count=" + $n + " (min " + $minCount + ")") }
   else { Assert-Ok $name ("trace /" + $pattern + "/ count=" + $n) }
 }
+# FOCUSZ_TRACE readers for the viewport/focus assertions (the blur scenario).
+function Trace-Lines([string]$pattern) {
+  $txt = Get-Content $env:FOCUSZ_TRACE -Raw -ErrorAction SilentlyContinue
+  if ($null -eq $txt) { return @() }
+  return @(($txt -split '\r?\n') | Where-Object { $_ -match $pattern })
+}
+# Trace lines appended AFTER a byte offset. The desktop is live: the editor can
+# lose (or a stray keystroke can reach) the focus between two steps, so a
+# scenario must look at the segment its own action produced instead of the
+# whole file.
+function Trace-From([long]$offset) {
+  if (-not (Test-Path $env:FOCUSZ_TRACE)) { return '' }
+  $fs = $null
+  try {
+    # The app keeps the trace open with FILE_SHARE_READ|FILE_SHARE_WRITE, so
+    # open it with the same share mode (File.ReadAllBytes' FileShare.Read is
+    # refused and the segment silently came back empty).
+    $fs = New-Object System.IO.FileStream($env:FOCUSZ_TRACE, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $len = $fs.Length
+    if ($offset -ge $len) { return '' }
+    $fs.Position = $offset
+    $buf = New-Object byte[] ($len - $offset)
+    $n = $fs.Read($buf, 0, $buf.Length)
+    return [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+  } catch {
+    Write-Host ('NOTE  trace segment unreadable: ' + $_.Exception.Message)
+    return ''
+  } finally {
+    if ($null -ne $fs) { $fs.Dispose() }
+  }
+}
+function Trace-Mark { if (-not (Test-Path $env:FOCUSZ_TRACE)) { return 0 } return (Get-Item $env:FOCUSZ_TRACE).Length }
+function Assert-TraceFrom([string]$name, [long]$mark, [string]$pattern, [int]$minCount) {
+  $n = ([regex]::Matches((Trace-From $mark), $pattern)).Count
+  if ($n -lt $minCount) { Assert-Fail $name ("trace segment /" + $pattern + "/ count=" + $n + " (min " + $minCount + ")") }
+  else { Assert-Ok $name ("trace segment /" + $pattern + "/ count=" + $n) }
+}
+# The last FULL pane composition the app recorded; the trace line names the row
+# range that paint actually put on the pane ("pane draw first=.. last=.."), the
+# viewport state it used and the pane geometry - the state assertion a pixel
+# diff alone cannot make (FINDINGS #2b).
+function Pane-DrawFull {
+  $found = $null
+  foreach ($line in (Trace-Lines '^pane draw ')) {
+    $m = [regex]::Match($line, 'pane draw first=(\d+) last=(\d+) lines=(\d+) rows=(\d+) extra=(\d+) scroll_line=(\d+) yoff=(-?[0-9.]+) band=(\w+) pane_h=([0-9.]+) lh=([0-9.]+)')
+    if ($m.Success -and $m.Groups[8].Value -eq 'full') { $found = $m }
+  }
+  return $found
+}
 function LParam([int]$x, [int]$y) { return [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF)) }
 # Mouse-message coordinates are SCALED by the DPI ratio when a DPI-unaware
 # process posts to a DPI-aware window (measured: clicking the overlay bar at
@@ -352,6 +407,22 @@ if ($Scenario -eq 'build' -or $Scenario -eq 'global-keys' -or $Scenario -eq 'pal
   }
   Remove-Item (Join-Path $workDir 'src\broken.zig') -ErrorAction SilentlyContinue
   Note ("build probe workdir = " + $workDir + " (zig build fails with a file(line,col) error)")
+}
+
+if ($Scenario -eq 'blur') {
+  # The blur regression needs a file whose LAST line carries TEXT: the row of
+  # that line is what disappeared, and an empty trailing line would make "the
+  # row was never drawn" invisible to the ink probe.
+  $fixtureDir = Join-Path $env:TEMP 'focusz_blurprobe'
+  New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
+  $Fixture = Join-Path $fixtureDir '_t_last.txt'
+  $blurLines = New-Object System.Collections.Generic.List[string]
+  for ($i = 1; $i -le 1109; $i++) {
+    $blurLines.Add(('line {0:d4}: const value_{0:d4} = {0} * 3; // alpha beta gamma delta' -f $i))
+  }
+  $lf = [string][char]10
+  [System.IO.File]::WriteAllText($Fixture, (($blurLines -join $lf) + $lf + 'THE LAST LINE OF THIS FILE'), (New-Object System.Text.UTF8Encoding($false)))
+  Note ('blur fixture = ' + $Fixture + ' lines=1110 (last line has text, no trailing newline)')
 }
 
 if ($ResetFixture) {
@@ -520,6 +591,157 @@ switch ($Scenario) {
     $b = Shot-Win
     Assert-Change 'wheel-scrolls' $a $b 8000 ('scroll=' + $Scroll)
     $frameA = $b
+  }
+  'blur' {
+    # User report (2026-09-10): with the caret on the last line of the file, the
+    # editor window losing the focus hid that last line - only the
+    # second-to-last stayed at the bottom. The focus loss never moved the
+    # viewport (focus only changes how the editor is drawn); it forced the next
+    # FULL repaint, and that repaint drew what the scroll tween's landing had
+    # left behind: scroll_line one row short of max_scroll while scroll_px sat
+    # exactly ON the max_scroll row boundary, so the paint covered rows
+    # [max_scroll-1, max_scroll+rows-2] and never drew the last line.
+    # Focus the editor for real first: SendInput click inside its client area,
+    # so the blur below is a genuine focus change and not a no-op on an already
+    # inactive window (measured: without this the desktop click produced no
+    # WM_KILLFOCUS at all and the scenario would assert against a stale state).
+    $fg0 = [IntPtr]::Zero
+    for ($try = 1; $try -le 3; $try++) {
+      [Drv]::RealClickClient($script:hw, 60, 60)
+      Start-Sleep -Milliseconds 400
+      $fg0 = [Drv]::GetForegroundWindow()
+      if ($fg0 -eq $script:hw) { break }
+    }
+    if ($fg0 -eq $script:hw) {
+      Assert-Ok 'blur-app-focused' ('foreground=' + $fg0 + ' is the editor')
+    } else {
+      Assert-Fail 'blur-app-focused' ('the editor is not the foreground window (' + $fg0 + '): the blur could never happen')
+    }
+    $a = Shot-Win
+    Send-Key 35 1                    # VK_END with Ctrl: caret to the last line
+    Start-Sleep -Milliseconds 900
+    $scrollBefore = -1
+    $lines = 0
+    $ink1 = -1
+    $x0 = 0; $x1 = 0; $y0 = 0; $y1 = 0
+    $d1 = Pane-DrawFull
+    if ($null -eq $d1) {
+      Assert-Fail 'blur-landing-paint' 'no full pane composition in the trace after Ctrl+End'
+    } else {
+      $first = [int]$d1.Groups[1].Value; $last = [int]$d1.Groups[2].Value
+      $lines = [int]$d1.Groups[3].Value; $rows = [int]$d1.Groups[4].Value
+      $extra = [int]$d1.Groups[5].Value; $scrollBefore = [int]$d1.Groups[6].Value
+      $yoff = [double]$d1.Groups[7].Value
+      $paneH = [double]$d1.Groups[9].Value; $lh = [double]$d1.Groups[10].Value
+      Note ('last full paint: rows ' + $first + '..' + $last + ' of ' + $lines + ' scroll_line=' + $scrollBefore + ' rows=' + $rows + ' extra=' + $extra + ' yoff=' + $yoff)
+      if ($last -eq ($lines - 1)) {
+        Assert-Ok 'blur-last-line-covered' ('the paint covers row ' + $last + ' = the LAST line of ' + $lines)
+      } else {
+        Assert-Fail 'blur-last-line-covered' ('the paint stops at row ' + $last + ' of ' + $lines + ': the last line is NOT drawn')
+      }
+      Update-MouseScale
+      $padTop = 2.0 * $script:mouseScale
+      # Anchor the probe on the LAST LINE OF THE FILE (not on the last row the
+      # paint covered): when the paint stops one row short, the band must land
+      # on the row the last line SHOULD occupy.
+      $rowY = $padTop + (($lines - 1) - $first) * $lh + $yoff
+      $y0 = [int][Math]::Ceiling($rowY)
+      $y1 = [int][Math]::Floor([Math]::Min($rowY + $lh - 1.0, $paneH - 1.0))
+      if (($rowY + $lh) -le ($paneH + 0.01)) {
+        Assert-Ok 'blur-last-row-inside-pane' ('row y=' + [Math]::Round($rowY, 1) + '..' + [Math]::Round($rowY + $lh, 1) + ' fits pane h=' + $paneH)
+      } else {
+        Assert-Fail 'blur-last-row-inside-pane' ('row y=' + [Math]::Round($rowY, 1) + '..' + [Math]::Round($rowY + $lh, 1) + ' overflows pane h=' + $paneH)
+      }
+      # Pixel witness: the text of the LAST line must be inked (the blur fixture
+      # ends with "THE LAST LINE OF THIS FILE"). x starts past the caret block
+      # and stops short of the scrollbar column; the reference pixel is empty
+      # pane background inside the band.
+      $x0 = [int](80.0 * $script:mouseScale)
+      $x1 = [int]($script:capW - 120)
+      $shot1 = Shot-Win
+      $ink1 = [Drv]::InkOf($shot1, $script:capW, $x0, $y0, ($x1 - $x0), ([Math]::Max(1, $y1 - $y0)), ($script:capW - 200), [int](($y0 + $y1) / 2))
+      if ($ink1 -ge 1000) {
+        Assert-Ok 'blur-last-line-ink-before' ('ink=' + $ink1 + ' in the last row band y=' + $y0 + '..' + $y1)
+      } else {
+        Assert-Fail 'blur-last-line-ink-before' ('ink=' + $ink1 + ' in the last row band y=' + $y0 + '..' + $y1 + ': the last line has no pixels')
+      }
+    }
+    # A REAL focus change: SendInput click on the desktop next to the window, so
+    # the app receives genuine WM_ACTIVATE / WM_NCACTIVATE / WM_KILLFOCUS.
+    # The desktop is live: a stray click/keystroke can take the focus away
+    # between the steps above. Take it back so the blur below is a REAL focus
+    # change instead of a no-op on an already inactive window (measured: an
+    # unfocused editor never receives WM_KILLFOCUS and the scenario would
+    # silently assert against a stale state - the FINDINGS #2b lesson).
+    for ($try = 1; $try -le 5; $try++) {
+      if ([Drv]::GetForegroundWindow() -eq $script:hw) { break }
+      Note ('the editor lost the focus before the blur step: re-focusing (try ' + $try + ')')
+      [Drv]::RealClickClient($script:hw, 60, 60)
+      Start-Sleep -Milliseconds 400
+    }
+    $fgNow = [Drv]::GetForegroundWindow()
+    if ($fgNow -eq $script:hw) {
+      Assert-Ok 'blur-focused-before-blur' 'the editor holds the foreground right before the blur'
+    } else {
+      Assert-Fail 'blur-focused-before-blur' ('foreground=' + $fgNow + ' app=' + $script:hw + ' after 5 re-focus clicks: the desktop keeps the foreground elsewhere, so this scenario cannot test the blur here - re-run it on an idle desktop')
+    }
+    $mark = Trace-Mark
+    $kfBefore = (Trace-Lines '^msg 0x8 ').Count
+    # Hand the focus to ANOTHER window: a real top-level window owned by this
+    # driver process, activated right next to the editor. (A click on the bare
+    # desktop is not reliable here - measured: the foreground moved to the
+    # shell but the app never received WM_KILLFOCUS.) Activating our own window
+    # after we injected the last input event is a genuine foreground change.
+    Add-Type -AssemblyName System.Windows.Forms
+    $blurForm = New-Object System.Windows.Forms.Form
+    $blurForm.Text = 'focusZ blur target'
+    $blurForm.Width = 320
+    $blurForm.Height = 200
+    $blurForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $blurForm.Left = $WinW + 60
+    $blurForm.Top = 40
+    $blurForm.Show()
+    $blurForm.Activate()
+    Start-Sleep -Milliseconds 900
+    $fg = [Drv]::GetForegroundWindow()
+    if ($fg -ne $script:hw) {
+      Assert-Ok 'blur-focus-really-lost' ('foreground=' + $fg + ' app=' + $script:hw)
+    } else {
+      Assert-Fail 'blur-focus-really-lost' 'the editor is still the foreground window: no blur happened'
+    }
+    $kfAfter = (Trace-Lines '^msg 0x8 ').Count
+    if ($kfAfter -gt $kfBefore) {
+      Assert-Ok 'blur-killfocus-message' ('WM_KILLFOCUS reached the app (' + $kfBefore + ' -> ' + $kfAfter + ')')
+    } else {
+      Assert-Fail 'blur-killfocus-message' ('no new WM_KILLFOCUS (' + $kfBefore + ' -> ' + $kfAfter + '): the blur never reached the app')
+    }
+    $seg = Trace-From $mark
+    $resizes = ([regex]::Matches($seg, '(?m)^client ')).Count
+    if ($resizes -eq 0) {
+      Assert-Ok 'blur-no-resize' 'no WM_SIZE reached the app while it lost the focus'
+    } else {
+      Assert-Fail 'blur-no-resize' ('the blur produced ' + $resizes + ' WM_SIZE message(s): the client size changed')
+    }
+    if ($scrollBefore -ge 0) {
+      # State assertion: the killer message carried the SAME first visible row.
+      Assert-TraceFrom 'blur-scroll-line-unmoved' $mark ('(?m)^viewport killfocus scroll_line=' + $scrollBefore + ' ') 1
+      # ... and the full repaint the exposure triggers still draws the last line.
+      $d2 = Pane-DrawFull
+      if ($null -ne $d2 -and [int]$d2.Groups[2].Value -eq ($lines - 1)) {
+        Assert-Ok 'blur-last-line-covered-after' ('the full repaint after the focus loss still covers row ' + $d2.Groups[2].Value + ' of ' + $lines)
+      } else {
+        Assert-Fail 'blur-last-line-covered-after' 'the full repaint after the focus loss dropped the last line'
+      }
+      $shot2 = Shot-Win
+      $ink2 = [Drv]::InkOf($shot2, $script:capW, $x0, $y0, ($x1 - $x0), ([Math]::Max(1, $y1 - $y0)), ($script:capW - 200), [int](($y0 + $y1) / 2))
+      if ($ink2 -ge 1000) {
+        Assert-Ok 'blur-last-line-ink-after' ('ink=' + $ink2 + ' (before the blur: ' + $ink1 + ')')
+      } else {
+        Assert-Fail 'blur-last-line-ink-after' ('ink=' + $ink2 + ' after the blur (before: ' + $ink1 + '): the last line vanished')
+      }
+      $frameA = $shot2
+    }
+    if ($null -ne $blurForm) { $blurForm.Close(); $blurForm.Dispose() }
   }
   'palette-keys' {
     $a = Shot-Win

@@ -95,10 +95,10 @@ Check 'A7a A6/A9 scripts parse cleanly' ($parseErrors -eq 0) ('parse errors in c
 # ---- A8: the controlled driver implements the documented scenario set ----
 $ctl = ReadText (Join-Path $PSScriptRoot '_regctl.ps1')
 $scenOk = $true
-foreach ($s in @('smoke', 'typing', 'overlay', 'build', 'split', 'fonts', 'wheel', 'overlay-mouse', 'palette-keys', 'notify-stack', 'global-keys', 'cjk')) {
+foreach ($s in @('smoke', 'typing', 'overlay', 'build', 'split', 'fonts', 'wheel', 'overlay-mouse', 'palette-keys', 'notify-stack', 'global-keys', 'cjk', 'blur')) {
   if (-not ($ctl -match ("'" + [regex]::Escape($s) + "'"))) { $scenOk = $false; Write-Output ('      missing scenario: ' + $s) }
 }
-Check 'A8a _regctl.ps1 implements the documented scenario set' $scenOk 'smoke/typing/overlay/build/split/fonts/wheel + overlay-mouse/palette-keys/notify-stack/global-keys/cjk'
+Check 'A8a _regctl.ps1 implements the documented scenario set' $scenOk 'smoke/typing/overlay/build/split/fonts/wheel + overlay-mouse/palette-keys/notify-stack/global-keys/cjk/blur'
 
 # ---- A9: REMAINING-WORK documents the new scenarios ---------------------
 $rw = ReadText (Join-Path $root 'tools\baseline\REMAINING-WORK.md')
@@ -164,6 +164,10 @@ $vpFix = ($vpSrc -match 'pub fn rowFromPx') -and ($vpSrc -match 'vp\.scroll_line
 Check 'A11a every applied px yields its row' $vpFix 'viewport.zig: rowFromPx + the tween landing derives scroll_line from the FINAL px'
 $landFix = ((ReadText (Join-Path $SrcDir 'widgets\mod.zig')) -match 'was_animating')
 Check 'A11b the tick that lands the tween still paints' $landFix 'widgets/mod.zig: was_animating keeps the landing frame from being skipped'
+$blurOk = ($ctl -match "'blur'") -and ($ctl -match 'blur-last-line-covered-after') -and ($ctl -match 'blur-last-line-ink-after') -and ($ctl -match 'blur-killfocus-message')
+Check 'A11c the blur scenario asserts the last line' $blurOk '_regctl.ps1 blur: WM_KILLFOCUS witness + row coverage + ink before/after'
+$rsSrc = ReadText (Join-Path $PSScriptRoot 'run_scenarios.ps1')
+Check 'A11d run_scenarios runs the blur scenario' ($rsSrc -match "'blur'") 'run_scenarios.ps1 includes blur'
 $fnd19 = ($fnd -match '## 19\.') -and ($fnd -match 'rowFromPx')
 Check 'A11e FINDINGS #19 registers the last-line/focus defect' $fnd19 'FINDINGS #19 names the landing pair + rowFromPx'
 

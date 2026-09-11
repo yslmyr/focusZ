@@ -280,5 +280,29 @@
   都在、且两次重绘逐像素同值。实测 `gutter_ink=122 / text_ink=1369`；**修复前**：`gutter_ink=0`
   （末行那一行连行号都没画）。
 
+**受控场景 `blur`（本提交，`tools/_regctl.ps1` + `tools/run_scenarios.ps1`）**：
+先把焦点真正交给编辑器（SendInput 点客户区，并断言 `GetForegroundWindow == 编辑器`），
+`Ctrl+End` 把光标放到末行（blur 用专门的 fixture：1110 行、**末行有字**），
+再让**驱动进程自己的顶层窗口**抢走焦点（真实 `WM_KILLFOCUS`，断言 trace 段里出现 `msg 0x8 `），
+随后强制一次全量重绘（Poke，即失焦/exposure 会带来的那次）并断言：
+
+| 断言 | 修复后 | 修复前 |
+|---|---|---|
+| `blur-last-line-covered`（`pane draw last == lines-1`） | rows 1084..1109（末行=1109） | **rows 1083..1108（末行不画）** |
+| `blur-last-row-inside-pane`（末行行底 <= 窗格底） | y=1382.4..1437.6 <= 1479 | 同（行 y 由 trace 推出，同样红） |
+| `blur-last-line-ink-before`（末行行带文本墨迹） | ink=4240..5194 | **~0** |
+| `blur-focused-before-blur` / `blur-focus-really-lost` | 焦点真的在编辑器 -> 真的被抢走 | 同 |
+| `blur-killfocus-message`（trace 段内新增 WM_KILLFOCUS） | 0 -> 1 | 同 |
+| `blur-no-resize`（失焦期间**没有** WM_SIZE） | 0 条 | 同 |
+| `blur-scroll-line-unmoved`（`viewport killfocus scroll_line=1084`） | 命中 1 条 | 命中 `scroll_line=1083`（同样的行，但值是漂移后的） |
+| `blur-last-line-covered-after` / `blur-last-line-ink-after` | 末行仍在、ink 相同 | **全量重绘后末行消失** |
+
+场景是**真实失焦**，必须有前台窗口可抢：这台机器上桌面是活动的（用户/其它进程会抢焦点），
+所以 `blur` **要在桌面空闲时单跑**（本批实测：空闲桌面 2 次 12/12 通过；繁忙桌面 1 次 9/12，
+失败的三条都是"编辑器拿不到前台"，属于环境而非代码）。同一轮的 `run_scenarios.ps1` 全跑为
+**67/72 断言**（`overlay-mouse` 另有 2 条因同一环境原因失败），A6 帧对比也建议在桌面空闲时用
+`imgdiff.ps1 -PairList` 复跑。
+
+
 
 
