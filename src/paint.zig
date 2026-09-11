@@ -845,19 +845,22 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             // indent guides (focus draw.jai): level = (visual_indent-1)/a.painter.tab_size,
             // blank lines inherit the previous line's level; a 1px guide per level.
             if (a.window.show_indent_guides) {
+                // local clamp: config already clamps, this guards a painter
+                // default of 0 (division by zero, adversarial review r2 P1-2).
+                const tab = @max(1, a.painter.tab_size);
                 var indent: usize = 0;
                 var only_ws = true;
                 for (content) |ch| {
                     if (ch == ' ') {
                         indent += 1;
                     } else if (ch == '\t') {
-                        indent += a.painter.tab_size;
+                        indent += tab;
                     } else {
                         only_ws = false;
                         break;
                     }
                 }
-                if (!only_ws) a.window.indent_current = if (indent > 0) (indent - 1) / a.painter.tab_size else null;
+                if (!only_ws) a.window.indent_current = if (indent > 0) (indent - 1) / tab else null;
                 if (a.window.indent_current) |n| {
                     var gi: usize = 0;
                     while (gi <= n) : (gi += 1) {

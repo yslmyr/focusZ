@@ -251,7 +251,11 @@ pub const editors_defaults = [_]KeyMapping{
     .{ .combo = .{ .key = .f8, .shift = true }, .action = .go_to_previous_build_error },
     plain(.f11, .toggle_fullscreen),
     plain(.f8, .go_to_next_build_error),
-    plain(.enter, .open_entry),
+    // focus: "Enter  break_line" (config/default.focus-config). open_entry
+    // here consumed Enter before legacyKeySwitch's VK_RETURN branch (the only
+    // newline path) while doing nothing outside the files overlay - the
+    // editor could not break a line at all (adversarial review r2, 0.1).
+    plain(.enter, .break_line),
     plain(.tab, .focus_next_ui_element),
     plain(.delete, .delete_right_char),
 };
@@ -416,9 +420,9 @@ test "default table maps the focus defaults, Shift+F8 beats plain F8" {
     try t.expectEqual(commands.CommandId.close_pane, km.mapEventToAction(.editors, ctrl_shift_w).action.?);
     const ctrl_w = press(.{}, KeyCode.fromAscii('W'), .{ .ctrl = true });
     try t.expectEqual(commands.CommandId.close_editor, km.mapEventToAction(.editors, ctrl_w).action.?);
-    // the plain table ignores Shift (focus: Shift+Enter still opens)
+    // the plain table ignores Shift (focus: Shift+Enter still breaks the line)
     const shift_enter = press(.{}, .enter, .{ .shift = true });
-    try t.expectEqual(commands.CommandId.open_entry, km.mapEventToAction(.editors, shift_enter).action.?);
+    try t.expectEqual(commands.CommandId.break_line, km.mapEventToAction(.editors, shift_enter).action.?);
     const shift_f8 = press(.{}, .f8, .{ .shift = true });
     try t.expectEqual(commands.CommandId.go_to_previous_build_error, km.mapEventToAction(.editors, shift_f8).action.?);
     const f8 = press(.{}, .f8, .{});

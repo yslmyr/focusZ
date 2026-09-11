@@ -444,27 +444,40 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
     var scratch: [8192]u8 = undefined;
+    const tab = @max(1, a.painter.tab_size);
+    const total_lines = a.workspace.buffer.lineCount();
     var line: usize = 0;
-    while (line < a.workspace.buffer.lineCount()) : (line += 1) {
+    while (line < total_lines) : (line += 1) {
         var c_heap: ?[]u8 = null;
         defer if (c_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, line, &scratch, &c_heap);
         var spaces: usize = 0;
         var i: usize = 0;
         while (i < content.len and (content[i] == ' ' or content[i] == '\t')) : (i += 1) {
-            if (content[i] == ' ') spaces += 1 else spaces += 4;
+            if (content[i] == ' ') spaces += 1 else spaces += tab;
         }
         const indent_len = i;
-        const units = spaces / 4;
         if (to_tabs) {
+            // Whole tab units become tabs; the remainder keeps its spaces so
+            // a 6-space indent at tab=4 stays aligned ("\t  ") instead of
+            // being silently truncated. The old code appended '\n' here -
+            // every indent turned into blank lines (adversarial review r2,
+            // P0-2).
+            const units = spaces / tab;
+            const rem = spaces % tab;
             var u: usize = 0;
-            while (u < units) : (u += 1) out.append(alloc, '\n') catch return;
+            while (u < units) : (u += 1) out.append(alloc, '\t') catch return;
+            var r: usize = 0;
+            while (r < rem) : (r += 1) out.append(alloc, ' ') catch return;
         } else {
             var sp: usize = 0;
             while (sp < spaces) : (sp += 1) out.append(alloc, ' ') catch return;
         }
         out.appendSlice(alloc, content[indent_len..]) catch return;
-        out.append(alloc, '\n') catch return;
+        // A trailing newline exists exactly when another line follows (the
+        // phantom last line only exists when the buffer ends with '\n'), so
+        // a file without a trailing newline does not gain one.
+        if (line + 1 < total_lines) out.append(alloc, '\n') catch return;
     }
     a.workspace.buffer.replaceAll(out.items) catch {};
     a.workspace.editor.dirty = true;

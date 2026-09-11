@@ -6,6 +6,11 @@ pub const w = @cImport({
     @cDefine("WIN32_LEAN_AND_MEAN", "1");
     @cDefine("UNICODE", "1");
     @cDefine("_UNICODE", "1");
+    // mingw's fortify inlines for wcscat/wcscpy translate into unused local
+    // extern structs, which is a hard error in ReleaseSafe ("unused local
+    // constant", adversarial review r2 0.2) - disabling fortify restores the
+    // documented audit build. (__MINGW_FORTIFY_LEVEL=0 does NOT help.)
+    @cDefine("_FORTIFY_SOURCE", "0");
     @cInclude("windows.h");
     @cInclude("shellapi.h"); // CommandLineToArgvW
     @cInclude("commdlg.h"); // GetSaveFileNameW (Save As dialog)

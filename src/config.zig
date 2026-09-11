@@ -250,7 +250,13 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                 } else if (std.mem.eql(u8, key, "line_wrap_is_on_by_default")) {
                     cfg.line_wrap_by_default = parseBool(val) orelse cfg.line_wrap_by_default;
                 } else if (std.mem.eql(u8, key, "tab_size")) {
-                    cfg.tab_size = std.fmt.parseUnsigned(usize, val, 10) catch cfg.tab_size;
+                    if (std.fmt.parseUnsigned(usize, val, 10)) |n| {
+                        // 0 would divide by zero in the indent guides'
+                        // (indent - 1) / tab_size on the first paint; 64 is
+                        // far past any sane tab width (adversarial review r2,
+                        // P1-2).
+                        cfg.tab_size = @max(1, @min(64, n));
+                    } else |_| {}
                 }
             },
             .keymap => {
@@ -360,6 +366,21 @@ pub fn loadConfig(a: *App) void {
     if (cfg.build_key_bindings.items.len > 0) {
         a.keymap.build = cfg.build_key_bindings.toOwnedSlice(alloc) catch &.{};
     }
+}
+
+test "tab_size is clamped to a range the painter can divide by" {
+    // Adversarial review r2, P1-2: tab_size: 0 parsed fine and the indent
+    // guides divided by it ((indent - 1) / tab_size) - a two-line config
+    // crashed the first paint. 0 clamps up to 1, absurd values cap at 64.
+    const alloc = std.testing.allocator;
+    var cfg = ParsedConfig{};
+    defer cfg.bindings.deinit(alloc);
+    parse("[[settings]]\ntab_size: 0\n", &cfg, alloc);
+    try std.testing.expectEqual(@as(usize, 1), cfg.tab_size.?);
+    parse("[[settings]]\ntab_size: 999999\n", &cfg, alloc);
+    try std.testing.expectEqual(@as(usize, 64), cfg.tab_size.?);
+    parse("[[settings]]\ntab_size: not_a_number\n", &cfg, alloc);
+    try std.testing.expectEqual(@as(usize, 64), cfg.tab_size.?); // parse failure keeps the previous value
 }
 
 test "parse settings and keymap bindings" {

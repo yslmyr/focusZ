@@ -995,6 +995,92 @@ test "plain characters typed in an overlay reach its field" {
     try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.anchor);
 }
 
+test "Enter in the editor breaks the line and inherits the auto-indent" {
+    // Adversarial review r2, 0.1 (P0-1): plain(.enter, .open_entry) in the
+    // EDITORS table consumed Enter before legacyKeySwitch's VK_RETURN branch
+    // (the only newline path) could run, and open_entry does nothing outside
+    // the files overlay - the editor could not break a line at all since the
+    // P2b-2 event-layer rework. Same class as FINDINGS #2's dead F8, which
+    // that batch fixed alone. focus's default table binds Enter to
+    // break_line (config/default.focus-config:234).
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "    aaa\nbbb\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Cursor at the end of "    aaa"; Enter arrives as the Windows pair
+    // WM_KEYDOWN VK_RETURN + WM_CHAR 0x0D.
+    editor.cursor = 7;
+    editor.anchor = 7;
+    const lines_before = buffer.lineCount();
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13, .text_input_count = 0 });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x0D, 0);
+    drainInputFrame(a);
+
+    try std.testing.expectEqual(lines_before + 1, buffer.lineCount());
+    var out: [32]u8 = undefined;
+    const text = buffer.copyRange(0, buffer.len, &out);
+    try std.testing.expectEqualStrings("    aaa\n    \nbbb\n", text);
+}
+
+test "converting indentation to tabs emits tabs and keeps the tail honest" {
+    // Adversarial review r2, P0-2: the to_tabs branch appended '\n' instead
+    // of '\t' - "    a\n" became "\na\n" (indent erased into blank lines) -
+    // and every line got a trailing newline even when the source had none.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "    a\n        b\nno indent\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    @import("editor_manager.zig").convertIndentation(a, true);
+    var out: [64]u8 = undefined;
+    const text = buffer.copyRange(0, buffer.len, &out);
+    try std.testing.expectEqualStrings("\ta\n\t\tb\nno indent\n", text);
+
+    // No trailing newline in the source: the conversion must not add one.
+    var buffer2 = try Buffer.init(alloc, "    a");
+    defer buffer2.deinit();
+    var editor2 = Editor.init(alloc, &buffer2);
+    defer editor2.deinit();
+    app_local.workspace.buffer = &buffer2;
+    app_local.workspace.editor = &editor2;
+    @import("editor_manager.zig").convertIndentation(a, true);
+    var out2: [16]u8 = undefined;
+    const text2 = buffer2.copyRange(0, buffer2.len, &out2);
+    try std.testing.expectEqualStrings("\ta", text2);
+}
+
 test "a consumed chord does not eat the next typed character" {
     // User report (2026-09-10): after Ctrl+Alt+X (split) the FIRST character
     // typed in the new pane vanished, later ones were fine. The chord is
