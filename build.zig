@@ -15,6 +15,13 @@ pub fn build(b: *std.Build) void {
     // (standardOptimizeOption's preferred_optimize_mode only applies to a
     // bare `--release`, so use a direct option with a ReleaseFast default.)
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size") orelse .ReleaseFast;
+    // TEST targets get their OWN mode, defaulting to ReleaseSafe (adversarial
+    // review r2, P1-1b): tests used to inherit `optimize`, so the default
+    // ReleaseFast run had runtime safety (and the debug allocator's leak
+    // detection) compiled out - "69/69 green" proved nothing about OOB/overflow.
+    // Safe-by-default tests keep the audit mode on every plain `zig build test`
+    // without slowing the shipped binary. Override with -Dtest-optimize=Debug.
+    const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimize mode for the TEST targets (default ReleaseSafe)") orelse .ReleaseSafe;
 
     const exe = b.addExecutable(.{
         .name = "focusZ",
@@ -69,7 +76,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_all.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = test_optimize,
         }),
     });
     // The test build now covers file_io/build (Win32 bindings), so it needs
@@ -96,7 +103,7 @@ pub fn build(b: *std.Build) void {
             // imports main.zig back so its input-frame test still runs here.
             .root_source_file = b.path("src/test_render.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = test_optimize,
         }),
     });
     // comdlg32 is here for the same reason it is on the exe: the render tests now

@@ -41,6 +41,27 @@ KEYDOWN+WM_CHAR —— 既有测试只投裸 WM_CHAR，真键盘从不产生那�
 **仍需人工确认**：Ctrl+F / Ctrl+G / Ctrl+H 各 overlay 直接敲英文、数字、空格、`./[` 等 OEM 符号
 是否入框；带 Shift 的符号（`?` `>`）与中文 IME 提交是否照常。
 
+## 审查 r2 落地（批次 0-3 + 工程链，2026-09-12）
+
+对抗审查报告（`tools/baseline/ADVERSARIAL-REVIEW-r2.md`：Enter 不换行等 0.1-0.3 三条实测 +
+P0/P1/P2/P3 全量清单）按其落地顺序分四批修复，逐条先坐实再修，详见 **FINDINGS #22**：
+批次 0（`451d107`）Enter 键位 / 缩进转换 '\t' / `_FORTIFY_SOURCE=0` / tab_size 钳制；
+批次 1（`9201741`）剪贴板精确分配 / 保存失败通知 / 统一退出闸口（X 与 Alt+F4 都过脏检查）；
+批次 2（`0e46afa`）replaceAll UAF / nextOccurrence 堆溢出 / 命中按码点 / watermark / insert 原子性；
+批次 3（`b171e67`）build kill 兜底 + 读循环硬超时 / joinAsyncLoad / 鼠标坐标符号 / revertToGdip。
+工程链：**测试目标默认 ReleaseSafe**（`-Dtest-optimize` 可覆盖；exe 仍 ReleaseFast）——
+旧行为下 69/69 是在关闭安全检查时跑出来的；repro_csF.ps1 退出码可判失败。
+
+**验收（批次 0-3，本批）**：`zig fmt --check src` ✓；`zig build test` **72/72**（默认即
+ReleaseSafe）；`zig build test-render` **92/92**（双模式）；`zig build` ✓（ReleaseFast）；
+`check_layers.ps1` PASS；受控场景 **73/74**（唯一失败 `overlay-mouse-still-open` 为既有
+阈值失配 —— 修复前二进制复跑同样失败，意图由同场景 `inside-keeps-open` 覆盖）。
+
+**未竟（有意保留，见 FINDINGS #22）**：P1-8 的 tryInitD2d 早退泄漏与 swapchain 失败白窗
+（前置条件不可构造，不动已验证的 D2D 主路径）；批次 4 的 P2-1 高亮语言、P2-2 面板索引、
+P2-4 Tab 语义、P2-5 和弦失效、P2-6 构建面板尾部、P2-7 异步编码、P2-8 undo 清理、P2-3 正则；
+批次 5 的 P3-7 分层/计数守卫、P3-8 驱动新鲜度、P3-9 文档计数更正。
+
 **对抗审查（同日跟进）**：独立评审子代理 + 同类全量自查后修掉一个 Important 残留 ——
 **AltGr（Ctrl+Alt）字符此前仍打不进查找框**：focus 的机制是 dialog 把 Ctrl+Alt 键也交还、
 分发器 alt 在场即清预算；`wantsTextInput` 现对 `ctrl and alt` 交还（纯 Alt 仍消费，Alt+A =

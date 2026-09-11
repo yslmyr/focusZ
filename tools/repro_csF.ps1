@@ -77,3 +77,8 @@ for ($i = 1; $i -le $WatchSec; $i++) {
   Write-Output ("t+" + $i + "s hung=" + $hung + " null-probe=" + ($ok -ne 0) + " cpu=" + $cpu + "s ws=" + $ws + "MB")
 }
 Write-Output ("RESULT hungEver=" + $hungEver)
+# Exit code gates the freeze (adversarial review r2, P3-8): the script used to
+# always exit 0, so it could never fail a check that "Ctrl+Shift+F froze".
+if ($hungEver) { exit 1 }
+if ($proc.HasExited) { exit 2 }  # the app died instead of freezing
+exit 0
