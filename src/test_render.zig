@@ -1547,6 +1547,12 @@ test "IME anchor sync only pushes when the caret moved" {
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(3, 2);
     a.workspace.editor.anchor = a.workspace.editor.cursor;
 
+    // Outside a composition the per-frame syncs cost NOTHING: no measurement,
+    // no IMM call (this gate is what keeps wheel scrolling / scrollbar dragging
+    // free of IME work).
+    try std.testing.expect(!syncImePos(a, false));
+    a.window.ime_composing = true;
+
     try std.testing.expect(!a.window.ime_anchor_valid);
     try std.testing.expect(syncImePos(a, false)); // nothing cached yet: push
     const pos = caretClientPos(a);
@@ -1604,4 +1610,95 @@ test "IME positioning no-ops without a window and survives a real HWND" {
     std.debug.print("IME probe on a real HWND: context={} (repeat={})\n", .{ supported, platform.imeCompositionPosSupported(win) });
     // The calls above must not have leaked or broken the context.
     try std.testing.expectEqual(supported, platform.imeCompositionPosSupported(win));
+
+    // The composition FONT really reaches the IME (reading it back proves the
+    // LOGFONT was accepted, not merely that the setter ran): the user report
+    // "the pinyin is very small" means lfHeight must be the editor's pixel size.
+    if (supported) {
+        var face_buf: [16]u16 = undefined;
+        const face = try std.unicode.utf8ToUtf16Le(&face_buf, "Consolas");
+        platform.setImeCompositionFont(win, face_buf[0..face], 37);
+        var lf: w.LOGFONTW = undefined;
+        try std.testing.expect(platform.imeCompositionFont(win, &lf));
+        try std.testing.expectEqual(@as(i32, -37), lf.lfHeight);
+        var n: usize = 0;
+        while (n < lf.lfFaceName.len and lf.lfFaceName[n] != 0) : (n += 1) {}
+        try std.testing.expectEqual(face, n);
+        try std.testing.expectEqualSlices(u16, face_buf[0..face], lf.lfFaceName[0..face]);
+        var face_utf8: [32]u8 = undefined;
+        const face_bytes = std.unicode.utf16LeToUtf8(&face_utf8, lf.lfFaceName[0..n]) catch 0;
+        std.debug.print("IME composition font round-trip: lfHeight={d} face={s}\n", .{ lf.lfHeight, face_utf8[0..face_bytes] });
+    }
+}
+test "IME anchor follows the overlay input row while an overlay is open" {
+    // Ctrl+F / Ctrl+H / Ctrl+G type into an IN-WINDOW row, not into the pane:
+    // the composition window must sit on that row (user report: the other
+    // widgets still show the same problem).
+    var fx: CaretFx = .{};
+    try fx.setup("hello world abcdefgh\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    a.window.ime_composing = true;
+    const editor_pos = caretClientPos(a);
+    try std.testing.expect(editor_pos.y < 100); // pane row, near the top
+
+    openOverlay(a, .find);
+    const find_pos = caretClientPos(a);
+    // the input bar sits at the bottom of the client area, above the status bar
+    try std.testing.expect(find_pos.y > a.window.client_h - 90);
+    try std.testing.expect(find_pos.y < a.window.client_h);
+    try std.testing.expect(find_pos.y != editor_pos.y);
+
+    // typed filter text pushes the caret right, same row
+    a.overlay.text[0] = 'c';
+    a.overlay.text[1] = 'o';
+    a.overlay.len = 2;
+    const typed = caretClientPos(a);
+    try std.testing.expect(typed.x > find_pos.x);
+    try std.testing.expectEqual(find_pos.y, typed.y);
+
+    // the replace overlay's SECOND field is the stacked row above it
+    openOverlay(a, .replace);
+    a.overlay.field = 1;
+    const rep_pos = caretClientPos(a);
+    try std.testing.expect(rep_pos.y < find_pos.y);
+
+    // the confirm prompt has no field: the editor caret is the anchor again
+    a.overlay.kind = .confirm;
+    try std.testing.expectEqual(editor_pos.y, caretClientPos(a).y);
+    a.overlay.kind = .none;
+}
+
+test "palette IME anchor sits on the palette's own input row" {
+    // The palette is a separate top-level window with its own renderer and its
+    // own coordinates; its composition window has to be pinned there.
+    var fx: CaretFx = .{};
+    try fx.setup("hello\n" ** 10);
+    defer fx.teardown();
+    const a = &fx.app;
+    var p: palette.Palette = .{};
+    p.app = a;
+    try p.renderer.startup();
+    defer p.renderer.shutdown();
+    try p.renderer.createMeasureContext(fx.dc);
+    try p.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
+    p.mode = .commands;
+
+    const empty = p.inputCaretPos();
+    try std.testing.expect(empty.x > 0 and empty.y > 0);
+    p.text_buf[0] = 'a';
+    p.text_buf[1] = 'b';
+    p.text_len = 2;
+    const typed = p.inputCaretPos();
+    try std.testing.expect(typed.x > empty.x); // the caret follows the text
+    try std.testing.expectEqual(empty.y, typed.y); // same row
+
+    // a wider prompt shifts it (one prompt table, shared with paint)
+    p.mode = .search; // 'Search: ' is wider than the command arrow
+    try std.testing.expect(p.inputCaretPos().x > typed.x);
+
+    // the palette's own font metrics feed the composition font
+    try std.testing.expect(p.renderer.imeFontHeight() > 0);
+    try std.testing.expect(p.renderer.imeFamily().len > 0);
+    p.syncIme(); // no window in this test: must be a silent no-op
 }

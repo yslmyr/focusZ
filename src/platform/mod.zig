@@ -48,6 +48,7 @@ pub const setMinTrackSize = impl.setMinTrackSize;
 pub const dpiScale = impl.dpiScale;
 
 pub const nowTicks = impl.nowTicks;
+pub const sleepMs = impl.sleepMs;
 pub const queryCounter = impl.queryCounter;
 pub const queryFrequency = impl.queryFrequency;
 pub const clipboardWrite = impl.clipboardWrite;
@@ -89,6 +90,8 @@ pub const postMessage = impl.postMessage;
 pub const screenToClient = impl.screenToClient;
 pub const setWindowPos = impl.setWindowPos;
 pub const setImeCompositionPos = impl.setImeCompositionPos;
+pub const setImeCompositionFont = impl.setImeCompositionFont;
+pub const imeCompositionFont = impl.imeCompositionFont;
 pub const imeCompositionPosSupported = impl.imeCompositionPosSupported;
 pub const getWindowRect = impl.getWindowRect;
 pub const getWindowLongW = impl.getWindowLongW;

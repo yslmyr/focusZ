@@ -117,6 +117,7 @@ pub const Renderer = struct {
     font_collection: ?*gdip.GpFontCollection = null, // private collection holding Fira Code
     line_height: f32 = 0, // computed from font metrics * scale
     dpi_scale: f32 = 1.0, // physical_dpi / 96 (layout scaling factor)
+    font_px: f32 = 0, // physical text height in pixels (IME composition font)
     theme_bg: u32 = 0xFF_1E_1E_1E, // theme background (palette clears to this)
 
     // ---- D2D/DWrite backend state (valid when backend == .d2d) ----
@@ -1064,6 +1065,10 @@ pub const Renderer = struct {
         // physical sizes between draw and measure contexts).
         const font_size_px = font_size_pt * dpi / 72.0;
         self.dpi_scale = dpi / 96.0;
+        // Physical pixel height of the text: the IME composition window gets a
+        // LOGFONT built from this (its own default is a 96-dpi-sized face, which
+        // is unreadably small in a DPI-aware window - user report).
+        self.font_px = font_size_px;
 
         if (self.backend == .d2d) {
             if (text.makeDWriteFormat(self, font_size_px)) |_| {
@@ -1229,6 +1234,23 @@ pub const Renderer = struct {
 
     /// Flush pending drawing so a CPU readback sees it. D2D defers to its own
     /// EndDraw/Flush in readbackPixelsD2d.
+    /// Font family the IME composition window should draw with: the
+    /// system-installed fallback family ("Consolas"), NOT the embedded Fira
+    /// Code - the IME renders that window in another process, where our
+    /// process-local font is not visible, and an unknown face would silently
+    /// fall back to the tiny default this is meant to fix.
+    pub fn imeFamily(self: *const Renderer) []const u16 {
+        var n: usize = 0;
+        while (n < self.last_family.len and self.last_family[n] != 0) n += 1;
+        return self.last_family[0..n];
+    }
+
+    /// Physical pixel height for the IME composition font (see font_px).
+    pub fn imeFontHeight(self: *const Renderer) i32 {
+        if (self.font_px <= 0) return 0;
+        return @intFromFloat(@round(self.font_px));
+    }
+
     pub fn flushGraphics(self: *Renderer) void {
         if (self.backend == .d2d) return;
         _ = gdip.GdipFlush(self.graphics, gdip.FlushIntentionSync);

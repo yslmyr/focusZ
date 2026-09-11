@@ -72,6 +72,7 @@ const overlayCommit = @import("overlay.zig").overlayCommit;
 const paint = @import("paint.zig").paint;
 const paintFullFrame = @import("paint.zig").paintFullFrame;
 const syncImePos = @import("paint.zig").syncImePos;
+const syncImeFont = @import("paint.zig").syncImeFont;
 const paletteChooseLanguage = @import("actions.zig").paletteChooseLanguage;
 const paletteCommand = @import("actions.zig").paletteCommand;
 const paletteOpenFile = @import("actions.zig").paletteOpenFile;
@@ -308,8 +309,27 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // candidate list sit on the caret. The message is NOT consumed - it
         // still falls through to DefWindowProc below, so the default IME
         // behaviour (composition window, WM_CHAR delivery) stays untouched.
-        w.WM_IME_STARTCOMPOSITION, w.WM_IME_COMPOSITION => {
+        w.WM_IME_STARTCOMPOSITION => {
+            // A composition begins. From here until ENDCOMPOSITION the
+            // per-frame syncs follow the caret; outside it they cost nothing
+            // (App.window.ime_composing gates them).
+            a.window.ime_composing = true;
             _ = syncImePos(a, true);
+            // The composition string must not be drawn with the IME's own tiny
+            // 96-dpi default (user report: "the pinyin is very small").
+            syncImeFont(a);
+        },
+        w.WM_IME_COMPOSITION => {
+            _ = syncImePos(a, true);
+        },
+        w.WM_IME_ENDCOMPOSITION => {
+            a.window.ime_composing = false;
+        },
+        // Losing focus cancels any composition; clearing the gate here keeps a
+        // missed ENDCOMPOSITION from leaving the per-frame syncs switched on.
+        // The message still reaches DefWindowProc (no interception).
+        w.WM_KILLFOCUS => {
+            a.window.ime_composing = false;
         },
         // ---- input messages (P2b-2) ----
         // Every input message becomes an Event in the frame table; the effects
@@ -820,4 +840,55 @@ test "one input frame drives the key table, the overlay and the buffer" {
     drainInputFrame(a);
     try std.testing.expectEqual(keymap_mod.ChordPrefix.split, a.keymap.chord);
     try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor); // untouched: no cut
+}
+
+test "a consumed chord does not eat the next typed character" {
+    // User report (2026-09-10): after Ctrl+Alt+X (split) the FIRST character
+    // typed in the new pane vanished, later ones were fine. The chord is
+    // consumed, which arms Input's TEXT_INPUT budget - but a real keyboard
+    // sends no WM_CHAR for Ctrl+Alt+<letter> (it arrives as WM_SYSKEYDOWN),
+    // so the budget stayed armed and swallowed the user's next character.
+    const alloc = std.testing.allocator;
+    const ev = @import("input/event.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello const world\n" ** 40);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Frame 1: the split chord, consumed by the key table (no WM_CHAR follows
+    // on a real keyboard, so nothing spends the budget).
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('X'),
+        .vk = 'X',
+        .mods = .{ .ctrl = true, .alt = true },
+        .text_input_count = 1,
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(keymap_mod.ChordPrefix.split, a.keymap.chord);
+    try std.testing.expectEqual(@as(u8, 1), a.input.suppress_text_input); // armed
+
+    // The user then types: the character is theirs, not an echo.
+    platform.sleepMs(80); // the chord and the typing are not one batch
+    const before = a.workspace.buffer.len;
+    a.input.beginFrame();
+    a.input.collect(@import("c.zig").w.WM_CHAR, 'c', 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(before + 1, a.workspace.buffer.len);
 }

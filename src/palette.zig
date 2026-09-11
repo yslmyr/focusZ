@@ -126,6 +126,50 @@ pub const Palette = struct {
     const shadow_peak_alpha: u32 = 0x1C;
     const content_radius: f32 = 8.0; // panel corner radius @96dpi
 
+    /// Prompt of the input row (paint draws it, inputCaretPos measures it):
+    /// one table, so the caret the IME follows is the caret that is painted.
+    fn promptText(self: *const Palette) []const u8 {
+        return switch (self.mode) {
+            .commands => "\u{276F} ",
+            .files => "Open: ",
+            .search => "Search: ",
+            .projects => "Project: ",
+            .themes => "Theme: ",
+            .languages => "Language: ",
+        };
+    }
+
+    /// Client-pixel caret of the input row. The palette is its own top-level
+    /// window, so this is the point the IME composition window / candidate list
+    /// must be pinned to while the user composes there (the main window's
+    /// anchor has nothing to do with this window's coordinates). Same geometry
+    /// as paint(): content inset + pad + prompt width + text width.
+    pub fn inputCaretPos(self: *Palette) platform.Point {
+        const scale = self.renderer.dpi_scale;
+        const inset = self.contentInset();
+        const pad = 8.0 * scale;
+        const ty = (self.rowHeight() - self.renderer.line_height) / 2.0;
+        const prompt = self.promptText();
+        const text = self.text_buf[0..self.text_len];
+        const x = inset + pad + self.renderer.measureText(prompt) +
+            (if (text.len > 0) self.renderer.measureText(text) else 0.0);
+        return .{
+            .x = @intFromFloat(@floor(x)),
+            .y = @intFromFloat(@floor(inset + pad + ty)),
+        };
+    }
+
+    /// Pin the IME to this window's input row (and, on a composition start,
+    /// match its font to the palette's). Same platform calls the main window
+    /// uses - the palette just has its own coordinates and renderer.
+    pub fn syncIme(self: *Palette) void {
+        if (self.hwnd == null) return;
+        const win = platform.Window{ .handle = self.hwnd };
+        const p = self.inputCaretPos();
+        platform.setImeCompositionPos(win, p.x, p.y);
+        platform.setImeCompositionFont(win, self.renderer.imeFamily(), self.renderer.imeFontHeight());
+    }
+
     /// Selectable row height: one text line plus breathing room top/bottom —
     /// rows at exactly line_height looked cramped for a pointer target.
     fn rowHeight(self: *Palette) f32 {
@@ -805,6 +849,15 @@ pub const Palette = struct {
                 }
                 return 0;
             },
+            // ---- IME composition/candidate window anchoring ----
+            // This window has its own input row, so the composition window and
+            // the candidate list are pinned HERE (user report: "the palette and
+            // the other widgets can be typed into but still show the same
+            // problem"). The messages are not consumed: they still fall through
+            // to DefWindowProc at the bottom, exactly like the main window.
+            w.WM_IME_STARTCOMPOSITION, w.WM_IME_COMPOSITION, w.WM_IME_ENDCOMPOSITION => {
+                if (msg != w.WM_IME_ENDCOMPOSITION) self.syncIme();
+            },
             w.WM_PAINT => {
                 var ps = platform.beginPaintRaw(h);
                 defer platform.endPaintRaw(h, &ps);
@@ -860,14 +913,7 @@ pub const Palette = struct {
         self.renderer.pushTranslate(inset, inset);
 
         // input row
-        const prompt: []const u8 = switch (self.mode) {
-            .commands => "\u{276F} ",
-            .files => "Open: ",
-            .search => "Search: ",
-            .projects => "Project: ",
-            .themes => "Theme: ",
-            .languages => "Language: ",
-        };
+        const prompt: []const u8 = self.promptText();
         // Input row: prompt + text + block caret via the shared primitive
         // (same geometry: caret flush with the text origin, full line height).
         paint_mod.drawTextInput(&self.renderer, pad, pad + ty, prompt, self.renderer.line_no_brush, self.text_buf[0..self.text_len], self.renderer.white_brush, 2.0 * self.renderer.dpi_scale, self.renderer.cursor_brush);

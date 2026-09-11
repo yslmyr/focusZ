@@ -261,6 +261,13 @@ pub fn nowTicks() u64 {
     return w.GetTickCount64();
 }
 
+/// Sleep the calling thread. The editor itself never sleeps on the UI thread;
+/// tests use this to pace a real-world delay (an input budget that must
+/// expire, a blink phase, ...).
+pub fn sleepMs(ms: u32) void {
+    w.Sleep(ms);
+}
+
 pub fn queryCounter() u64 {
     var li: w.LARGE_INTEGER = undefined;
     _ = w.QueryPerformanceCounter(&li);
@@ -507,6 +514,43 @@ pub fn setImeCompositionPos(win: Window, x: i32, y: i32) void {
         .rcArea = std.mem.zeroes(w.RECT),
     };
     _ = w.ImmSetCandidateWindow(imc, &cand);
+}
+
+/// Match the IME composition window's font to the editor's. Without this the
+/// composition string ("ceshi" while picking a candidate) is drawn with the
+/// IME's own default: a 96-dpi-sized system face, which is unreadably small in
+/// a DPI-aware window (user report: "the pinyin shown before choosing a
+/// candidate is tiny"). height_px is the PHYSICAL pixel height (negative
+/// lfHeight = character height, the convention IMM expects here); face is the
+/// system-installed family name in UTF-16.
+/// Same context rules as setImeCompositionPos: no context -> silent no-op.
+pub fn setImeCompositionFont(win: Window, face: []const u16, height_px: i32) void {
+    if (win.handle == null or height_px <= 0) return;
+    const imc = w.ImmGetContext(win.handle);
+    if (imc == null) return;
+    defer _ = w.ImmReleaseContext(win.handle, imc);
+    var lf = std.mem.zeroes(w.LOGFONTW);
+    lf.lfHeight = -height_px;
+    lf.lfWeight = w.FW_NORMAL;
+    lf.lfCharSet = w.DEFAULT_CHARSET;
+    lf.lfOutPrecision = w.OUT_TT_PRECIS;
+    lf.lfQuality = w.CLEARTYPE_QUALITY;
+    const n = @min(face.len, lf.lfFaceName.len - 1);
+    var i: usize = 0;
+    while (i < n) : (i += 1) lf.lfFaceName[i] = face[i];
+    lf.lfFaceName[n] = 0;
+    _ = w.ImmSetCompositionFontW(imc, &lf);
+}
+
+/// Read back the composition font the IME currently holds for this window
+/// (verification/diagnostics: lets a test prove the font really reached the
+/// IME, not just that the setter was called). False without an input context.
+pub fn imeCompositionFont(win: Window, out: *w.LOGFONTW) bool {
+    if (win.handle == null) return false;
+    const imc = w.ImmGetContext(win.handle);
+    if (imc == null) return false;
+    defer _ = w.ImmReleaseContext(win.handle, imc);
+    return w.ImmGetCompositionFontW(imc, out) != 0;
 }
 
 /// Probe (tests/diagnostics): does this window have an IME input context right

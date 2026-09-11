@@ -13,6 +13,18 @@
 const std = @import("std");
 const event = @import("event.zig");
 const windows = @import("windows.zig");
+const platform = @import("../platform/mod.zig");
+
+/// How long the TEXT_INPUT suppression budget may stay armed. The echo of a
+/// consumed key is posted by TranslateMessage right behind the key message and
+/// spent in the same batch (microseconds), so anything still unused after this
+/// belongs to a key that never produced a WM_CHAR at all - the Ctrl+Alt chords
+/// (split/move/duplicate) and Alt+<key> arrive as WM_SYSKEYDOWN, for which
+/// Windows generates no character. Keeping the budget armed there ate the
+/// USER'S NEXT character: "after a split the first character typed in the new
+/// pane disappears" (reported 2026-09-10, reproduced in main.zig's
+/// "a consumed chord does not eat the next typed character" test).
+pub const suppress_ttl_ms: u64 = 50;
 
 pub const Event = event.Event;
 pub const EventKind = event.EventKind;
@@ -47,8 +59,11 @@ pub const Input = struct {
     mods: Mods = .{},
     has_focus: bool = true,
     /// Consecutive text_input events to ignore, mirroring focus's
-    /// num_text_input_events_to_ignore (see noteKeyboardOutcome).
+    /// num_text_input_events_to_ignore (see noteKeyboardOutcome). The budget is
+    /// only valid for suppress_ttl_ms after the key it belongs to.
     suppress_text_input: u8 = 0,
+    /// nowTicks() when the budget was armed (0 while it is not armed).
+    suppress_armed_tick: u64 = 0,
     /// Last WM_SYSKEYDOWN collected this frame, for the DefWindowProc replay.
     syskey: ?RawMessage = null,
     /// Messages collected into this frame (>= 2 means the pump merged a batch).
@@ -98,8 +113,15 @@ pub const Input = struct {
             const ev = self.events[self.read];
             self.read += 1;
             if (ev.kind == .text_input and self.suppress_text_input > 0) {
-                self.suppress_text_input -= 1;
-                continue;
+                // Only the echo of the key we just handled may be dropped: once
+                // the echo can no longer be in flight the budget is stale (the
+                // key never produced one) and must NOT eat a real character.
+                if (platform.nowTicks() -| self.suppress_armed_tick <= suppress_ttl_ms) {
+                    self.suppress_text_input -= 1;
+                    continue;
+                }
+                self.suppress_text_input = 0;
+                self.suppress_armed_tick = 0;
             }
             return ev;
         }
@@ -116,11 +138,21 @@ pub const Input = struct {
     pub fn noteKeyboardOutcome(self: *Input, ev: Event, handled: bool) void {
         if (ev.kind != .keyboard or !ev.pressed) return;
         if (handled) {
-            self.suppress_text_input = ev.text_input_count;
+            self.armTextInputSuppression(ev.text_input_count);
             return;
         }
-        if (ev.mods.ctrl or ev.mods.meta) self.suppress_text_input = ev.text_input_count;
-        if (ev.mods.alt) self.suppress_text_input = 0;
+        if (ev.mods.ctrl or ev.mods.meta) self.armTextInputSuppression(ev.text_input_count);
+        if (ev.mods.alt) self.clearTextInputSuppression();
+    }
+
+    fn armTextInputSuppression(self: *Input, count: u8) void {
+        self.suppress_text_input = count;
+        self.suppress_armed_tick = if (count > 0) platform.nowTicks() else 0;
+    }
+
+    fn clearTextInputSuppression(self: *Input) void {
+        self.suppress_text_input = 0;
+        self.suppress_armed_tick = 0;
     }
 
     pub fn last(self: *const Input) ?Event {
@@ -395,6 +427,43 @@ test "control-char echoes spend the suppression budget" {
     try t.expectEqual(@as(u8, 0), in.suppress_text_input);
 }
 
+test "a stale suppression budget never eats a real character" {
+    // The budget belongs to ONE key press; when that key produced no WM_CHAR
+    // (Ctrl+Alt chords / Alt+<key> arrive as WM_SYSKEYDOWN), the budget must
+    // expire instead of swallowing whatever the user types next.
+    const t = std.testing;
+    var in: Input = .{};
+    in.beginFrame();
+    in.noteKeyboardOutcome(.{
+        .kind = .keyboard,
+        .key = KeyCode.fromAscii('X'),
+        .vk = 'X',
+        .mods = .{ .ctrl = true, .alt = true },
+        .text_input_count = 1,
+    }, true);
+    try t.expectEqual(@as(u8, 1), in.suppress_text_input);
+
+    // Inside the window the echo is still dropped (the guard's purpose).
+    in.push(.{ .kind = .text_input, .utf32 = 0x18 });
+    try t.expectEqual(@as(?Event, null), in.next());
+    try t.expectEqual(@as(u8, 0), in.suppress_text_input);
+
+    // Long after the key, an unused budget is stale: the next character is
+    // the user's, not an echo.
+    in.beginFrame();
+    in.noteKeyboardOutcome(.{
+        .kind = .keyboard,
+        .key = KeyCode.fromAscii('X'),
+        .vk = 'X',
+        .mods = .{ .ctrl = true, .alt = true },
+        .text_input_count = 1,
+    }, true);
+    in.suppress_armed_tick -|= suppress_ttl_ms + 1; // simulate the wait
+    in.push(.{ .kind = .text_input, .utf32 = 'c' });
+    const typed = in.next().?;
+    try t.expectEqual(@as(u21, 'c'), typed.utf32);
+    try t.expectEqual(@as(u8, 0), in.suppress_text_input); // cleared, not spent
+}
 test "beginFrame clears the derived bits, pushes after it are visible" {
     const t = std.testing;
     const W = @import("../c.zig").w;

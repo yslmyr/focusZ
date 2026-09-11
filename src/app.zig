@@ -144,6 +144,12 @@ pub const WindowChrome = struct {
     ime_anchor_x: i32 = 0,
     ime_anchor_y: i32 = 0,
     ime_anchor_valid: bool = false,
+    /// A composition is in flight (set by WM_IME_STARTCOMPOSITION, cleared by
+    /// WM_IME_ENDCOMPOSITION). While false the per-frame IME syncs do nothing
+    /// at all: no caret measurement and no IMM call, which is what keeps wheel
+    /// scrolling and scrollbar dragging free of IME work (the per-frame poke
+    /// measured +22% on the wheel paint p50).
+    ime_composing: bool = false,
 
     show_status_bar: bool = true,
     show_line_numbers: bool = true,
