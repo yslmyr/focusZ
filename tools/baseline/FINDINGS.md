@@ -178,3 +178,28 @@
   都是同后端自比，所以从未暴露。新光标用例因此在 D2D 下要求逐像素相等、GDI+ 下允许 1px（用例内注明）。
 - 未处理：不改 `Renderer.fillRect`（会动全部 A6 基线像素），登记备查。
 
+## 16. 输入抑制预算挂起会吃掉下一个字符（用户报告；本批已修）
+
+- **现象**（2026-09-10 用户复测）：Ctrl+Alt+X 分屏后，在新窗格里打的**第一个字消失**，之后恢复正常。
+- **根因**：被消费的按键会武装 `Input.suppress_text_input`（等它的 WM_CHAR 回声来花掉预算）。
+  但 `Ctrl+Alt+<字母>`（分屏/移动/复制窗格和弦）与 `Alt+<字母>`（开 palette）在真实键盘上是
+  **WM_SYSKEYDOWN**，Windows 不会为它产生任何 WM_CHAR —— 预算从此一直挂着，直到用户下一个字符
+  到达，于是那一个字符被当成回声丢掉。驱动场景测不出来：受控驱动显式 `PostMessage` 了 WM_CHAR 回声。
+- **修法**：预算加 50ms 有效期（`input.zig` 的 `suppress_ttl_ms`）：回声在同一个消息批次里到达
+  （微秒级），超过有效期就说明这个键没有回声，预算作废而不是吃真字符。
+- **回归守卫**：`main.zig` 的 `a consumed chord does not eat the next typed character`
+  （TTL 临时改大即红：`expected 721, found 720`）＋ `input.zig` 的 `a stale suppression budget never`
+  `eats a real character`（同一窗口内仍会丢弃回声，原意不变）。
+
+## 17. A9 帧耗时在解锁桌面下受 vsync 支配、单轮不可判定（本批登记）
+
+- 实测（同一台机、解锁桌面、同一场景 `wheel -Scroll down`）：p50 在 **20.0 / 24.4 / 24.7 / 25.9 / 30.2ms**
+  之间跳动（各轮 frames=99..127），p95 26.4..39.7ms。原因是 `present()` 用 `Present(sc, 1, 0)`
+  （sync interval 1）等 vsync，而帧泵是 10ms 定时器 + 同步 `UpdateWindow`：每帧的 paint 至少一个
+  vsync 周期，落在什么相位决定了单轮 p50。
+- 结论/纪律：**不要用单轮 wheel p50 判定性能回归**（±25% 抖动）。要判回归得用低方差的度量：
+  本批改用「单次平台调用耗时 + 每帧调用次数」的微基准（`setImeCompositionPos` 29.3µs/次、
+  `syncImePos` 0.6µs/次；门化后滚屏路径 0 次），比在 vsync 抖动里找 3ms 靠谱。
+- 未处理（登记）：若用户仍感到滚屏卡顿，可评估滚动期间改用 `Present(0, 0)` + 自定帧率的方案，
+  但那会改 A9 基线与撕裂表现，属另一个批次。
+

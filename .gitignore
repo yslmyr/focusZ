@@ -19,6 +19,5 @@ tools/frame.raw.size
 # A6 baseline screenshots stay local (~6 MB); the text records are tracked
 tools/baseline/*.png
 tools/baseline/_recheck/
-# A6 runs for the IME batch (frames only; the pairs list is tracked)
-tools/baseline/_ime_run/
-tools/baseline/_ime_run2/
+# A6 runs of the IME batches (frames only; the pairs lists are tracked)
+tools/baseline/_ime_*/

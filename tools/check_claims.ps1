@@ -129,6 +129,19 @@ Check 'A10d imm32 linked on all three targets' ($immLinks -eq 3) ('imm32 referen
 $mainSrc = ReadText (Join-Path $SrcDir 'main.zig')
 $trigOk = ($mainSrc -match 'WM_IME_STARTCOMPOSITION') -and ($mainSrc -match 'WM_IME_COMPOSITION') -and ($mainSrc -match 'syncImePos')
 Check 'A10e WM_IME_* trigger points wired' $trigOk 'wndProc re-anchors on IME messages (no interception)'
+$platFont = ($platWin -match 'pub fn setImeCompositionFont') -and ($platWin -match 'ImmSetCompositionFontW') -and ($platWin -match 'ImmGetCompositionFontW')
+Check 'A10g platform sets + reads back the composition font' $platFont 'setImeCompositionFont writes a LOGFONT, imeCompositionFont reads it back'
+$inpSrc = ReadText (Join-Path $SrcDir 'input\input.zig')
+$ttlOk = ($inpSrc -match 'suppress_ttl_ms') -and ($inpSrc -match 'suppress_armed_tick')
+Check 'A10h text-input budget expires (no eaten character)' $ttlOk 'input.zig: suppress_ttl_ms + suppress_armed_tick'
+$appSrc = ReadText (Join-Path $SrcDir 'app.zig')
+$gateOk = ($paintSrc -match 'ime_composing') -and ($appSrc -match 'ime_composing')
+Check 'A10i IME syncs are gated on a live composition' $gateOk 'paint.syncImePos returns early unless ime_composing'
+$palSrc = ReadText (Join-Path $SrcDir 'palette.zig')
+$palOk = ($palSrc -match 'WM_IME_STARTCOMPOSITION') -and ($palSrc -match 'pub fn inputCaretPos') -and ($palSrc -match 'setImeCompositionFont')
+Check 'A10j palette pins the IME to its own input row' $palOk 'palette.zig: WM_IME_* + inputCaretPos + composition font'
+$ovOk = ($paintSrc -match 'pub fn overlayInputCaretPos') -and ($paintSrc -match 'pub fn overlayPrompt')
+Check 'A10k overlay input row is an IME anchor' $ovOk 'paint.zig: overlayInputCaretPos/caretClientPos share the prompt table'
 $fnd = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
 $fndOk = ($fnd -match 'ImmSetCandidateWindow') -and ($fnd -match '## 14\.')
 Check 'A10f FINDINGS #14 registers the IME fix (human check pending)' $fndOk 'FINDINGS #14 names the IMM calls'

@@ -1,5 +1,59 @@
 # focusZ (Zig + GDI+)
 
+## IME 复测反馈修复：组合串字号 + palette/overlay 跟随 + 首字被吃 + 滚屏卡顿（2026-09-10，用户复测）
+
+用户复测确认**候选列表已跟随光标 ✓**，随后报告四件事，逐条定位并修复：
+
+1. **组合串（拼音，如 `ceshi`）字号很小**：IME 组合窗用它自己的默认字体（96dpi 系统面），在 200% DPI
+   的窗口里远小于编辑器文字。修法：平台层 `setImeCompositionFont(win, face, height_px)`
+   （`ImmSetCompositionFontW`，`lfHeight = -物理像素高`，face 用系统安装的 `Consolas` —— 嵌入的
+   Fira Code 在 IME 进程里不可见），在 `WM_IME_STARTCOMPOSITION` 由 `paint.syncImeFont` 推一次。
+   **实测回读**：真实 HWND 上 `ImmGetCompositionFontW` 得到 `lfHeight=-37 face=Consolas`
+   （14pt @192dpi = 37px）—— 字号真的进了 IME，不是只调了 API。
+2. **分屏后新窗格里第一次输入的第一个字被吃掉**：与分屏本身无关，是**输入抑制预算挂起**的缺陷。
+   被消费的按键（`Ctrl+Alt+X` 和弦、`Alt+<字母>` 开 palette）会武装 `Input.suppress_text_input`，
+   等它的 WM_CHAR 回声来花掉；但 `Ctrl+Alt`/`Alt` 组合在真实键盘上是 `WM_SYSKEYDOWN`，
+   **不会产生任何 WM_CHAR**，预算于是一直挂着，把用户**下一个**字符当回声丢掉（之后恢复正常）。
+   修法：预算加 `suppress_ttl_ms = 50ms` 有效期（回声在同一个消息批次里到达；过期即作废）。
+   红/绿证据：`main.zig` 的 `a consumed chord does not eat the next typed character` —— TTL 临时改大
+   时红（`expected 721, found 720`，正是用户描述的丢字），改为 50ms 后绿。
+3. **palette 等其他 widget 组合同样有问题**：主窗口的锚点管不到别的窗口。修法：①主窗口
+   `caretClientPos` 现在**优先**返回 overlay 输入行的 caret（`overlayInputCaretPos`，与 `paintOverlay`
+   共用同一张 prompt 表，Ctrl+F/H/G 打字时组合窗贴到那一行）；②palette 是独立顶层窗口，给它自己的
+   `WM_IME_*` 处理 + `inputCaretPos()`/`syncIme()`（与 palette 绘制共用 `promptText()`）。
+4. **滚轮/拖滚动条滚屏明显卡顿**：测量得 `setImeCompositionPos`（4 次 IMM 调用）**29.3µs/次**、
+   `syncImePos`（含光标测量）**0.6µs/次**；第一批把这两个调用挂在**每帧**上（输入帧尾 + 帧泵 tween），
+   真实输入法进程在场时这笔开销不能忽略。修法：`App.window.ime_composing` 门 ——
+   **只有组合进行中**（`WM_IME_STARTCOMPOSITION` .. `WM_IME_ENDCOMPOSITION`）才测量并调 IMM，
+   其余时间两次调用退化为一次 bool 判断（滚屏路径 **0** 次 IMM 调用）。
+   同时登记 FINDINGS #17：解锁桌面下 wheel 的 paint p50 本身在 20–30ms 抖动（`Present(1,0)` 等 vsync），
+   **单轮 frame stats 不足以判定性能回归**，要看低方差的度量（本批用的是单次调用耗时 + 每帧调用次数）。
+
+**验收**：`zig build` ✓；`zig build test` **69/69**；`zig build test-render` D2D **82/82**、
+gdip **80/82 + 2skip**；`zig fmt --check src` 干净；`check_layers.ps1` 严格模式 hard-A/B/C 全 0；
+`check_claims.ps1` **31/31**；A6 12 场景 **60/60 断言** + 帧像素对比（见下）。
+
+**A6 本批实测**（`tools/run_scenarios.ps1`；帧对比 `tools/imgdiff.ps1 -PairList tools/baseline/_ime_pairs3.txt`，
+**A6 本批实测**（`tools/run_scenarios.ps1`；帧对比 `tools/imgdiff.ps1 -PairList tools/baseline/_ime_pairs3.txt`，
+容忍区沿用 5s 光标闪烁 `125,55,40,70`）：
+
+| 对比组 | 结果 |
+|---|---|
+| 改前基线 vs 本批（跨 3 个批次） | smoke / overlay / wheel **IDENTICAL**，其余 1109–7709 px |
+| 上一批 vs 本批 | overlay / fonts / wheel / global-keys / 通知窗 **IDENTICAL**，其余 1210–9298 px |
+| 本批同一二进制跑两遍（方差基线） | overlay / overlay-mouse / fonts / wheel / palette-keys / notify-stack / cjk / 通知窗 **IDENTICAL**，其余 6401–11718 px（smoke 7611 与上一组**同值同 bbox**） |
+
+差异仍只有三类（与上一批的定性一致；改前两次同二进制对比是 7666 / 17547 px）：①光标 5s 闪烁相位
+（1210 / 1265 / 1416 px，bbox 就是光标块）；②某一行文本整体下移 1px（6401 / 9298 / 11718 px，bbox 是一行
+文本带；改前 `ctl_typing_r1` vs `ctl_typing_r2` 在同区间也是 6401）；③构建耗时文案（build 面板
+`2.1s` vs `0.8s`、global-keys 状态栏 `exit code 1 in 2.0s` vs `0.8s`）。**本批没有引入新的差异类别。**
+
+**仍需人工确认**（自动化只能证到 API 与几何正确，组合窗/候选窗是系统或输入法自己画的窗口）：
+
+1. 输入中文时，**组合串（拼音）字号**是否与编辑器文字相称（不再是小字）；
+2. 在 **palette**（Alt+X / Ctrl+P）与**查找/替换/跳转行**里打字，组合窗是否贴着该输入行；
+3. 滚轮滚屏 / 拖动滚动条是否还有明显卡顿 —— 若仍在，说明与 IME 路径无关（该路径已 0 次 IMM 调用），
+   下一步查滚动渲染本身（见 FINDINGS #17：vsync Present + 10ms 帧泵）。
 ## IME 组合窗/候选窗跟随光标（缺陷修复，2026-09-10 用户实机报告）
 
 **缺陷**：中文输入法可以输入，但**输入法的候选选择列表出现在窗口左上角**，不跟随编辑器光标。
@@ -60,8 +114,9 @@
 结论：本批**没有引入任何新的像素差异类别**；光标绘制与改前逐像素一致（`zig build test-render` 的像素
 用例同样通过）。
 
-**候选窗是否真的贴着光标：必须人工确认**（自动化只能证到「锚点 == 绘制块首像素」+「IMM 调用成功」；
-候选窗是系统/输入法自己画的顶层窗口，进程内无法断言）：
+**候选窗是否真的贴着光标：用户复测已确认 ✓**（2026-09-10：「编辑器中输入法候选列表正常」）。
+下面这组步骤保留为复现/回归口径；自动化能证到的仍只是「锚点 == 绘制块首像素」+「IMM 调用成功」，
+候选窗是系统/输入法自己画的顶层窗口，进程内无法断言：
 
 1. `zig build` 后运行 `zig-out\bin\focusZ.exe`（或 `zig build run`），打开一个文本文件；
 2. 切到中文输入法，在**编辑器中部**输入拼音 —— 候选列表窗口的左上角应落在**光标块**上（Microsoft
@@ -880,8 +935,8 @@ focus 原项目是 Jai 语言。本仓库是 Zig 0.16.0 重写。0.16 相比 0.1
 - 检索为 ASCII 大小写不敏感（非 ASCII 按字节精确匹配）
 - 构建命令同步执行（等待期间泵消息，UI 半响应）；Ctrl-Shift-D 在带 IME 的系统被系统吞掉，用 Alt-D
 - 行操作的 undo 按单条编辑记录（focus 会分组）；多光标/分屏/折行/项目会话仍未做
-- IME 候选窗跟随光标：**已实现 IMM 定位，但尚未人工确认**（验证步骤见文首「IME 组合窗/候选窗跟随光标」）；
-  palette/notify 两个独立窗口的输入行未做定位，保持系统默认行为
+- IME：候选窗跟随光标已由用户复测确认 ✓；palette/查找行的组合窗跟随、组合串字号、以及滚屏是否仍有卡顿
+  仍需人工复测（步骤见文首「IME 复测反馈修复」）；notify 无输入行，不做
 
 ## 已知 GDI+ 平台细节
 
