@@ -38,6 +38,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.linkSystemLibrary("user32", .{});
     exe.root_module.linkSystemLibrary("shell32", .{});
     exe.root_module.linkSystemLibrary("comdlg32", .{}); // GetSaveFileNameW
+    exe.root_module.linkSystemLibrary("imm32", .{}); // IME composition/candidate window
     exe.root_module.linkSystemLibrary("ole32", .{});
     exe.root_module.linkSystemLibrary("dwmapi", .{});
     // D2D/DWrite backend (render.zig)
@@ -81,6 +82,7 @@ pub fn build(b: *std.Build) void {
     tests.root_module.linkSystemLibrary("ole32", .{});
     tests.root_module.linkSystemLibrary("dwmapi", .{});
     tests.root_module.linkSystemLibrary("comdlg32", .{});
+    tests.root_module.linkSystemLibrary("imm32", .{}); // IME positioning lives in platform/
     for ([_][]const u8{ "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
         tests.root_module.linkSystemLibrary(lib, .{});
     const run_tests = b.addRunArtifact(tests);
@@ -100,7 +102,7 @@ pub fn build(b: *std.Build) void {
     // comdlg32 is here for the same reason it is on the exe: the render tests now
     // reach src/actions.zig (input dispatch guard), which references the Save As
     // dialog through the platform layer.
-    for ([_][]const u8{ "gdi32", "gdiplus", "user32", "shell32", "ole32", "dwmapi", "comdlg32", "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
+    for ([_][]const u8{ "gdi32", "gdiplus", "user32", "shell32", "ole32", "dwmapi", "comdlg32", "imm32", "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
         render_tests.root_module.linkSystemLibrary(lib, .{});
     render_tests.root_module.link_libc = true;
     const run_render_tests = b.addRunArtifact(render_tests);

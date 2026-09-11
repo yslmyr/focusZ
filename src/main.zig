@@ -71,6 +71,7 @@ const overlayPaste = @import("overlay.zig").overlayPaste;
 const overlayCommit = @import("overlay.zig").overlayCommit;
 const paint = @import("paint.zig").paint;
 const paintFullFrame = @import("paint.zig").paintFullFrame;
+const syncImePos = @import("paint.zig").syncImePos;
 const paletteChooseLanguage = @import("actions.zig").paletteChooseLanguage;
 const paletteCommand = @import("actions.zig").paletteCommand;
 const paletteOpenFile = @import("actions.zig").paletteOpenFile;
@@ -284,6 +285,8 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             clampScroll(
                 a,
             );
+            // The pane rects (and with them the caret's client position) moved.
+            _ = syncImePos(a, false);
             a.painter.need_full = true; // buffer will be recreated; no incremental
             a.painter.invalidated = true;
             platform.invalidate(winOf(hwnd));
@@ -298,6 +301,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // We paint the full client area ourselves in WM_PAINT;
             // skipping the default erase removes one flicker source.
             return 1;
+        },
+        // ---- IME composition/candidate window anchoring ----
+        // A composition started (STARTCOMPOSITION) or advanced (COMPOSITION):
+        // (re-)assert the caret anchor so the composition window and the
+        // candidate list sit on the caret. The message is NOT consumed - it
+        // still falls through to DefWindowProc below, so the default IME
+        // behaviour (composition window, WM_CHAR delivery) stays untouched.
+        w.WM_IME_STARTCOMPOSITION, w.WM_IME_COMPOSITION => {
+            _ = syncImePos(a, true);
         },
         // ---- input messages (P2b-2) ----
         // Every input message becomes an Event in the frame table; the effects
@@ -715,6 +727,11 @@ pub fn main() !void {
         if (!platform.pumpMessage()) break;
         drainInputFrame(a);
         a.input.endFrame();
+        // Anything that moved the caret this frame (typing, backspace, arrows,
+        // Home/End, PgUp/PgDn, Ctrl+G, a click, the wheel, a pane switch, the
+        // wrap toggle) re-anchors a running IME composition here - one call per
+        // input frame, and syncImePos only touches IMM when the caret moved.
+        _ = syncImePos(a, false);
     }
 }
 

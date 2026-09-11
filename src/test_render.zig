@@ -28,6 +28,7 @@ const drawPaneBody = @import("paint.zig").drawPaneBody;
 // Caret client geometry (the IME anchor) - see the caret-position tests below.
 const caretClientPos = @import("paint.zig").caretClientPos;
 const caretRowOffset = @import("paint.zig").caretRowOffset;
+const syncImePos = @import("paint.zig").syncImePos; // IME anchor push (cached)
 const ensureBackBuffer = @import("paint.zig").ensureBackBuffer;
 const replaceAll = @import("overlay.zig").replaceAll;
 const actions = @import("actions.zig");
@@ -1532,4 +1533,75 @@ test "caret client position keeps the sub-row scroll remainder" {
     // ... and that is strictly above the whole-row position (the remainder is
     // applied, not truncated away).
     try std.testing.expect(caretClientPos(a).y < @as(i32, @intFromFloat(@floor(base + lh))));
+}
+
+test "IME anchor sync only pushes when the caret moved" {
+    // The IME composition window / candidate list follow the caret, but the
+    // IMM calls must not run on every frame: syncImePos caches the position it
+    // last pushed. The fixture has no HWND, so what is pinned here is the
+    // cache and the return value every caller uses.
+    var fx: CaretFx = .{};
+    try fx.setup("hello world abcdefgh\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(3, 2);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+
+    try std.testing.expect(!a.window.ime_anchor_valid);
+    try std.testing.expect(syncImePos(a, false)); // nothing cached yet: push
+    const pos = caretClientPos(a);
+    try std.testing.expectEqual(pos.x, a.window.ime_anchor_x);
+    try std.testing.expectEqual(pos.y, a.window.ime_anchor_y);
+    try std.testing.expect(!syncImePos(a, false)); // caret unmoved: skip IMM
+    try std.testing.expect(syncImePos(a, true)); // forced (composition starts)
+
+    // Typing / arrows move the caret: the anchor follows.
+    a.workspace.editor.cursor += 1;
+    try std.testing.expect(syncImePos(a, false));
+    try std.testing.expect(caretClientPos(a).x != pos.x);
+
+    // The wheel tween leaves the content on a fractional pixel; the anchor
+    // must move with it (one whole pixel here) instead of staying put.
+    const before = a.window.ime_anchor_y;
+    a.workspace.editor.viewport.scroll_px = 1.0;
+    try std.testing.expect(syncImePos(a, false));
+    try std.testing.expectEqual(before - 1, a.window.ime_anchor_y);
+}
+
+test "IME positioning no-ops without a window and survives a real HWND" {
+    // Machines without an IME, the palette/notify popups (separate windows)
+    // and every headless test app walk this path: no HWND or no input context
+    // must never crash or hang. The real-HWND half is a smoke test - whether
+    // an input context exists depends on the installed IMEs, so the probe is
+    // printed as evidence rather than asserted - but BOTH calls run.
+    platform.setImeCompositionPos(.{}, 10, 20); // empty handle: silent no-op
+    try std.testing.expect(!platform.imeCompositionPosSupported(.{}));
+
+    const inst = platform.moduleHandle();
+    var cls_buf: [64:0]u16 = @splat(0);
+    const cl = try std.unicode.utf8ToUtf16Le(cls_buf[0..], "focusZ_ime_test");
+    cls_buf[cl] = 0;
+    const wc = w.WNDCLASSW{
+        .style = 0,
+        .lpfnWndProc = w.DefWindowProcW,
+        .hInstance = inst,
+        .hCursor = null,
+        .lpszClassName = @ptrCast(&cls_buf),
+        .hbrBackground = null,
+        .hIcon = null,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .lpszMenuName = null,
+    };
+    _ = platform.registerClass(&wc);
+    const hwnd = platform.createWindowEx(0, @ptrCast(&cls_buf), @ptrCast(&cls_buf), w.WS_OVERLAPPEDWINDOW, 0, 0, 200, 80, null, null, inst, null) orelse return error.Win32Failed;
+    defer platform.destroyWindowRaw(hwnd);
+    const win = platform.Window{ .handle = hwnd };
+    const supported = platform.imeCompositionPosSupported(win);
+    platform.setImeCompositionPos(win, 12, 34);
+    platform.setImeCompositionPos(win, 400, 300);
+    platform.setImeCompositionPos(win, -5, -5); // off-client point: harmless
+    std.debug.print("IME probe on a real HWND: context={} (repeat={})\n", .{ supported, platform.imeCompositionPosSupported(win) });
+    // The calls above must not have leaked or broken the context.
+    try std.testing.expectEqual(supported, platform.imeCompositionPosSupported(win));
 }

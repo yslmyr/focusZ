@@ -9,6 +9,9 @@ pub const w = @cImport({
     @cInclude("windows.h");
     @cInclude("shellapi.h"); // CommandLineToArgvW
     @cInclude("commdlg.h"); // GetSaveFileNameW (Save As dialog)
+    // IME window anchoring: ImmGetContext / ImmSetCompositionWindow /
+    // ImmSetCandidateWindow (candidate list following the caret). Links imm32.
+    @cInclude("imm.h");
     // gdiplusflat.h needs PROPID from propidl.h (zig's mingw headers don't
     // pull it in automatically, unlike the Windows SDK).
     @cInclude("propidl.h");

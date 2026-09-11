@@ -474,6 +474,32 @@ pub fn caretClientPos(a: *App) CaretPos {
     return .{ .x = @intFromFloat(@floor(p.x)), .y = @intFromFloat(@floor(p.y)) };
 }
 
+/// Keep a running IME composition on the caret: compute the caret's client
+/// position, push it to the IME (composition window + candidate list) and
+/// remember it - but only when it actually moved, so the steady state costs
+/// nothing. 'force' re-asserts an unchanged position (used when the IME starts
+/// or advances a composition, where the context may be brand new). Returns true
+/// when a position was pushed, which is what the tests pin the "only on move"
+/// rule to.
+///
+/// Call sites (never per painted frame, but otherwise as wide as possible):
+/// after every input frame (typing, backspace, arrows, Home/End, PgUp/PgDn,
+/// Ctrl+G, mouse click, wheel, pane switch, wrap toggle), from the frame pump
+/// while a scroll tween runs, on window resize, and forced on
+/// WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION.
+pub fn syncImePos(a: *App, force: bool) bool {
+    const pos = caretClientPos(a);
+    if (!force and a.window.ime_anchor_valid and
+        a.window.ime_anchor_x == pos.x and a.window.ime_anchor_y == pos.y) return false;
+    a.window.ime_anchor_x = pos.x;
+    a.window.ime_anchor_y = pos.y;
+    a.window.ime_anchor_valid = true;
+    // No window (unit tests, headless app): the cache is still maintained, so
+    // the callers' behaviour is testable without an HWND.
+    if (a.window.hwnd != null) platform.setImeCompositionPos(.{ .handle = a.window.hwnd }, pos.x, pos.y);
+    return true;
+}
+
 /// Wrapped-mode line rendering: walks logical lines, splits into segments,
 /// draws each on its own visual row (number/current-line/selection/find/
 /// tokens clipped per segment).

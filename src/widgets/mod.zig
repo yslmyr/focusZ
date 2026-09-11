@@ -136,4 +136,7 @@ pub fn update(a: *App) void {
         @import("../paint.zig").invalidateScrollbar(a, hwnd); // just the fade walking
     }
     platform.updateWindow(.{ .handle = hwnd });
+    // The tween slid the content under the caret: keep a running IME
+    // composition anchored to it (no-op unless the caret position moved).
+    _ = @import("../paint.zig").syncImePos(a, false);
 }

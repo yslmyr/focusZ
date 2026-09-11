@@ -473,6 +473,54 @@ pub fn writeFile(path: [*:0]const u16, bytes: []const u8) bool {
     return written == bytes.len;
 }
 
+// ---- IME (input method) window anchoring ----
+//
+// focus/focusZ never called IMM, so Windows kept the IME composition window and
+// the candidate list at ITS default position - the candidate list showed up in
+// the window's top-left corner instead of following the caret. Both calls below
+// are advisory (an IME may still place its own UI) and both are no-ops without
+// an input context, which is the normal case on a machine with no IME.
+
+/// Pin the IME composition window and the candidate list to the client-area
+/// point (x, y) - the caret block's top-left, in CLIENT PIXELS.
+/// ImmGetContext returning null (no IME, no context, wrong thread) ends the
+/// function immediately: never blocks, never fails, nothing to clean up.
+pub fn setImeCompositionPos(win: Window, x: i32, y: i32) void {
+    if (win.handle == null) return;
+    const imc = w.ImmGetContext(win.handle);
+    if (imc == null) return;
+    defer _ = w.ImmReleaseContext(win.handle, imc);
+    // CFS_FORCE_POSITION: place the COMPOSITION window itself at the point
+    // (without it some IMEs keep their own window near the default position).
+    var cf = w.COMPOSITIONFORM{
+        .dwStyle = w.CFS_FORCE_POSITION,
+        .ptCurrentPos = .{ .x = x, .y = y },
+        .rcArea = std.mem.zeroes(w.RECT),
+    };
+    _ = w.ImmSetCompositionWindow(imc, &cf);
+    // CFS_CANDIDATEPOS: the candidate LIST hangs off the same point
+    // (dwIndex 0 = the first candidate list).
+    var cand = w.CANDIDATEFORM{
+        .dwIndex = 0,
+        .dwStyle = w.CFS_CANDIDATEPOS,
+        .ptCurrentPos = .{ .x = x, .y = y },
+        .rcArea = std.mem.zeroes(w.RECT),
+    };
+    _ = w.ImmSetCandidateWindow(imc, &cand);
+}
+
+/// Probe (tests/diagnostics): does this window have an IME input context right
+/// now, i.e. could setImeCompositionPos do anything? False for an empty handle,
+/// for a window on a machine without an IME, and while another thread owns the
+/// context. The positioning path itself never depends on this.
+pub fn imeCompositionPosSupported(win: Window) bool {
+    if (win.handle == null) return false;
+    const imc = w.ImmGetContext(win.handle);
+    if (imc == null) return false;
+    _ = w.ImmReleaseContext(win.handle, imc);
+    return true;
+}
+
 // ---- thin, same-shape wrappers (P1c) ----
 // These keep the call sites' logic identical - only the "w." prefix becomes
 // "platform." - so the migration cannot change behaviour. Anything carrying real

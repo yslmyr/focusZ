@@ -136,6 +136,15 @@ pub const WindowChrome = struct {
     fs_saved_rect: w.RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
     font_size_pt: f32 = 14.0, // focus default; +/- via Ctrl+Plus/Minus/0
 
+    // IME anchor cache (see paint.syncImePos): the client-pixel caret position
+    // most recently pushed to the IME through platform.setImeCompositionPos.
+    // The per-frame sync compares against it and skips the IMM calls while the
+    // caret has not moved; ime_anchor_valid separates "never pushed" from a
+    // legitimate (0, 0) caret.
+    ime_anchor_x: i32 = 0,
+    ime_anchor_y: i32 = 0,
+    ime_anchor_valid: bool = false,
+
     show_status_bar: bool = true,
     show_line_numbers: bool = true,
     show_indent_guides: bool = false,
