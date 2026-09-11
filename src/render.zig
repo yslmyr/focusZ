@@ -37,6 +37,8 @@ const asRenderTarget = text.asRenderTarget;
 // Text pipeline public surface (implementations in src/render/text.zig).
 pub const toUtf16 = text.toUtf16;
 pub const fallbackGlyphAvailable = text.fallbackGlyphAvailable;
+pub const utf16CodepointUnits = text.utf16CodepointUnits;
+pub const utf16CodepointBytes = text.utf16CodepointBytes;
 
 // winerror.h defines these via the _HRESULT_TYPEDEF_ macro, which cImport
 // cannot evaluate; the values are fixed by the SDK.

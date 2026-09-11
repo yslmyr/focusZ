@@ -47,6 +47,25 @@ pub fn toUtf16(s: []const u8, buf: []u16) usize {
     return len;
 }
 
+/// UTF-16 code units of the code point at s[i] (2 for a surrogate pair, 1
+/// otherwise; a lone half-pair counts as one unit). Codepoints are the unit
+/// the editor walks in: per-CODE-UNIT byte arithmetic counts a pair as 6
+/// UTF-8 bytes and can stop between its halves (adversarial review r2, P0-9).
+pub fn utf16CodepointUnits(s: []const u16, i: usize) usize {
+    const hi = s[i];
+    if (hi >= 0xD800 and hi <= 0xDBFF and i + 1 < s.len) {
+        const lo = s[i + 1];
+        if (lo >= 0xDC00 and lo <= 0xDFFF) return 2;
+    }
+    return 1;
+}
+
+/// UTF-8 bytes of the code point at s[i].
+pub fn utf16CodepointBytes(s: []const u16, i: usize) usize {
+    if (utf16CodepointUnits(s, i) == 2) return 4;
+    return std.unicode.utf8CodepointSequenceLength(s[i]) catch 1;
+}
+
 // ---- process-wide DWrite/D2D singletons ----
 // Factory creation loads the COM DLLs (the slow part), so it happens once
 // per process; renderers (one per window / test) own their own device chain.

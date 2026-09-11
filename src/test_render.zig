@@ -1827,3 +1827,55 @@ test "a full repaint after a focus loss keeps the last line's pixels on screen" 
     try std.testing.expectEqual(gut_before, gut_after);
     try std.testing.expectEqual(a.workspace.buffer.lineCount() - rows, a.workspace.editor.viewport.scroll_line);
 }
+
+test "hit test columns never land inside a UTF-8 sequence" {
+    // Adversarial review r2, P0-9: the column walk counted UTF-16 CODE UNITS
+    // as code points, so an emoji counted as 6 UTF-8 bytes and the caret could
+    // stop between its surrogate halves - Backspace then deleted half of it
+    // and a save wrote invalid UTF-8. Every column must be a real boundary.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = std.heap.page_allocator;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes = .empty;
+        app_local.layout.active_pane = 0;
+    }
+    var buffer = try Buffer.init(alloc, "\u{1F600}\u{6F22}x\n"); // emoji + CJK + ascii
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    var panes = [_]Pane{.{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 }};
+    app_local.layout.panes.items = &panes;
+    app_local.layout.active_pane = 0;
+
+    const r = paneRect(a, 0);
+    const x0 = r.x + gutterWidth(a) + padLeft(a);
+    // boundaries: emoji = 4 bytes, CJK = 3 bytes, 'x' = 1 byte
+    const allowed = [_]usize{ 0, 4, 7, 8 };
+    var step: usize = 0;
+    while (step <= 160) : (step += 2) {
+        const ht = widgets.editors.hitTest(a, @intFromFloat(x0 + @as(f32, @floatFromInt(step))), @intFromFloat(r.y + 4.0));
+        try std.testing.expectEqual(@as(usize, 0), ht.line);
+        var ok = false;
+        for (allowed) |b| {
+            if (ht.col == b) ok = true;
+        }
+        if (!ok) return std.testing.expectEqual(@as(usize, allowed[0]), ht.col); // print the offender
+    }
+}

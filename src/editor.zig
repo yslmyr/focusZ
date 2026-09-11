@@ -244,12 +244,20 @@ pub const Editor = struct {
         defer self.endUndoGroup();
         var new_pos: [64]usize = undefined;
         var new_anchor: [64]usize = undefined;
+        var watermark: usize = std.math.maxInt(usize);
         for (all[0..n], 0..) |cp, i| {
-            var pos = cp.cursor;
-            if (cp.anchor != cp.cursor) {
-                const s = @min(cp.anchor, cp.cursor);
-                const e = @max(cp.anchor, cp.cursor);
+            // Overlap guard (backspaceMulti's M11 pattern): when one
+            // selection swallows another cursor, positions below an applied
+            // deletion are stale - clamp to the deletion watermark instead of
+            // deleting/inserting at offsets that no longer exist (adversarial
+            // review r2, P0-10).
+            var pos = @min(cp.cursor, watermark);
+            const anchor = @min(cp.anchor, watermark);
+            if (anchor != pos) {
+                const s = @min(anchor, pos);
+                const e = @max(anchor, pos);
                 try self.deleteRangeRecorded(s, e);
+                watermark = @min(watermark, s);
                 pos = s;
             }
             try self.buffer.insert(pos, text);
@@ -427,6 +435,7 @@ pub const Editor = struct {
     fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_pos: usize) ?usize {
         var line_buf: [16384]u8 = undefined;
         var heap: ?[]u8 = null;
+        var heap_cap: usize = 0;
         defer if (heap) |h| self.allocator.free(h);
         const start_line = buf.byteToLineCol(from_pos).line;
         var pass: usize = 0;
@@ -435,12 +444,17 @@ pub const Editor = struct {
             const end_line = if (pass == 0) buf.lineCount() else start_line;
             while (line_i < end_line) : (line_i += 1) {
                 const content = if (buf.lineLenNoNewline(line_i) + 1 > line_buf.len) blk: {
-                    // long line: exact-size heap copy
-                    if (heap == null) {
-                        heap = self.allocator.alloc(u8, buf.lineLenNoNewline(line_i) + 1) catch break :blk buf.lineSlice(line_i, &line_buf);
+                    // long line: heap, grown to fit EACH line - reusing the
+                    // first allocation for a longer line sliced it past its
+                    // capacity and the copy overflowed the heap (adversarial
+                    // review r2, P0-8).
+                    const need = buf.lineLenNoNewline(line_i) + 1;
+                    if (need > heap_cap) {
+                        if (heap) |h| self.allocator.free(h);
+                        heap = self.allocator.alloc(u8, need) catch break :blk buf.lineSlice(line_i, &line_buf);
+                        heap_cap = need;
                     }
-                    const h = heap.?[0 .. buf.lineLenNoNewline(line_i) + 1];
-                    break :blk buf.lineSlice(line_i, h);
+                    break :blk buf.lineSlice(line_i, heap.?[0..need]);
                 } else buf.lineSlice(line_i, &line_buf);
                 const from_col = if (pass == 0 and line_i == start_line)
                     buf.byteToLineCol(from_pos).col
@@ -1443,4 +1457,28 @@ test "H1: undo after multi-cursor input does not corrupt" {
     const got = try bufferText(testing.allocator, &buf);
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("Zone\ntwo\n", got);
+}
+
+test "typing with overlapping multi-cursor selections applies the watermark" {
+    // Adversarial review r2, P0-10: insertTextMulti had none of backspaceMulti's
+    // overlap guards - a selection swallowing another cursor deleted/inserted at
+    // stale offsets (Ctrl+D twice + Shift+End + type duplicated or dropped text).
+    var buf = try Buffer.init(testing.allocator, "0123456789REST");
+    defer buf.deinit();
+    var ed = Editor.init(testing.allocator, &buf);
+    defer ed.deinit();
+
+    // Primary selects [0,10); a second cursor sits INSIDE that selection.
+    ed.cursor = 10;
+    ed.anchor = 0;
+    try ed.extra_cursors.append(testing.allocator, .{ .cursor = 5, .anchor = 5 });
+    try ed.insertText("X");
+
+    const got = try bufferText(testing.allocator, &buf);
+    defer testing.allocator.free(got);
+    // Both cursors clamp to the deletion start (watermark 0) and each types
+    // one X there, then merge (same end position). The stale-offset path
+    // inserted the second X at 5 - past the deletion, at end-of-buffer
+    // ("XRESTX") - duplicating text in the wrong place.
+    try testing.expectEqualStrings("XXREST", got);
 }

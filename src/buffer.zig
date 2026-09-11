@@ -90,7 +90,11 @@ pub const Buffer = struct {
         self.gap_start += s.len;
         self.gap_len -= s.len;
         self.len += s.len;
-        try self.rebuildLines(p, @intCast(s.len), p + s.len);
+        // The text is already mutated here, exactly like deleteRange's
+        // stance: a line index that no longer matches the content is worse
+        // than a loud failure, and callers catch {} (adversarial review r2,
+        // P2-19).
+        self.rebuildLines(p, @intCast(s.len), p + s.len) catch @panic("line index rebuild failed after insert");
     }
 
     pub fn deleteRange(self: *Buffer, start: usize, end: usize) void {
@@ -110,16 +114,25 @@ pub const Buffer = struct {
 
     pub fn replaceAll(self: *Buffer, content: []const u8) !void {
         self.edit_serial +%= 1;
+        // Allocate BEFORE freeing the old text: on failure the buffer stays
+        // intact. The old order freed first, so a failed alloc left
+        // self.text dangling and every later at()/copyRange read freed
+        // memory while the callers' catch {} pretended nothing happened
+        // (adversarial review r2, P0-7).
+        const cap = @max(content.len, min_capacity);
+        const new_text = try self.allocator.alloc(u8, cap);
         if (self.text.len > 0) self.allocator.free(self.text);
+        self.text = new_text;
         self.line_lens.clearRetainingCapacity();
         self.block_sums.clearRetainingCapacity();
-        const cap = @max(content.len, min_capacity);
-        self.text = try self.allocator.alloc(u8, cap);
         @memcpy(self.text[0..content.len], content);
         self.gap_start = content.len;
         self.gap_len = cap - content.len;
         self.len = content.len;
-        try self.rebuildLinesFull();
+        // Same stance as deleteRange/insert: the content is already replaced,
+        // a silent index failure would describe a buffer that no longer
+        // exists.
+        self.rebuildLinesFull() catch @panic("line index rebuild failed after replaceAll");
     }
 
     fn rebuildLinesFull(self: *Buffer) !void {
@@ -483,4 +496,28 @@ test "block sums stay consistent across many edits" {
         expected2 += buf.line_lens.items[ln];
     }
     try std.testing.expectEqual(expected2, buf.len);
+}
+
+test "a failed replaceAll leaves the buffer fully usable" {
+    // Adversarial review r2, P0-7: replaceAll freed the old text BEFORE the
+    // new allocation, so an OOM left self.text dangling (and the line index
+    // cleared) while every caller's catch {} carried on. After the fix the
+    // failed call is a no-op: content, length and line count all intact.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 100 });
+    var buf = try Buffer.init(failing.allocator(), "alpha\nbeta\n");
+    defer buf.deinit();
+    const lines_before = buf.lineCount();
+    const len_before = buf.len;
+
+    failing.fail_index = failing.alloc_index; // the very next allocation (replaceAll's) fails
+    try std.testing.expectError(error.OutOfMemory, buf.replaceAll("replacement"));
+    try std.testing.expectEqual(lines_before, buf.lineCount());
+    try std.testing.expectEqual(len_before, buf.len);
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("alpha\nbeta\n", buf.copyRange(0, buf.len, &out));
+    // ...and the buffer still edits afterwards (allocator healthy again).
+    failing.fail_index = 100;
+    try buf.insert(0, "!");
+    var out2: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("!alpha\nbeta\n", buf.copyRange(0, buf.len, &out2));
 }

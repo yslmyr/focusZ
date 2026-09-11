@@ -255,21 +255,26 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         break :blk hh;
     };
     const n16 = render.toUtf16(content, w16_dst);
-    // Walk characters; put the caret on the nearer boundary (midpoint rule).
+    // Walk CODE POINTS (a surrogate pair is one character): per-unit byte
+    // arithmetic counted an emoji as 6 UTF-8 bytes and could stop between
+    // its halves - the caret landed mid-sequence and Backspace then deleted
+    // half of it, saving invalid UTF-8 (adversarial review r2, P0-9).
     var byte_pos: usize = seg_base; // start of current char
     var i: usize = 0;
     // advance i until the byte offset reaches the segment base
     var byte_track: usize = 0;
-    while (i < n16 and byte_track < seg_base) : (i += 1) {
-        const cp0: u21 = w16_dst[i];
-        byte_track += std.unicode.utf8CodepointSequenceLength(cp0) catch 1;
+    while (i < n16 and byte_track < seg_base) {
+        byte_track += render.utf16CodepointBytes(w16_dst, i);
+        i += render.utf16CodepointUnits(w16_dst, i);
     }
-    while (i < n16) : (i += 1) {
-        const char_end = a.renderer.measureUtf16(w16_dst[0 .. i + 1], i + 1);
-        const char_start = if (i == 0) 0.0 else a.renderer.measureUtf16(w16_dst[0..i], i);
-        if (target_x < (char_start + char_end) / 2.0) break; // left half -> caret before char
-        const cp: u21 = w16_dst[i];
-        byte_pos += std.unicode.utf8CodepointSequenceLength(cp) catch 1;
+    var prev_end: f32 = if (i == 0) 0.0 else a.renderer.measureUtf16(w16_dst[0..i], i);
+    while (i < n16) {
+        const units = render.utf16CodepointUnits(w16_dst, i);
+        const char_end = a.renderer.measureUtf16(w16_dst[0 .. i + units], i + units);
+        if (target_x < (prev_end + char_end) / 2.0) break; // left half -> caret before char
+        byte_pos += render.utf16CodepointBytes(w16_dst, i);
+        prev_end = char_end;
+        i += units;
     }
     return .{ .line = line, .col = byte_pos };
 }

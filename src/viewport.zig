@@ -483,8 +483,12 @@ pub fn measurePrefix(a: *App, content: []const u8, n: usize) f32 {
     const n16 = render.toUtf16(content, &w16);
     var byte_pos: usize = 0;
     var i: usize = 0;
-    while (i < n16 and byte_pos < n) : (i += 1) {
-        byte_pos += std.unicode.utf8CodepointSequenceLength(w16[i]) catch 1;
+    // Walk code POINTS (a surrogate pair is one): per-unit arithmetic put
+    // selection/highlight boundaries inside non-BMP characters (adversarial
+    // review r2, P0-9).
+    while (i < n16 and byte_pos < n) {
+        byte_pos += render.utf16CodepointBytes(&w16, i);
+        i += render.utf16CodepointUnits(&w16, i);
     }
     return a.renderer.measureUtf16(&w16, i);
 }
