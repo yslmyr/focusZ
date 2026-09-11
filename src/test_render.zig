@@ -25,6 +25,9 @@ const activatePane = @import("editor_manager.zig").activatePane;
 const afterEdit = @import("editor_manager.zig").afterEdit;
 const destroyBackBuffer = @import("paint.zig").destroyBackBuffer;
 const drawPaneBody = @import("paint.zig").drawPaneBody;
+// Caret client geometry (the IME anchor) - see the caret-position tests below.
+const caretClientPos = @import("paint.zig").caretClientPos;
+const caretRowOffset = @import("paint.zig").caretRowOffset;
 const ensureBackBuffer = @import("paint.zig").ensureBackBuffer;
 const replaceAll = @import("overlay.zig").replaceAll;
 const actions = @import("actions.zig");
@@ -1250,4 +1253,283 @@ test "token kinds paint with their theme colors across theme switches" {
         try std.testing.expectEqual(@as(usize, 0), Probe.count(px, 0xFF81A1C1));
         try std.testing.expectEqual(@as(usize, 0), Probe.count(px, 0xFF8FBCBB));
     }
+}
+
+// ---- caret client position (the anchor the IME composition window follows) --
+//
+// Windows parks the IME composition window and the candidate list at ITS
+// default position unless the app pins them to the caret; focusZ pins them to
+// caretClientPos(). These tests pin that value twice: against the geometry
+// formula and against the block the pane body actually PAINTS (pixel bbox), so
+// the candidate list cannot silently drift away from the drawn caret.
+
+/// Fixture: a 480x320 app with a real renderer + measure context (the widths
+/// come from the actual font), a buffer/editor pair and a two-slot pane list.
+const CaretFx = struct {
+    app: App = .{},
+    buffer: Buffer = undefined,
+    editor: Editor = undefined,
+    panes: [2]Pane = .{
+        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+    },
+    dc: w.HDC = null,
+    up: bool = false,
+
+    fn setup(self: *CaretFx, text: []const u8) !void {
+        const a = &self.app;
+        a.allocator = std.heap.page_allocator; // render caches are page-owned in tests
+        self.buffer = try Buffer.init(std.testing.allocator, text);
+        self.editor = Editor.init(std.testing.allocator, &self.buffer);
+        a.workspace.buffer = &self.buffer;
+        a.workspace.editor = &self.editor;
+        a.window.client_w = 480;
+        a.window.client_h = 320;
+        self.dc = platform.getDC(null);
+        try a.renderer.startup();
+        a.renderer.tryUpgradeToD2d();
+        self.up = true;
+        try a.renderer.createMeasureContext(self.dc);
+        try a.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
+        a.viewport.char_advance = a.renderer.measureText("0");
+    }
+
+    fn teardown(self: *CaretFx) void {
+        const a = &self.app;
+        destroyBackBuffer(
+            a,
+        );
+        if (self.up) a.renderer.shutdown();
+        if (self.dc != null) platform.releaseDC(null, self.dc);
+        self.editor.deinit();
+        self.buffer.deinit();
+        a.workspace.buffer = undefined;
+        a.workspace.editor = undefined;
+        a.layout.panes = .empty;
+        a.layout.active_pane = 0;
+        a.layout.two_vertical = false;
+        a.layout.line_wrap = false;
+    }
+
+    /// What paintFullFrame does to the transient layout clone before it calls
+    /// drawPaneBody for the active pane.
+    fn syncLayout(self: *CaretFx) void {
+        const a = &self.app;
+        const r = paneRect(a, a.layout.active_pane);
+        a.layout.draw_x0 = r.x;
+        a.layout.draw_y0 = r.y;
+        a.layout.draw_w = r.w;
+        a.layout.draw_h = r.h;
+        a.workspace.editor.viewport.scroll_yoff = activePaneYOff(a);
+    }
+
+    /// Paint the active pane body into the back buffer and return its pixels
+    /// (top-down, alpha byte masked off).
+    fn paintAndRead(self: *CaretFx) ![]u32 {
+        const a = &self.app;
+        if (!ensureBackBuffer(a, self.dc, a.window.client_w, a.window.client_h)) return error.NoBackBuffer;
+        try a.renderer.beginBackFrame();
+        a.renderer.beginFrame();
+        a.renderer.clear(a.theme.background);
+        self.syncLayout();
+        drawPaneBody(a, true);
+        a.renderer.flushGraphics();
+        platform.gdiFlush();
+        const px = try a.renderer.readbackPixels(std.testing.allocator);
+        for (px) |*p| p.* &= 0x00FFFFFF;
+        return px;
+    }
+};
+
+/// Bounding box of the pixels carrying an exact opaque color.
+const ColorBox = struct { min_x: usize = 0, min_y: usize = 0, max_x: usize = 0, max_y: usize = 0, count: usize = 0 };
+fn colorBox(px: []const u32, wpx: usize, argb: u32) ColorBox {
+    const want = argb & 0x00FFFFFF;
+    var b = ColorBox{
+        .min_x = std.math.maxInt(usize),
+        .min_y = std.math.maxInt(usize),
+        .max_x = 0,
+        .max_y = 0,
+        .count = 0,
+    };
+    for (px, 0..) |p, i| {
+        if (p != want) continue;
+        const x = i % wpx;
+        const y = i / wpx;
+        if (x < b.min_x) b.min_x = x;
+        if (x > b.max_x) b.max_x = x;
+        if (y < b.min_y) b.min_y = y;
+        if (y > b.max_y) b.max_y = y;
+        b.count += 1;
+    }
+    return b;
+}
+
+test "caret client position matches the painted cursor block" {
+    // Geometry AND pixels: caretClientPos() is the point the IME window is
+    // pinned to, so it must equal the cursor block's top-left, gutter/pad and
+    // the line offset included.
+    var fx: CaretFx = .{};
+    try fx.setup("hello world abcdefgh\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    const line: usize = 2;
+    const line_start = a.workspace.buffer.lineColToByte(line, 0);
+    // End of line: the block is drawn over nothing, so its pixels stay solid
+    // (mid-line the character is repainted on top of it).
+    const col = a.workspace.buffer.lineLenNoNewline(line);
+    a.workspace.editor.cursor = line_start + col;
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+
+    const r = paneRect(a, 0);
+    const want_x = r.x + gutterWidth(a) + padLeft(a) - a.workspace.editor.viewport.scroll_x +
+        viewport.measurePrefixBytes(a, line_start, col);
+    const want_y = r.y + padTop(a) + @as(f32, @floatFromInt(line)) * lineHeight(a);
+    const got = caretClientPos(a);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_x))), got.x);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_y))), got.y);
+
+    a.window.last_input_tick = platform.nowTicks(); // 5s blink cycle: force visible
+    const px = try fx.paintAndRead();
+    defer std.testing.allocator.free(px);
+    const bw: usize = @intCast(a.renderer.backSize().w);
+    const box = colorBox(px, bw, a.theme.cursor);
+    std.debug.print("caret anchor=({d},{d}) float x={d:.2} painted block=({d},{d})-({d},{d}) px={d} dpi={d:.2} lh={d:.2} backend={s}\n", .{
+        got.x, got.y, want_x, box.min_x, box.min_y, box.max_x, box.max_y, box.count, a.renderer.dpi_scale, lineHeight(a), @tagName(a.renderer.backend),
+    });
+    try std.testing.expect(box.count > 0);
+    // The anchor IS the block's first pixel. Both D2D and the anchor floor the
+    // float position, so that backend matches exactly; the GDI+ fallback paints
+    // its rectangles half a pixel down-right (an integral fillRect(10,12,20,8)
+    // lands on solid pixels (11,13) there, measured with a probe), so on that
+    // backend the block may sit one pixel away - the candidate window is a
+    // separate top-level window, where 1px is invisible.
+    const tol: usize = if (a.renderer.backend == .d2d) 0 else 1;
+    const dx = if (box.min_x >= @as(usize, @intCast(got.x))) box.min_x - @as(usize, @intCast(got.x)) else @as(usize, @intCast(got.x)) - box.min_x;
+    const dy = if (box.min_y >= @as(usize, @intCast(got.y))) box.min_y - @as(usize, @intCast(got.y)) else @as(usize, @intCast(got.y)) - box.min_y;
+    try std.testing.expect(dx <= tol and dy <= tol);
+    // Block size: default caret width (9 * dpi_scale, no character after it)
+    // and one line height. 1px of slack: the rasterizer's edge pixel, and on
+    // the GDI+ backend the half-pixel offset above eats one row/column.
+    const block_w: f32 = @floatFromInt(box.max_x - box.min_x + 1);
+    const block_h: f32 = @floatFromInt(box.max_y - box.min_y + 1);
+    try std.testing.expect(@abs(block_w - 9.0 * a.renderer.dpi_scale) <= 2.0);
+    try std.testing.expect(@abs(block_h - lineHeight(
+        a,
+    )) <= 2.0);
+}
+
+test "caret client position follows the active pane origin in a split" {
+    // A regression guard for the pre-fix symptom: everything was anchored at
+    // the window origin, so in a split the candidate list belonged to the
+    // wrong pane's corner.
+    var fx: CaretFx = .{};
+    try fx.setup("0123456789 abcdefghij\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.panes.items = &fx.panes;
+    a.layout.active_pane = 1;
+    const line: usize = 3;
+    const col: usize = 4;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, col);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    const line_start = a.workspace.buffer.lineColToByte(line, 0);
+    const prefix = viewport.measurePrefixBytes(a, line_start, col);
+
+    // side by side: the right pane starts at client_w/2
+    a.layout.two_vertical = false;
+    {
+        const r = paneRect(a, 1);
+        const got = caretClientPos(a);
+        try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(r.x + gutterWidth(a) + padLeft(a) + prefix))), got.x);
+        try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(r.y + padTop(a) + @as(f32, @floatFromInt(line)) * lineHeight(a)))), got.y);
+        try std.testing.expect(got.x > @as(i32, @intFromFloat(r.x)));
+    }
+    // stacked: the bottom pane starts at half the text area height
+    a.layout.two_vertical = true;
+    {
+        const r = paneRect(a, 1);
+        const got = caretClientPos(a);
+        try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(r.x + gutterWidth(a) + padLeft(a) + prefix))), got.x);
+        try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(r.y + padTop(a) + @as(f32, @floatFromInt(line)) * lineHeight(a)))), got.y);
+        try std.testing.expect(got.y > @as(i32, @intFromFloat(r.y)));
+    }
+}
+
+test "caret client position tracks the gutter toggle and horizontal scroll" {
+    var fx: CaretFx = .{};
+    try fx.setup("aa bb cc dd ee ff\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(1, 6);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+
+    a.window.show_line_numbers = true;
+    const with_gutter = caretClientPos(a);
+    a.window.show_line_numbers = false;
+    const no_gutter = caretClientPos(a);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(52.0 * a.renderer.dpi_scale))), with_gutter.x - no_gutter.x);
+    a.window.show_line_numbers = true;
+
+    a.workspace.editor.viewport.scroll_x = 30.0;
+    const scrolled = caretClientPos(a);
+    try std.testing.expectEqual(with_gutter.x - 30, scrolled.x);
+    try std.testing.expectEqual(with_gutter.y, scrolled.y); // horizontal scroll never moves the row
+}
+
+test "caret client position uses the wrap segment row" {
+    // Soft wrap: the caret's VISUAL row is the wrap segment, not the logical
+    // line, or the candidate list would sit rows above the caret.
+    var fx: CaretFx = .{};
+    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30));
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout(); // wrapCharsPerRow reads layout.draw_w (paintFullFrame sets it)
+    const cpr = viewport.wrapCharsPerRow(a);
+    var content_buf: [8192]u8 = undefined;
+    const content = a.workspace.buffer.lineSlice(0, &content_buf);
+    var starts: [256]usize = undefined;
+    const nsegs = @import("paint.zig").wrapSegments(content, cpr, &starts);
+    try std.testing.expect(nsegs >= 2); // 120 chars vs the estimated chars-per-row
+    const seg = @min(nsegs - 1, 2);
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, seg), caretRowOffset(a, lc));
+
+    const r = paneRect(a, 0);
+    const base = r.y + padTop(a);
+    const want_y = base + @as(f32, @floatFromInt(seg)) * lineHeight(a);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_y))), caretClientPos(a).y);
+
+    // Without wrap the same caret is on visual row 0 - the wrap row really is
+    // what the anchor follows.
+    a.layout.line_wrap = false;
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(base))), caretClientPos(a).y);
+}
+
+test "caret client position keeps the sub-row scroll remainder" {
+    // During the wheel tween the content sits on a fractional pixel; the IME
+    // anchor must carry that remainder, otherwise the candidate list lags a
+    // row behind while the view slides.
+    var fx: CaretFx = .{};
+    try fx.setup("line abcdefghij\n" ** 60);
+    defer fx.teardown();
+    const a = &fx.app;
+    const lh = lineHeight(a);
+    const scroll_rows: usize = 3;
+    a.workspace.editor.viewport.scroll_line = scroll_rows;
+    a.workspace.editor.viewport.scroll_px = @as(f32, @floatFromInt(scroll_rows)) * lh + lh * 0.5;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(scroll_rows + 1, 2);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    const yoff = activePaneYOff(a);
+    try std.testing.expectApproxEqAbs(-lh * 0.5, yoff, 0.001);
+
+    const r = paneRect(a, 0);
+    const base = r.y + padTop(a);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(base + lh + yoff))), caretClientPos(a).y);
+    // ... and that is strictly above the whole-row position (the remainder is
+    // applied, not truncated away).
+    try std.testing.expect(caretClientPos(a).y < @as(i32, @intFromFloat(@floor(base + lh))));
 }

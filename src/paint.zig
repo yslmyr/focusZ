@@ -419,6 +419,61 @@ pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
     return row + k;
 }
 
+// ---- caret geometry: the ONE place the caret's client position is computed --
+// The pane body paints the caret block with these coordinates, and the IME
+// anchor (caretClientPos -> platform.setImeCompositionPos) is the same point
+// floored to integers, so the composition window and the candidate list cannot
+// drift away from the caret by construction.
+
+/// The caret's visual row inside its pane: the wrap segment row when soft wrap
+/// is on (wrapRowOfCursor), otherwise how many rows the caret line sits below
+/// the first visible one. The drawing path still applies its own visibility
+/// guards on top (a caret outside the visible rows is skipped, not drawn).
+pub fn caretRowOffset(a: *App, lc: anytype) usize {
+    if (a.layout.line_wrap) return wrapRowOfCursor(a, lc);
+    return lc.line -| a.workspace.editor.viewport.scroll_line;
+}
+
+/// Caret block top-left in CLIENT pixels (floating point) for the pane drawn
+/// at (origin_x, origin_y) with the sub-row vertical offset `yoff`.
+/// `row_off` comes from caretRowOffset. Was inline in drawPaneBody:
+/// x = textOriginX + measurePrefixBytes(line_start, col),
+/// y = draw_y0 + padTop + row_off * lineHeight + scroll_yoff.
+pub fn caretOrigin(a: *App, origin_x: f32, origin_y: f32, yoff: f32, lc: anytype, row_off: usize) struct { x: f32, y: f32 } {
+    const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
+    return .{
+        .x = origin_x + gutterWidth(a) + padLeft(a) - a.workspace.editor.viewport.scroll_x +
+            measurePrefixBytes(a, line_start, lc.col),
+        .y = origin_y + padTop(a) + @as(f32, @floatFromInt(row_off)) * lineHeight(a) + yoff,
+    };
+}
+
+/// Integer client pixel position (what IMM takes; see caretOrigin).
+pub const CaretPos = struct { x: i32, y: i32 };
+
+/// The ACTIVE pane's caret block top-left in client pixels — the anchor for
+/// the IME composition window and the candidate list. Reads paneRect (not the
+/// transient layout.draw_* clone) so it is valid outside paint, and the pane's
+/// own sub-row offset (activePaneYOff) so a running scroll tween cannot leave
+/// the candidate list a row behind the caret.
+///
+/// Known parity quirk (kept deliberately: this function mirrors the DRAWN
+/// caret, it does not fix it): in soft-wrap mode the draw code measures the
+/// caret column over the WHOLE logical line, not from the start of the visual
+/// segment, so the drawn caret (and therefore the IME anchor) sits at the
+/// full-line prefix width. Fixing that is a separate, pixel-pinned change.
+pub fn caretClientPos(a: *App) CaretPos {
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const r = paneRect(a, a.layout.active_pane);
+    const p = caretOrigin(a, r.x, r.y, activePaneYOff(a), lc, caretRowOffset(a, lc));
+    // IMM takes integers, and the anchor must be the block's FIRST PIXEL:
+    // Renderer.fillRect floors both edges on both backends (render.zig), so
+    // the drawn caret starts at (floor(x), floor(y)); the same rule here lands
+    // the composition/candidate window exactly on it (@round would sit one
+    // pixel right whenever a font advance leaves a fractional x).
+    return .{ .x = @intFromFloat(@floor(p.x)), .y = @intFromFloat(@floor(p.y)) };
+}
+
 /// Wrapped-mode line rendering: walks logical lines, splits into segments,
 /// draws each on its own visual row (number/current-line/selection/find/
 /// tokens clipped per segment).
@@ -818,23 +873,19 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             for (all_cursors[0..cursor_n]) |cp| {
                 if (cp.anchor != cp.cursor) continue; // has selection: no caret
                 const lc = a.workspace.buffer.byteToLineCol(cp.cursor);
-                var row_off: usize = undefined;
-                if (a.layout.line_wrap) {
-                    row_off = wrapRowOfCursor(a, lc);
-                    if (row_off > rows) continue;
-                } else {
-                    if (lc.line < a.workspace.editor.viewport.scroll_line or lc.line > a.workspace.editor.viewport.scroll_line + rows) continue;
-                    row_off = lc.line - a.workspace.editor.viewport.scroll_line;
-                }
+                // Visibility guards (unchanged): a no-wrap caret outside the
+                // visible rows, or a wrap caret below the last row, is skipped.
+                if (!a.layout.line_wrap and
+                    (lc.line < a.workspace.editor.viewport.scroll_line or lc.line > a.workspace.editor.viewport.scroll_line + rows)) continue;
+                const row_off = caretRowOffset(a, lc);
+                if (a.layout.line_wrap and row_off > rows) continue;
+                // Position comes from the shared caret geometry (caretOrigin /
+                // caretRowOffset above) — the same values caretClientPos() hands
+                // to the IME, so the anchor cannot drift from the drawn block.
+                const caret = caretOrigin(a, a.layout.draw_x0, a.layout.draw_y0, a.workspace.editor.viewport.scroll_yoff, lc, row_off);
+                const x = caret.x;
+                const y = caret.y;
                 const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
-                const x = textOriginX(
-                    a,
-                ) + measurePrefixBytes(a, line_start, lc.col);
-                const y = a.layout.draw_y0 + padTop(
-                    a,
-                ) + @as(f32, @floatFromInt(row_off)) * lineHeight(
-                    a,
-                ) + a.workspace.editor.viewport.scroll_yoff;
                 const line_end_byte = a.workspace.buffer.lineColToByte(lc.line, std.math.maxInt(usize));
                 var cw: f32 = 9.0 * a.renderer.dpi_scale;
                 var char_len: usize = 0;
