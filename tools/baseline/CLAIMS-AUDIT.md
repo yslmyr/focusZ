@@ -53,7 +53,7 @@
 | # | 声称 | 证据 | 结论 |
 |---|---|---|---|
 | 4.1 | `widgets/mod.zig` 提供 `ActiveWidget`/`activeWidget`/`dispatch`/`update`/`hotAt` | `src/widgets/mod.zig:24/30/39/49/124` | ✅ |
-| 4.2 | overlay 含**鼠标**：列表行点击选中/提交、框外关闭 | `src/overlay.zig:102-104`（鼠标分支）、`179-211`（`mousePress`/`mouseRelease`） | ✅（本轮新增 `overlay-mouse` 场景实测，见 §5） |
+| 4.2 | overlay 含**鼠标**：列表行点击选中/提交、框外关闭 | `src/overlay.zig:102-104`（鼠标分支）、`179-211`（`mousePress`/`mouseRelease`）；但列表行分支只对 `.commands`/`.files` 生效，而这两个 kind 走独立 palette 窗口 → **不可达**（FINDINGS #13） | ⚠️ 部分：框外关闭由 `overlay-mouse` 场景实测；**列表行点击既不可达也无测试**（口径已改） |
 | 4.3 | `overlay.kind == .confirm` 泛型化为 `GenericConfirmDialog` | `src/widgets/dialog.zig:27 pub fn GenericConfirmDialog`、`:138 CloseDialog` | ✅ |
 | 4.4 | palette「保留独立窗口 + Scope.palette 默认键位表；字符输入与 Ctrl+V 仍自处理」 | `src/input/keymap.zig` Scope.palette；`src/palette.zig:751` WM_CHAR 自处理 | ✅ |
 | 4.5 | notify「只 update + draw」（README 本批段 / REMAINING-WORK §P4） | **`src/widgets/` 里没有任何 notify 引用**；`notify.update()` 只被自己的 `WM_TIMER`（`notify.zig:222`）调用 | ❌ **已修**：notify 不属组件层调度，措辞改为"notify 由自身 10ms WM_TIMER 驱动 fade/update，组件层不调度它" |
