@@ -217,3 +217,47 @@
 - 单测：`src/test_render.zig` 的 `the scrollbar hold skips repaints until the fade starts`；
   `check_claims` 的 A10l/A10m 断言这两处不再被改回去。
 
+## 19. 光标在末行时失焦"隐藏末行" —— 滚动 tween 落点把 (scroll_line, scroll_px) 拆成一行（本批定性）
+
+**现象**（用户实机，2026-09-10）：光标停在文件最后一行时，编辑器窗口失去焦点后末行消失，只剩倒数第二行贴在底部。
+
+**证据链**（受控驱动 + `FOCUSZ_TRACE`；本批新增的证人行：`msg 0x..`（激活/失焦/尺寸类消息）、
+`viewport <tag> scroll_line/scroll_px/scroll_px_target/yoff/rows/lines/client/client_real/pane_y/pane_h/lh`、
+`pane draw first=.. last=.. lines=.. rows=.. extra=.. scroll_line=.. yoff=.. band=..`、
+`clamp scroll_line A->B ..`）：
+
+1. **失焦不碰视口**（与 focus 原版语义一致）。真实失焦那一刻收到的消息与随后的状态：
+   `msg 0x86 (WM_NCACTIVATE 0) -> msg 0x6 (WM_ACTIVATE WA_INACTIVE) -> msg 0x1C (WM_ACTIVATEAPP 0) -> msg 0x8 (WM_KILLFOCUS)`，
+   **没有 WM_SIZE**（trace 里 `client ` 行数不变，`client=2374x1529`/`client_real=2374x1529` 全程相同），
+   `viewport killfocus scroll_line=1084 scroll_px=59825.2340 yoff=0.0000 rows=26 lines=1111 pane_h=1479.0000 lh=55.138466`
+   —— 与失焦前逐字段一致。`src/main.zig` 的 WM_KILLFOCUS 只清 IME 组合门闩；上游 focus `draw.jai:915`
+   `editor_is_active := editor_id == active_editor_id && Input.input_application_has_focus` 只改**绘制外观**。
+2. **真正改 scroll_line 的是滚动 tween 的落点**。`Ctrl+End`（或滚轮滚到底）走
+   `afterEdit -> clampScroll -> ensureCursorVisible -> scrollToLineTarget -> startScrollTween`；
+   落点那一 tick 的旧代码是「先 `scroll_px = @round(start + (target-start)*t)`，再从**这个四舍五入后的 px**
+   取 `scroll_line = floor(px/lh)`，**之后**才把 `scroll_px` 吸附成 target」。实测（1111 行、rows=26、
+   max_scroll=1085、lh=55.138466）：`target = 59825.234`（= f32(1085*lh)）→ `@round = 59825` →
+   `floor(59825/55.138466) = 1084`，而吸附后的 px 恰好落在 **1085 行的边界**上（`activePaneYOff == 0`，
+   没有"半行探出"来补画一行）→ 绘制窗口 = `[scroll_line, scroll_line+rows-1] = [1084, 1109]`：
+   **末行 1110 永远不画**（`pane draw first=1084 last=1109 lines=1111`），而同一时刻 `floor(scroll_px/lh)`
+   明明是 1085 —— **(scroll_line, scroll_px) 自相矛盾，差了一行**。
+3. **为什么"直到失焦才看见"**：滚动快路径（BitBlt 位移 + 只重绘暴露带）把小数帧里画过的"末行半行"像素留在
+   back buffer 里；而落点那一 tick 因为 `scroll_anim_active` 已变 false、`sbPaintNeeded()` 又是 false，
+   走了 `widgets/mod.zig::update` 的**提前 return（保持期不重绘）** —— 落点状态**没有排帧**。
+   屏幕因此停在上一帧（看起来末行还在），直到**下一次全量重绘**（失焦 / exposure 必然带来）才把真相画出来。
+   即：失焦不是原因，而是照出真相的那面镜子。
+
+**证据（可复跑）**：
+
+- 定位期的临时 trace（修复前）：
+  `tween landed start=0.0000 target=59825.2340 px=59825.2340 lh=55.138466 rows_scrolled=1084`；
+  `pane draw first=1084 last=1109 lines=1111 rows=26 extra=0 scroll_line=1084 yoff=0.000 band=full`。
+- 失焦前后的自绘帧差异只落在末行带 `bbox=(120,1437)-(2373,1479)`（末行文本像素消失；同一区域剩下的差异是
+  caret 5s 闪烁与滚动条淡出），**其它区域逐像素相同** —— 与"视口没动、只是那一次全量重绘没画末行"完全吻合。
+- 修复后同一路径：`pane draw first=1085 last=1110 lines=1111 rows=26 extra=0 scroll_line=1085 yoff=0.000`
+  （末行 = 最后一行被覆盖），失焦前后的末行带 ink 相同。
+
+**边界（保持不动的既有不变量）**：不改 `visibleRows()` 的 padTop 口径、不改 `clampScroll` 的
+"只在真实尺寸变化时收紧"、失焦仍然只改绘制外观（`onKillFocus` 只清 IME 组合门闩）。
+
+

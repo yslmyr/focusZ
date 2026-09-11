@@ -794,6 +794,29 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     var num_buf: [16]u8 = undefined;
     a.window.indent_current = null; // scan restarts at the top visible line
 
+    // FOCUSZ_TRACE witness for "which lines this paint actually puts on the
+    // pane": first/last are the row indices the loop below covers. The blur
+    // regression scenario asserts that a full repaint after a focus loss still
+    // covers the LAST line of the file (last == lines-1) — the state assertion
+    // a pixel comparison alone cannot make (FINDINGS #2b).
+    {
+        const lines = a.workspace.buffer.lineCount();
+        const first = @min(a.workspace.editor.viewport.scroll_line, lines -| 1);
+        const want_last = a.workspace.editor.viewport.scroll_line + rows + extra;
+        const last = if (want_last == 0) 0 else @min(want_last - 1, lines -| 1);
+        render.trace("pane draw first={d} last={d} lines={d} rows={d} extra={d} scroll_line={d} yoff={d:.3} band={s} pane_h={d:.2} lh={d:.3}", .{
+            first,
+            last,
+            lines,
+            rows,
+            extra,
+            a.workspace.editor.viewport.scroll_line,
+            a.workspace.editor.viewport.scroll_yoff,
+            if (a.painter.band_clip != null) "clip" else "full",
+            a.layout.draw_h,
+            lh,
+        });
+    }
     if (a.layout.line_wrap) {
         drawWrappedLines(a, rows + extra, cursor_lc, &all_cursors, cursor_n);
     } else {

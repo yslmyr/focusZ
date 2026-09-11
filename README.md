@@ -1,5 +1,26 @@
 # focusZ (Zig + GDI+)
 
+## 失焦"隐藏末行"：滚动 tween 落点把 (scroll_line, scroll_px) 拆成一行（用户实机报告，2026-09-10）
+
+**现象**：光标停在文件最后一行时，编辑器窗口**失去焦点**后末行消失，只剩倒数第二行贴在底部。
+
+**结论：失焦不碰视口。** 受控驱动采到的真实失焦消息序列是
+`WM_NCACTIVATE(0) -> WM_ACTIVATE(WA_INACTIVE) -> WM_ACTIVATEAPP(0) -> WM_KILLFOCUS`，**没有 WM_SIZE**
+（`client ` trace 行数不变，`client=2374x1529` 与 `client_real=2374x1529` 全程相同），
+`viewport killfocus scroll_line=1084 scroll_px=59825.2340 ... rows=26 lines=1111 pane_h=1479.0000 lh=55.138466`
+与失焦前逐字段一致 —— 与 focus 原版语义一致（`draw.jai:915`：`editor_is_active := ... &&
+Input.input_application_has_focus` 只改绘制外观）。失焦只是**触发了下一次全量重绘**，而那次重绘把真实状态画了出来。
+
+**真因**：滚动 tween 的**落点那一帧**先从四舍五入后的 px 取 `scroll_line`、之后才把 `scroll_px` 吸附到 target，
+于是两者差了一行。实测（1111 行、rows=26、max_scroll=1085、lh=55.138466）：`@round(1085*lh) = 59825` →
+`floor(59825/lh) = 1084`，而吸附后的 px 正好压在 1085 行的边界上（`activePaneYOff == 0`，没有半行补画），
+绘制窗口因此是 `[1084, 1109]`（`pane draw first=1084 last=1109 lines=1111`）—— **末行永远不画**。
+
+**为什么只有失焦才看得见**：滚动快路径只位移 back buffer 并重绘暴露带，小数帧里画过的"末行半行"像素被留了下来；
+而落点那一 tick 因为 `scroll_anim_active` 已变 false 走了"滚动条保持期"分支**没有排帧**，屏幕就停在上一帧。
+于是**下一次全量重绘**（失焦/exposure 必然带来）才把真相画出来。诊断细节与命令见 FINDINGS #19。
+
+
 ## 滚屏卡顿：交互帧等 vsync + 保持期空转重绘（用户第三轮复测，2026-09-10）
 
 用户确认前两项已修复（组合串字号 ✓、palette/overlay 跟随 ✓），第三项「滚轮/拖动滚动条滚屏有明显卡顿」
