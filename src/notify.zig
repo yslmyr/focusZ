@@ -100,6 +100,9 @@ pub const Notify = struct {
         platform.showWindowRaw(self.hwnd, w.SW_SHOWNOACTIVATE);
         self.armTimer();
         self.repaint();
+        // Opt-in diagnostics (FOCUSZ_TRACE): the controlled driver asserts the
+        // push -> show -> fade chain on these lines.
+        render.trace("notify push count={d} text=\"{s}\"", .{ self.count, self.texts[i][0..self.lens[i]] });
     }
 
     fn armTimer(self: *Notify) void {
@@ -148,6 +151,7 @@ pub const Notify = struct {
             } else i += 1;
         }
         if (self.count == 0) {
+            render.trace("notify hide", .{});
             platform.showWindowRaw(self.hwnd, w.SW_HIDE);
             if (self.tracking_timer) {
                 platform.killTimer(.{ .handle = self.hwnd }, .notify_fade);
@@ -165,14 +169,22 @@ pub const Notify = struct {
     }
 
     /// Overall alpha: 255 during the hold, easing to 0 through the fade.
+    ///
+    /// The accumulator tracks how far the OLDEST fading message has come: it
+    /// stays 0 while every message is still holding (popup fully opaque) and
+    /// walks 0 -> 255 through the fade, which "255 - a" turns into the
+    /// 255 -> 0 ramp UpdateLayeredWindow wants. Initialising it to 255 (the
+    /// pre-P6 code) made the whole hold phase return alpha 0: the window was
+    /// WS_VISIBLE but fully transparent, so the popup only ever flashed while
+    /// it faded out - i.e. it never actually showed (FINDINGS #3).
     fn alphaNow(self: *Notify) u8 {
         const now = platform.nowTicks();
-        var a: u64 = 255;
+        var a: u64 = 0;
         for (self.shown_at[0..self.count]) |t0| {
             const age = now -| t0;
             if (age > hold_ms) {
                 const faded = @min((age - hold_ms) * 255 / fade_ms, 255);
-                if (faded < a) a = faded;
+                if (faded > a) a = faded;
             }
         }
         return @intCast(255 - a);
@@ -203,7 +215,9 @@ pub const Notify = struct {
         self.renderer.releaseGraphics();
         // Premultiplied ARGB + the fade's constant alpha (same pass as the
         // palette); the surface helper owns UpdateLayeredWindow.
-        surf.present(self.alphaNow());
+        const alpha = self.alphaNow();
+        render.trace("notify paint count={d} alpha={d} size={d}x{d}", .{ self.count, alpha, wpx, hpx });
+        surf.present(alpha);
     }
 
     /// Winapi trampoline (same GWLP_USERDATA pattern as the palette).
