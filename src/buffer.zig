@@ -389,6 +389,24 @@ pub const Buffer = struct {
         while (p < self.len and (self.at(p) & 0xC0) == 0x80) p += 1;
         return p;
     }
+
+    /// Decode the UTF-8 codepoint starting at a logical position, reading one
+    /// byte at a time (the gap can split a character's bytes, so no slicing).
+    /// null at EOF; an invalid sequence yields its lead byte as-is.
+    pub fn codepointAt(self: *const Buffer, pos: usize) ?u21 {
+        if (pos >= self.len) return null;
+        const lead = self.at(pos);
+        // utf8ByteSequenceLength takes the LEAD BYTE; CodepointSequenceLength
+        // takes a codepoint value (Zig 0.16: U+00E6 -> 2, not 0xE6-as-lead).
+        const n = std.unicode.utf8ByteSequenceLength(lead) catch return lead;
+        var raw: [4]u8 = undefined;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (pos + i >= self.len) return lead;
+            raw[i] = self.at(pos + i);
+        }
+        return std.unicode.utf8Decode(raw[0..n]) catch lead;
+    }
 };
 
 test "insert and delete" {

@@ -383,19 +383,9 @@ pub const Editor = struct {
     pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
         if (!self.hasSelection()) {
             // select word under the primary cursor
-            const pos = self.cursor;
-            const isWord = struct {
-                fn f(ch: u8) bool {
-                    return std.ascii.isAlphanumeric(ch) or ch == '_';
-                }
-            }.f;
-            var s = pos;
-            while (s > 0 and isWord(buf.prevCharSlice(s))) s = buf.prevChar(s);
-            var e = pos;
-            while (e < buf.len and isWord(buf.atByte(e))) e = buf.nextChar(e);
-            if (e > s) {
-                self.anchor = s;
-                self.cursor = e;
+            if (selectWordAt(buf, self.cursor)) |r| {
+                self.anchor = r.start;
+                self.cursor = r.end;
             }
             return;
         }
@@ -1381,6 +1371,91 @@ fn bufferText(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
     return out;
 }
 
+// ---- word selection (focus editors.jai select_word) ----
+
+/// focus's char classes (src/utils/utils.jai get_char_type_raw) as bit flags,
+/// so a run scan can narrow as it walks (`skippable &= get_char_type(ch)`).
+const CharClass = struct {
+    const word: u8 = 1;
+    const number: u8 = 2; // digits AND '.', so "3.14" is one run
+    const space: u8 = 4;
+    const non_word: u8 = 8;
+    const other: u8 = 16; // '\n' while a selection runs: runs stop at lines
+};
+
+/// focus src/utils/unicode.jai is_unicode_space (line breaks join them, focus
+/// counts them as whitespace too).
+fn isUnicodeSpace(cp: u21) bool {
+    return switch (cp) {
+        0x09, 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000 => true,
+        0x0B, 0x0C, 0x85, 0x2028, 0x2029 => true, // is_unicode_linebreak
+        else => false,
+    };
+}
+
+/// focus src/utils/utils.jai is_separator_char: the punctuation that forms
+/// non-word runs. '_' is NOT here - it stays a word char.
+fn isSeparatorChar(cp: u21) bool {
+    return switch (cp) {
+        '`', '~', '!', '@', '#', '%', '^', '&', '*', '(', ')', '-', '=', '+', '[', '{', ']', '}', '$', '|', ';', ':', '\'', '?', ',', '<', '>', '/', '"' => true,
+        else => false,
+    };
+}
+
+fn charClass(cp: u21) u8 {
+    if (cp >= '0' and cp <= '9') return CharClass.word | CharClass.number;
+    if (cp == '.') return CharClass.non_word | CharClass.number;
+    if (cp == '\n') return CharClass.other;
+    if (isUnicodeSpace(cp)) return CharClass.space;
+    if (!isSeparatorChar(cp)) return CharClass.word; // letters, '_', ALL of CJK
+    return CharClass.non_word;
+}
+
+/// focus editors.jai select_word, the run selection behind double-click and
+/// Ctrl+D. The class of the clicked character decides the run: a word (any
+/// non-separator codepoint - CJK included - plus digits and '_'), a
+/// punctuation run, a whitespace run; a newline (or an unknown char) selects
+/// nothing. Clicking just past a word favors that word. Returns [start, end).
+pub fn selectWordAt(buf: *const Buffer, pos: usize) ?struct { start: usize, end: usize } {
+    var p = pos;
+    var ch = buf.codepointAt(p);
+    const ch_left = if (p > 0) buf.codepointAt(buf.prevChar(p)) else null;
+    const isWord = struct {
+        fn f(cp: u21) bool {
+            return charClass(cp) & CharClass.word != 0;
+        }
+    }.f;
+    if ((ch == null or !isWord(ch.?)) and ch_left != null and isWord(ch_left.?)) {
+        p = buf.prevChar(p); // favor the word to the left
+        ch = ch_left;
+    }
+    const cp = ch orelse return null;
+    if (cp == '\n') return null;
+    const t = charClass(cp);
+    if (t == CharClass.other) return null;
+    var acc = t;
+    var e = buf.nextChar(p);
+    while (e < buf.len) {
+        const c2 = buf.codepointAt(e) orelse break;
+        if (c2 == '\n') break;
+        acc &= charClass(c2);
+        if (acc == 0) break;
+        e = buf.nextChar(e);
+    }
+    var s = p;
+    acc = t;
+    while (s > 0) {
+        const sp = buf.prevChar(s);
+        const c2 = buf.codepointAt(sp) orelse break;
+        if (c2 == '\n') break;
+        acc &= charClass(c2);
+        if (acc == 0) break;
+        s = sp;
+    }
+    if (e <= s) return null;
+    return .{ .start = s, .end = e };
+}
+
 // ---- regression tests for the adversarial-review fixes ----
 
 const testing = std.testing;
@@ -1481,4 +1556,104 @@ test "typing with overlapping multi-cursor selections applies the watermark" {
     // inserted the second X at 5 - past the deletion, at end-of-buffer
     // ("XRESTX") - duplicating text in the wrong place.
     try testing.expectEqualStrings("XXREST", got);
+}
+
+test "selectWordAt: focus select_word parity (CJK, punctuation, whitespace, newline)" {
+    // focus editors.jai select_word + utils.jai get_char_type: a word is ANY
+    // non-separator codepoint (CJK included), '.' and digits share the number
+    // bit, whitespace and separator runs select too, and a newline selects
+    // nothing. The ASCII-only scan this replaced never selected a Chinese word
+    // (user report: 双击选中单词失效了).
+    const alloc = testing.allocator;
+    //          0         1         2
+    //          0123456789012345678901234567
+    const s = "中文单词 alpha, ===  3.14\nnext";
+    var buf = try Buffer.init(alloc, s);
+    defer buf.deinit();
+
+    const sel = struct {
+        fn f(b: *const Buffer, pos: usize) struct { start: usize, end: usize } {
+            const r = selectWordAt(b, pos).?; // asserts a selection exists
+            return .{ .start = r.start, .end = r.end };
+        }
+    }.f;
+
+    // CJK run (中=0..3, 词 ends at 12), stops at the space
+    try testing.expectEqual(@as(usize, 0), sel(&buf, 3).start);
+    try testing.expectEqual(@as(usize, 12), sel(&buf, 3).end);
+    // latin word
+    try testing.expectEqual(@as(usize, 13), sel(&buf, 15).start);
+    try testing.expectEqual(@as(usize, 18), sel(&buf, 15).end);
+    // separator just past a word: focus favors the word to the left - the ','
+    // run itself is only reachable when no word precedes it
+    try testing.expectEqual(@as(usize, 13), sel(&buf, 18).start);
+    try testing.expectEqual(@as(usize, 18), sel(&buf, 18).end);
+    // separator run: "==="
+    try testing.expectEqual(@as(usize, 20), sel(&buf, 21).start);
+    try testing.expectEqual(@as(usize, 23), sel(&buf, 21).end);
+    // whitespace run: the two spaces (23, 24)
+    try testing.expectEqual(@as(usize, 23), sel(&buf, 23).start);
+    try testing.expectEqual(@as(usize, 25), sel(&buf, 23).end);
+    // digits and '.' share the number bit: "3.14" selects from either
+    try testing.expectEqual(@as(usize, 25), sel(&buf, 26).start);
+    try testing.expectEqual(@as(usize, 29), sel(&buf, 26).end);
+    try testing.expectEqual(@as(usize, 25), sel(&buf, 25).start);
+    try testing.expectEqual(@as(usize, 29), sel(&buf, 25).end);
+    // clicking the newline after "3.14" still favors the left word (focus's
+    // order: favor-left runs BEFORE the newline early-return)
+    try testing.expectEqual(@as(usize, 25), sel(&buf, 29).start);
+    try testing.expectEqual(@as(usize, 29), sel(&buf, 29).end);
+    // past EOF the left word still wins (favor-left runs before the null-char
+    // return, same as focus); only an empty buffer selects nothing
+    try testing.expectEqual(@as(usize, 30), sel(&buf, s.len).start);
+    try testing.expectEqual(@as(usize, 34), sel(&buf, s.len).end);
+    var empty = try Buffer.init(alloc, "");
+    defer empty.deinit();
+    try testing.expect(selectWordAt(&empty, 0) == null);
+}
+
+test "selectWordAt: click just past a word favors the word to the left" {
+    const alloc = testing.allocator;
+    var buf = try Buffer.init(alloc, "中文!");
+    defer buf.deinit();
+    // click ON '!' (pos 6): '!' is not a word char, 词 to the left is -> the
+    // CJK run is selected, not the '!' run.
+    const r = selectWordAt(&buf, 6).?;
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(@as(usize, 6), r.end);
+}
+
+test "selectWordAt: runs stop at line boundaries" {
+    const alloc = testing.allocator;
+    var buf = try Buffer.init(alloc, "word\nword");
+    defer buf.deinit();
+    const r = selectWordAt(&buf, 1).?;
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(@as(usize, 4), r.end);
+    // trailing newline: the last line's word never swallows the next line's
+    var buf2 = try Buffer.init(alloc, "中文\n中文");
+    defer buf2.deinit();
+    const r2 = selectWordAt(&buf2, 3).?;
+    try testing.expectEqual(@as(usize, 0), r2.start);
+    try testing.expectEqual(@as(usize, 6), r2.end);
+    // a newline NOT preceded by a word selects nothing (favor-left declines,
+    // then the newline early-return fires)
+    var buf3 = try Buffer.init(alloc, "  \nrest");
+    defer buf3.deinit();
+    try testing.expect(selectWordAt(&buf3, 2) == null);
+}
+
+test "selectWordOrAddCursor selects a CJK word (Ctrl+D on 中文)" {
+    const alloc = testing.allocator;
+    var buf = try Buffer.init(alloc, "中文单词 rest");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+    ed.cursor = 3; // inside 中/文 run
+    ed.anchor = 3;
+    try ed.selectWordOrAddCursor(&buf);
+    try testing.expectEqual(@as(usize, 0), ed.anchor);
+    try testing.expectEqual(@as(usize, 12), ed.cursor);
+    // a second Ctrl+D with the selection alive adds the next occurrence
+    // (single-cursor case stays an occurrence-add, unchanged by this fix)
 }

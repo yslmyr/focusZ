@@ -12,7 +12,8 @@ const std = @import("std");
 const platform = @import("../platform/mod.zig");
 const render = @import("../render.zig");
 const Buffer = @import("../buffer.zig").Buffer;
-const Editor = @import("../editor.zig").Editor;
+const editor = @import("../editor.zig");
+const Editor = editor.Editor;
 const file_io = @import("../file_io.zig");
 const commands = @import("../commands.zig");
 const wchar = @import("../wchar.zig");
@@ -572,20 +573,13 @@ pub fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
     const y = ev.y;
     const ht = hitTest(a, x, y);
     const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-    // expand to the [A-Za-z0-9_]* run around the click
-    const isWord = struct {
-        fn f(ch: u8) bool {
-            return std.ascii.isAlphanumeric(ch) or ch == '_';
-        }
-    }.f;
-    var s = pos;
-    while (s > 0 and isWord(a.workspace.buffer.prevCharSlice(s))) s = a.workspace.buffer.prevChar(s);
-    var e = pos;
-    while (e < a.workspace.buffer.len and isWord(a.workspace.buffer.atByte(e))) e = a.workspace.buffer.nextChar(e);
-    if (e > s) {
+    // focus select_word semantics: any non-separator codepoint is a word
+    // char (CJK included), punctuation and whitespace select as runs, a
+    // newline selects nothing (editors.jai select_word / utils get_char_type).
+    if (editor.selectWordAt(a.workspace.buffer, pos)) |r| {
         a.workspace.editor.clearExtraCursors();
-        a.workspace.editor.anchor = s;
-        a.workspace.editor.cursor = e;
+        a.workspace.editor.anchor = r.start;
+        a.workspace.editor.cursor = r.end;
         invalidate(a, hwnd);
     }
     return true;
