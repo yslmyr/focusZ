@@ -9,6 +9,7 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const Pane = app_mod.Pane;
+const SplitterAxis = app_mod.SplitterAxis;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
@@ -334,6 +335,62 @@ pub fn paneCount(a: *App) usize {
     return if (a.layout.panes.items.len == 0) 1 else a.layout.panes.items.len;
 }
 
+fn splitterMinPx(a: *App, total: f32) f32 {
+    const preferred = @max(160.0 * a.renderer.dpi_scale, a.viewport.char_advance * 12.0);
+    return @min(preferred, total * 0.45);
+}
+
+fn splitPx(a: *App, total: f32, ratio: f32) f32 {
+    if (total <= 0) return 0;
+    const min_px = splitterMinPx(a, total);
+    const lo = min_px;
+    const hi = total - min_px;
+    const r = if (hi <= lo) 0.5 else if (ratio < lo / total) lo / total else if (ratio > hi / total) hi / total else ratio;
+    return @floor(total * r);
+}
+
+/// Return the splitter under a client point, if any. A vertical splitter
+/// changes pane widths; a horizontal splitter changes pane heights.
+pub fn splitterAt(a: *App, x: f32, y: f32) ?SplitterAxis {
+    if (paneCount(a) < 2) return null;
+    const ty = titleBarH();
+    const th = textAreaHeight(a);
+    const tw = @as(f32, @floatFromInt(a.window.client_w));
+    const tolerance = @max(5.0, 4.0 * a.renderer.dpi_scale);
+    const has_vertical = paneCount(a) >= 3 or !a.layout.two_vertical;
+    const has_horizontal = paneCount(a) >= 3 or a.layout.two_vertical;
+    if (has_vertical) {
+        const sx = splitPx(a, tw, a.layout.split_ratio_x);
+        if (y >= ty and y < ty + th and @abs(x - sx) <= tolerance) return .vertical;
+    }
+    if (has_horizontal) {
+        const sy = ty + splitPx(a, th, a.layout.split_ratio_y);
+        if (x >= 0 and x < tw and @abs(y - sy) <= tolerance) return .horizontal;
+    }
+    return null;
+}
+
+/// Move a splitter to a client-space coordinate, retaining a safe minimum
+/// pane width/height on both sides.
+pub fn setSplitterPosition(a: *App, axis: SplitterAxis, client_pos: f32) void {
+    const ty = titleBarH();
+    const total = switch (axis) {
+        .vertical => @as(f32, @floatFromInt(a.window.client_w)),
+        .horizontal => textAreaHeight(a),
+    };
+    if (total <= 0) return;
+    const min_px = splitterMinPx(a, total);
+    const local = if (axis == .vertical) client_pos else client_pos - ty;
+    const lo = min_px;
+    const hi = total - min_px;
+    const clamped = if (hi <= lo) total * 0.5 else if (local < lo) lo else if (local > hi) hi else local;
+    const ratio = clamped / total;
+    switch (axis) {
+        .vertical => a.layout.split_ratio_x = ratio,
+        .horizontal => a.layout.split_ratio_y = ratio,
+    }
+}
+
 pub fn paneRect(a: *App, i: usize) PaneRect {
     const n = paneCount(
         a,
@@ -343,17 +400,30 @@ pub fn paneRect(a: *App, i: usize) PaneRect {
         a,
     );
     const tw = @as(f32, @floatFromInt(a.window.client_w));
+    const split_x = splitPx(a, tw, a.layout.split_ratio_x);
+    const split_y = splitPx(a, th, a.layout.split_ratio_y);
     if (n == 1) return .{ .x = 0, .y = ty, .w = tw, .h = th };
     if (n == 2 and !a.layout.two_vertical) {
-        return .{ .x = @as(f32, @floatFromInt(i)) * tw / 2.0, .y = ty, .w = tw / 2.0, .h = th };
+        return if (i == 0)
+            .{ .x = 0, .y = ty, .w = split_x, .h = th }
+        else
+            .{ .x = split_x, .y = ty, .w = tw - split_x, .h = th };
     }
     if (n == 2) {
-        return .{ .x = 0, .y = ty + @as(f32, @floatFromInt(i)) * th / 2.0, .w = tw, .h = th / 2.0 };
+        return if (i == 0)
+            .{ .x = 0, .y = ty, .w = tw, .h = split_y }
+        else
+            .{ .x = 0, .y = ty + split_y, .w = tw, .h = th - split_y };
     }
     // 2x2 grid (3-4 panes)
-    const col: f32 = @floatFromInt(i % 2);
-    const row: f32 = @floatFromInt(i / 2);
-    return .{ .x = col * tw / 2.0, .y = ty + row * th / 2.0, .w = tw / 2.0, .h = th / 2.0 };
+    const col = i % 2;
+    const row = i / 2;
+    return .{
+        .x = if (col == 0) 0 else split_x,
+        .y = ty + if (row == 0) 0 else split_y,
+        .w = if (col == 0) split_x else tw - split_x,
+        .h = if (row == 0) split_y else th - split_y,
+    };
 }
 
 /// Pane containing a client point (text area coordinates); clamped.
@@ -512,3 +582,38 @@ pub fn qpcFreqCached(a: *App) u64 {
 
 pub const qpcNow = platform.queryCounter;
 pub const qpcFreq = platform.queryFrequency;
+
+test "pane splitter geometry exposes an adjustable split ratio" {
+    const t = std.testing;
+    var a: App = .{};
+    a.window.client_w = 1000;
+    a.window.client_h = 600;
+    a.window.show_status_bar = false;
+    const alloc = t.allocator;
+    a.allocator = alloc;
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 1, .scroll_line = 0, .scroll_x = 0 });
+    defer a.layout.panes.deinit(alloc);
+
+    // The divider position must remain part of layout state so mouse dragging
+    // can change geometry without changing the editor or buffer model.
+    if (@hasField(@TypeOf(a.layout), "split_ratio_x")) {
+        setSplitterPosition(&a, .vertical, 250);
+        const left = paneRect(&a, 0);
+        const right = paneRect(&a, 1);
+        try t.expectApproxEqAbs(@as(f32, 250), left.w, 0.01);
+        try t.expectApproxEqAbs(@as(f32, 250), right.x, 0.01);
+        try t.expectApproxEqAbs(@as(f32, 750), right.w, 0.01);
+        try t.expectEqual(SplitterAxis.vertical, splitterAt(&a, 250, 100).?);
+
+        a.layout.two_vertical = true;
+        setSplitterPosition(&a, .horizontal, 200);
+        const top = paneRect(&a, 0);
+        const bottom = paneRect(&a, 1);
+        try t.expectApproxEqAbs(@as(f32, 200), top.h, 0.01);
+        try t.expectApproxEqAbs(@as(f32, 200), bottom.y, 0.01);
+        try t.expectEqual(SplitterAxis.horizontal, splitterAt(&a, 100, 200).?);
+    } else {
+        return error.MissingAdjustableSplitterState;
+    }
+}

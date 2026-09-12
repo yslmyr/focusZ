@@ -366,6 +366,8 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
         a.layout.draw_h = saved_h;
     }
 
+    drawPaneSplitters(a);
+
     // Build panel + status bar.
     {
         if (a.build.visible) paintBuildPanel(a, wpx, hpx);
@@ -377,6 +379,25 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
         paintOverlay(a, wpx, hpx);
     }
     // No self-drawn window border: the native frame supplies the edge line.
+}
+
+/// Paint the draggable pane dividers. The line is deliberately kept outside
+/// the pane clips so it remains visible regardless of which pane is active.
+fn drawPaneSplitters(a: *App) void {
+    if (paneCount(a) < 2) return;
+    const line = @max(1.0, a.renderer.dpi_scale);
+    const brush = if (a.viewport.splitter_hot) a.renderer.cursor_brush else a.renderer.indent_guide_brush;
+    const first = paneRect(a, 0);
+    const second = paneRect(a, 1);
+    if (paneCount(a) == 2 and !a.layout.two_vertical) {
+        a.renderer.fillRect(second.x - line * 0.5, first.y, line, first.h, brush);
+    } else if (paneCount(a) == 2) {
+        a.renderer.fillRect(first.x, second.y - line * 0.5, first.w, line, brush);
+    } else {
+        const third = paneRect(a, 2);
+        a.renderer.fillRect(second.x - line * 0.5, first.y, line, first.h + third.h, brush);
+        a.renderer.fillRect(first.x, third.y - line * 0.5, first.w + second.w, line, brush);
+    }
 }
 
 /// Compute wrap segment start offsets for a line's content.

@@ -92,6 +92,8 @@ pub const Workspace = struct {
 /// Scrollbar/overlay state for the ACTIVE pane plus font metrics. The
 /// scroll position itself lives on each Editor (EditorViewport) — focus
 /// keeps the viewport on the editor, so pane switches transfer nothing.
+pub const SplitterAxis = enum { vertical, horizontal };
+
 pub const Viewport = struct {
     char_advance: f32 = 0, // font advance cache (focus char_size)
 
@@ -103,6 +105,10 @@ pub const Viewport = struct {
     sb_fade_active: bool = false,
     sb_needs_repaint: bool = false, // keep invalidating while the fade animates
     sb_prox_prev: f32 = 0, // last painted proximity opacity (mouse-move repaint driver)
+
+    splitter_dragging: bool = false,
+    splitter_hot: bool = false,
+    splitter_axis: SplitterAxis = .vertical,
 };
 
 /// Pane grid + per-paint draw origin. `draw_*` is transient state set during
@@ -111,6 +117,8 @@ pub const PaneLayout = struct {
     panes: std.ArrayList(Pane) = .empty,
     active_pane: usize = 0,
     two_vertical: bool = false, // 2-pane layout: true = stacked rows
+    split_ratio_x: f32 = 0.5, // vertical divider position in the text area
+    split_ratio_y: f32 = 0.5, // horizontal divider position in the text area
     line_wrap: bool = false, // soft line wrap (Alt-Z toggles)
     project_root: ?[]u8 = null, // explicit workspace root (project switch)
     draw_x0: f32 = 0,

@@ -125,6 +125,8 @@ const titleBarH = viewport.titleBarH;
 const paneCount = viewport.paneCount;
 const paneRect = viewport.paneRect;
 const paneAt = viewport.paneAt;
+const splitterAt = viewport.splitterAt;
+const setSplitterPosition = viewport.setSplitterPosition;
 const statusBarHeight = viewport.statusBarHeight;
 const textAreaHeight = viewport.textAreaHeight;
 const buildPanelHeight = viewport.buildPanelHeight;
@@ -592,6 +594,14 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
     a.window.last_input_tick = platform.nowTicks();
     const x = ev.x;
     const y = ev.y;
+    if (splitterAt(a, @floatFromInt(x), @floatFromInt(y))) |axis| {
+        a.viewport.splitter_dragging = true;
+        a.viewport.splitter_hot = true;
+        a.viewport.splitter_axis = axis;
+        _ = platform.setCapture(hwnd);
+        invalidate(a, hwnd);
+        return true;
+    }
     // activate the pane that was clicked
     const pr = paneRect(a, paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y))));
     _ = pr;
@@ -638,9 +648,16 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
 /// WM_LBUTTONUP: end the drag and release the capture.
 pub fn mouseUp(a: *App, _: input_mod.Event) bool {
     const hwnd = a.window.hwnd;
+    const was_splitter = a.viewport.splitter_dragging;
     a.window.mouse_dragging = false;
     a.viewport.sb_dragging = false;
+    a.viewport.splitter_dragging = false;
     _ = platform.releaseCapture();
+    if (was_splitter) {
+        a.viewport.splitter_hot = false;
+        invalidate(a, hwnd);
+        return true;
+    }
     invalidate(a, hwnd);
     return true;
 }
@@ -658,6 +675,12 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         };
         if (platform.trackMouseEvent(&tme) != 0) a.window.tracking_mouse = true;
     }
+    if (a.viewport.splitter_dragging) {
+        const pos = if (a.viewport.splitter_axis == .vertical) ev.x else ev.y;
+        setSplitterPosition(a, a.viewport.splitter_axis, @floatFromInt(pos));
+        invalidate(a, hwnd);
+        return true;
+    }
     if (a.viewport.sb_dragging) {
         const sy = ev.y;
         scrollFromTrackY(a, sy);
@@ -665,6 +688,11 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         return true;
     }
     {
+        const splitter_hot = splitterAt(a, @floatFromInt(ev.x), @floatFromInt(ev.y)) != null;
+        if (splitter_hot != a.viewport.splitter_hot) {
+            a.viewport.splitter_hot = splitter_hot;
+            invalidate(a, hwnd);
+        }
         // scrollbar hover (focus scrollbar_hover thumb color)
         const mx = ev.x;
         const my = ev.y;

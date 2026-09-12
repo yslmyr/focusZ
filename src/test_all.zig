@@ -17,6 +17,7 @@ test {
     _ = @import("input/windows.zig");
     _ = @import("input/input.zig");
     _ = @import("input/keymap.zig");
+    _ = @import("viewport.zig");
 }
 
 test "language detection" {
