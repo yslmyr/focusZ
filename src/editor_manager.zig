@@ -354,7 +354,11 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
         closing_buf.deinit();
         alloc.destroy(closing_buf);
     }
-    if (a.workspace.file_paths.items[a.workspace.active]) |fp| alloc.free(fp);
+    // Record the closed path for Ctrl+Shift+T (reopen closed editor): the
+    // ring buffer takes ownership and frees on eviction/overwrite; the old
+    // code freed here and rememberClosedEditor never ran, leaving the
+    // reopen command permanently empty (architecture review 2026-09-23 #8).
+    rememberClosedEditor(a, a.workspace.file_paths.items[a.workspace.active]);
     _ = a.workspace.buffers.orderedRemove(a.workspace.active);
     _ = a.workspace.editors.orderedRemove(a.workspace.active);
     _ = a.workspace.file_paths.orderedRemove(a.workspace.active);

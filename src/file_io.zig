@@ -410,13 +410,6 @@ test "sanitizeToUtf8 replaces bad bytes with U+FFFD" {
     try std.testing.expect(out[4] == 'b');
 }
 
-/// Convert a UTF-8 path into a caller-provided UTF-16 buffer.
-pub fn utf8ToWideBuf(utf8: []const u8, out_w: []u16) ![]u16 {
-    const n = try std.unicode.utf8ToUtf16Le(out_w, utf8);
-    if (n < out_w.len) out_w[n] = 0;
-    return out_w[0..n];
-}
-
 test "saveBuffer is byte-exact and CRLF round-trips" {
     const a = std.testing.allocator;
     const name: [16:0]u16 = blk: {

@@ -426,9 +426,15 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.workspace.closed_len == 0) return;
             const idx = (a.workspace.closed_next + closed_max - 1) % closed_max;
             const path = a.workspace.closed_paths[idx];
-            openFile(a, path) catch {};
-            a.workspace.closed_next = idx;
-            a.workspace.closed_len -= 1;
+            const opened = openFile(a, path);
+            if (opened) {
+                // openFile dupes the path; the history slot's copy ends here.
+                a.allocator.free(path);
+                a.workspace.closed_next = idx;
+                a.workspace.closed_len -= 1;
+            } else |_| {
+                // failed reopen keeps the history entry for a later retry
+            }
         },
 
         // ---- panes ----

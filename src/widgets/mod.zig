@@ -33,16 +33,6 @@ pub fn activeWidget(a: *const App) ActiveWidget {
     return .editors;
 }
 
-/// Which widget is under a client point: the dialog covers everything while it
-/// is up, the overlay owns its box, the visible build panel owns its strip,
-/// everything else belongs to the editors.
-pub fn hotAt(a: *App, x: i32, y: i32) ActiveWidget {
-    if (a.confirm.isActive()) return .dialog;
-    if (a.overlay.kind != .none and overlay.contains(a, x, y)) return .overlay;
-    if (build_panel.visible(a) and build_panel.hit(a, x, y)) return .build_panel;
-    return .editors;
-}
-
 /// One event: the active widget first, then the global key table (focus's
 /// order). Returns true when the event was consumed - which also drives the
 /// TEXT_INPUT bookkeeping in Input.noteKeyboardOutcome.

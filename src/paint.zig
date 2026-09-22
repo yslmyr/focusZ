@@ -623,6 +623,32 @@ pub fn drawSegTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32,
     }
 }
 
+const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
+
+/// The line-number strip for one row, right-aligned inside a gutter-wide
+/// strip and cached by content. The shared form of the wrapped and
+/// unwrapped row loops (was duplicated verbatim in both; architecture
+/// review 2026-09-23).
+fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
+    var num: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&num, "{d}", .{line + 1}) catch return;
+    const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(a)));
+    const sh: i32 = @intFromFloat(@max(1.0, lh));
+    const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
+    if (a.renderer.findStrip(key, gw, sh)) |bmp| {
+        a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
+    } else if (a.renderer.beginStrip(gw, sh)) {
+        const num_w = a.renderer.measureText(text);
+        a.renderer.drawText(text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
+        a.renderer.storeStrip(key, gw, sh);
+        if (a.renderer.findStrip(key, gw, sh)) |bmp|
+            a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
+    } else {
+        const num_w = a.renderer.measureText(text);
+        a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
+    }
+}
+
 pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []Editor.CursorPos, cursor_n: usize) void {
     const lh = lineHeight(
         a,
@@ -633,7 +659,6 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     );
     var seg_starts: [256]usize = undefined;
     var line_buf: [8192]u8 = undefined;
-    var num_buf: [16]u8 = undefined;
 
     var row: usize = 0;
     // The scroll position IS an absolute visual row: start at its (line,
@@ -689,34 +714,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
             }
 
             // line number on the first segment only (cached strip)
-            if (seg == 0 and a.window.show_line_numbers) {
-                const num = std.fmt.bufPrint(&num_buf, "{d}", .{line + 1}) catch "";
-                const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(
-                    a,
-                )));
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripHash(num) ^ 0xAB1749C6D3F7A115 ^ a.painter.strip_salt;
-                if (a.renderer.findStrip(key, gw, sh)) |bmp| {
-                    a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-                } else if (a.renderer.beginStrip(gw, sh)) {
-                    const num_w = a.renderer.measureText(num);
-                    a.renderer.drawText(num, gutterWidth(
-                        a,
-                    ) - padLeft(
-                        a,
-                    ) - num_w - 6.0, 0, a.renderer.line_no_brush);
-                    a.renderer.storeStrip(key, gw, sh);
-                    if (a.renderer.findStrip(key, gw, sh)) |bmp|
-                        a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-                } else {
-                    const num_w = a.renderer.measureText(num);
-                    a.renderer.drawText(num, a.layout.draw_x0 + gutterWidth(
-                        a,
-                    ) - padLeft(
-                        a,
-                    ) - num_w - 6.0, y, a.renderer.line_no_brush);
-                }
-            }
+            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
 
             // find highlights within the segment
             if (a.overlay.find_len > 0) {
@@ -824,7 +822,6 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
 
     var line_buf: [8192]u8 = undefined;
-    var num_buf: [16]u8 = undefined;
     a.window.indent_current = null; // scan restarts at the top visible line
 
     // FOCUSZ_TRACE witness for "which lines this paint actually puts on the
@@ -870,34 +867,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             // below is then clipped to the area RIGHT of the gutter, so at
             // scroll_x > 0 no content bleeds over the numbers (user report:
             // 编辑器文字和行号栏重叠显示).
-            if (a.window.show_line_numbers) {
-                const num = std.fmt.bufPrint(&num_buf, "{d}", .{line + 1}) catch continue;
-                const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(
-                    a,
-                )));
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripHash(num) ^ 0xAB1749C6D3F7A115 ^ a.painter.strip_salt;
-                if (a.renderer.findStrip(key, gw, sh)) |bmp| {
-                    a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-                } else if (a.renderer.beginStrip(gw, sh)) {
-                    const num_w = a.renderer.measureText(num);
-                    a.renderer.drawText(num, gutterWidth(
-                        a,
-                    ) - padLeft(
-                        a,
-                    ) - num_w - 6.0, 0, a.renderer.line_no_brush);
-                    a.renderer.storeStrip(key, gw, sh);
-                    if (a.renderer.findStrip(key, gw, sh)) |bmp|
-                        a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-                } else {
-                    const num_w = a.renderer.measureText(num);
-                    a.renderer.drawText(num, a.layout.draw_x0 + gutterWidth(
-                        a,
-                    ) - padLeft(
-                        a,
-                    ) - num_w - 6.0, y, a.renderer.line_no_brush);
-                }
-            }
+            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
 
             // Everything below belongs to the TEXT area: clip it to the span
             // right of the gutter for this row.

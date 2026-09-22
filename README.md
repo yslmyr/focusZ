@@ -1,5 +1,49 @@
 # focusZ (Zig + GDI+)
 
+## 审查整改第一批：拆雷 / P1 真 bug / 死代码与重复收敛（两份 2026-09-23 架构审查）
+
+按 `docs/architecture-review-2026-09-23.md`（41-agent 审查，37 条确认）与
+`docs/reviews/2026-09-23-architecture-review.md`（P1/P2 分级版）的整改路线图，
+本轮落地批次①②与批次③的高价值子集；每步全测试回归。
+
+**批次①拆雷**（d7ae7d3）：`_gen_commands.py` 移入 tools/ 并加破坏性警告头
+（重跑实测删 replace_in_buffer/fuzzyScore 致编译失败）；`commands.zig` 头注释
+正名为手写维护；`focused.theme`（本机绝对路径）停止 git 跟踪并入 .gitignore；
+删除 `.zig-cache/orig_main.zig` 手工备份。
+
+**批次 B（第一份审查 P1 真 bug）**（9da8e34）：
+1. 折行表重建的行堆缓存在循环外只释放最后一次——作用域移入循环（多条
+   >8KB 行反复重建泄漏）；
+2. 折行表键缺文档身份（edit_serial 是 Buffer 局部序号，同形状不同内容的
+   两文档切换复用旧表）——`activateBuffer` 切换时失效；
+3. 折行选区裁剪把段起点当行起点（`[start, start+(e-s))`），第二段以后的
+   选区被整体丢弃——改为 `[start+s, start+e)` 段内测量；
+4. 异步大文件加载的 `loadFileRawPageAlloc` 复制读取循环却跳过编码检测
+   （>512KB 的 UTF-16/GBK 异步加载即乱码）——删除副本改用
+   `loadFile(page_allocator)`；`convertToUtf8` 的 ACP 分支改调共享
+   `utf16ToUtf8Alloc`（顺带合并 ACP 代理对）。
+
+**批次②清死代码 + 功能接线**（本轮）：
+1. main.zig **32 个零引用别名**删除（按审查名单逐个验证出现次数）；
+2. `rememberClosedEditor` **接线**：closeBuffer 的路径 free 改为所有权转入
+   环形历史——Ctrl+Shift+T/Ctrl+T 重开命令从"永远空转"恢复；reopen 分支
+   修正所有权（openFile 成功才消费槽、失败保留历史）；
+3. 死函数删除：`utf8ToWideBuf`（file_io）、`drawBorder`/`drawButton`
+   （paint，"ready for the widget layer" 却零调用）、`hotAt`（widgets/mod）；
+4. 行号条带重复提取：`drawGutterNumber` + `gutter_strip_salt` 命名常量，
+   折行/非折行两份逐字重复块收敛为一。
+
+**未做（单独立项）**：Workspace 六数组 → 记录结构（迁移面 ~91 处，大改）；
+折行坐标/文本布局 Module 深化（P1#3 中点击第二段段内 x 修正在上轮折行系列
+已完成）；语言状态入文档；命令表/legacy switch 合并；单行输入框统一；项目
+配置启动顺序；paint/editor/render 拆分；`src/build.zig` 改名；补充发现的
+12 条未核实项。渲染验收的 GDI+ 三处失败（scroll frames 0.4px / tween shift
+/ 居中 gap 9-13）待定位——GDI+ 下弹框文字垂直居中偏差疑似 GdipDrawString
+与 DWrite 的 y 语义差，另行处理。
+
+**验证**：`zig build test` 与 `zig build test-render` 全绿（112/112），
+根目录 exe 已同步。
+
 ## 折行滚动模型改为绝对视觉行（用户批准方案，2026-09-22）
 
 **背景**：上轮修复后遗留——折行下滚轮步进、滚动条长度、可见行数仍按**逻辑
