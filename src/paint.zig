@@ -1475,12 +1475,14 @@ pub fn confirmDialogLayout(a: *App) ?ConfirmLayout {
     box_w = @min(box_w, wpx - 2.0 * margin);
     var box_h = header_h + margin + entry_h + margin + button_h + margin;
     box_h = @min(box_h, hpx * 0.9);
-    // focus: bottom-anchored, ~100dpi above the window edge
-    const gap = @min(100.0 * scale, (hpx - box_h) / 2.0);
+    // Centered in the EDITOR area (client minus the status bar) - user
+    // request 2026-09-22; focus anchors the box near the bottom, but the
+    // port centers it where it cannot be mistaken for a status message.
+    const editor_h = hpx - statusBarHeight(a);
     var lay: ConfirmLayout = .{
         .box = .{
             .x = @floor((wpx - box_w) / 2.0),
-            .y = @floor(hpx - box_h - gap),
+            .y = @floor((editor_h - box_h) / 2.0),
             .w = box_w,
             .h = box_h,
         },
