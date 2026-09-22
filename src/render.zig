@@ -220,6 +220,8 @@ pub const Renderer = struct {
     scrollbar_track_brush: ?Brush = null, // scrollbar track
     dialog_bg_brush: ?Brush = null, // confirm dialog box (theme.dialog_bg)
     dialog_header_brush: ?Brush = null, // confirm dialog header strip
+    dialog_shadow_brush: ?Brush = null, // one layer of the soft drop shadow
+    dialog_border_brush: ?Brush = null, // crisp 1px box contour
     ui_default_brush: ?Brush = null, // dialog button text / focus outlines
     ui_warning_brush: ?Brush = null, // "Save" button tone
     ui_error_brush: ?Brush = null, // "Don't Save" button tone
@@ -964,6 +966,7 @@ pub const Renderer = struct {
             &self.list_hover_brush,      &self.scrollbar_brush,
             &self.scrollbar_hover_brush, &self.scrollbar_track_brush,
             &self.dialog_bg_brush,       &self.dialog_header_brush,
+            &self.dialog_shadow_brush,   &self.dialog_border_brush,
             &self.ui_default_brush,      &self.ui_warning_brush,
             &self.ui_error_brush,        &self.ui_neutral_brush,
         }) |p| {
@@ -1199,6 +1202,8 @@ pub const Renderer = struct {
         self.makeBrush(theme.scrollbar_track, &self.scrollbar_track_brush);
         self.makeBrush(theme.dialog_bg, &self.dialog_bg_brush);
         self.makeBrush(theme.dialog_header, &self.dialog_header_brush);
+        self.makeBrush(theme.dialog_shadow, &self.dialog_shadow_brush);
+        self.makeBrush(theme.dialog_border, &self.dialog_border_brush);
         self.makeBrush(theme.ui_default, &self.ui_default_brush);
         self.makeBrush(theme.ui_warning, &self.ui_warning_brush);
         self.makeBrush(theme.ui_error, &self.ui_error_brush);

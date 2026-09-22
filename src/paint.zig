@@ -1533,6 +1533,21 @@ fn drawConfirmDialog(a: *App) void {
         .none => return,
     };
 
+    // Soft drop shadow (focus draw_rounded_rect_with_shadow: an expanded
+    // rounded rect in shadow_dark; no blur primitive in GDI+/D2D, so 8
+    // stacked low-alpha layers approximate the softness - densest at the
+    // box edge, fading outward).
+    const shadow_size = font_h * 1.6; // focus: char_x_advance * 2, widened for the grey editor
+    const layers: usize = 8;
+    const step = shadow_size / @as(f32, @floatFromInt(layers));
+    var li: usize = 1;
+    while (li <= layers) : (li += 1) {
+        const e = @as(f32, @floatFromInt(li)) * step;
+        r.fillRoundRect(lay.box.x - e, lay.box.y - e, lay.box.w + 2.0 * e, lay.box.h + 2.0 * e, radius + e, r.dialog_shadow_brush);
+    }
+    // Crisp contour: a border-colored round rect behind the fill leaves a
+    // 1px ring around the box edge.
+    r.fillRoundRect(lay.box.x - scale, lay.box.y - scale, lay.box.w + 2.0 * scale, lay.box.h + 2.0 * scale, radius + scale, r.dialog_border_brush);
     r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.box.h, radius, r.dialog_bg_brush);
     // Header strip (square bottom edge against the divider).
     r.fillRect(lay.box.x, lay.box.y, lay.box.w, lay.header_h, r.dialog_header_brush);
