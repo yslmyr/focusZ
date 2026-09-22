@@ -63,21 +63,25 @@ pub fn splitPane(a: *App, rows: bool) void {
     e.anchor = src.anchor;
     e.desired_col = src.desired_col;
     e.viewport = src.viewport;
-    const new_idx = a.workspace.buffers.items.len;
-    a.workspace.buffers.append(alloc, buf) catch {
-        alloc.destroy(e);
+    // ATOMIC slot append: the old tail-array catch {} calls left
+    // buffers/editors in place with the tail arrays missing on OOM — a
+    // permanent lockstep drift (architecture review 2026-09-23, P1 #1).
+    const path_dupe: ?[]u8 = if (a.workspace.file_paths.items[old_idx]) |p| (alloc.dupe(u8, p) catch null) else null;
+    const new_idx = appendSlot(a, buf, e, path_dupe, .{
+        .shared_buffer = true, // the original slot owns the Buffer
+        .had_crlf = if (old_idx < a.workspace.had_crlf.items.len) a.workspace.had_crlf.items[old_idx] else false,
+        .mtime = if (old_idx < a.workspace.file_mtimes.items.len) a.workspace.file_mtimes.items[old_idx] else null,
+    }) catch {
+        if (path_dupe) |pd| alloc.free(pd);
         return;
     };
-    a.workspace.editors.append(alloc, e) catch {
-        _ = a.workspace.buffers.pop();
-        alloc.destroy(e);
+    a.layout.panes.append(alloc, .{ .editor_idx = new_idx, .scroll_line = 0, .scroll_x = 0 }) catch {
+        // pane append failed: roll the slot back (the shared Buffer is not
+        // destroyed — the original slot still references it)
+        removeSlot(a, new_idx);
+        if (path_dupe) |pd| alloc.free(pd);
         return;
     };
-    a.workspace.file_paths.append(alloc, if (a.workspace.file_paths.items[old_idx]) |p| (alloc.dupe(u8, p) catch null) else null) catch {};
-    a.workspace.scroll_lines.append(alloc, 0) catch {};
-    a.workspace.had_crlf.append(alloc, if (old_idx < a.workspace.had_crlf.items.len) a.workspace.had_crlf.items[old_idx] else false) catch {};
-    a.workspace.file_mtimes.append(alloc, if (old_idx < a.workspace.file_mtimes.items.len) a.workspace.file_mtimes.items[old_idx] else null) catch {};
-    a.layout.panes.append(alloc, .{ .editor_idx = new_idx, .scroll_line = 0, .scroll_x = 0 }) catch return;
     if (a.layout.panes.items.len == 2) a.layout.two_vertical = rows;
     activatePane(a, a.layout.panes.items.len - 1);
 }
@@ -303,17 +307,19 @@ pub fn openFile(a: *App, path: []const u8) !void {
     const sync_had_crlf = norm.had_crlf;
 
     const bp = try a.allocator.create(Buffer);
+    errdefer a.allocator.destroy(bp);
     bp.* = try Buffer.init(a.allocator, content[0..norm.len]);
     a.allocator.free(content);
 
-    try a.workspace.buffers.append(a.allocator, bp);
+    const path_owned = try a.allocator.dupe(u8, path);
+    errdefer a.allocator.free(path_owned);
     const ep = try a.allocator.create(Editor);
+    errdefer a.allocator.destroy(ep);
     ep.* = Editor.init(a.allocator, bp);
-    try a.workspace.editors.append(a.allocator, ep);
-    try a.workspace.file_paths.append(a.allocator, try a.allocator.dupe(u8, path));
-    try a.workspace.scroll_lines.append(a.allocator, 0);
-    try a.workspace.file_mtimes.append(a.allocator, fileMtime(@ptrCast(&wbuf)));
-    try a.workspace.had_crlf.append(a.allocator, sync_had_crlf);
+    // ATOMIC append: any failure rolls back the arrays AND destroys the
+    // owned buffer/editor (the old try-chain left buffers appended with the
+    // tail arrays missing — permanent drift).
+    _ = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = fileMtime(@ptrCast(&wbuf)) });
 
     activateBuffer(a, a.workspace.buffers.items.len - 1);
 }
@@ -324,14 +330,14 @@ pub fn openFile(a: *App, path: []const u8) !void {
 /// null file_paths entry, which a later save routes through Save As.
 pub fn newUntitledBuffer(a: *App) !void {
     const bp = try a.allocator.create(Buffer);
+    errdefer a.allocator.destroy(bp);
     bp.* = try Buffer.init(a.allocator, "");
-    try a.workspace.buffers.append(a.allocator, bp);
     const ep = try a.allocator.create(Editor);
+    errdefer a.allocator.destroy(ep);
     ep.* = Editor.init(a.allocator, bp);
-    try a.workspace.editors.append(a.allocator, ep);
-    try a.workspace.file_paths.append(a.allocator, null);
-    try a.workspace.scroll_lines.append(a.allocator, 0);
-    try a.workspace.file_mtimes.append(a.allocator, null);
+    // ATOMIC append (see appendSlot): failures roll back arrays + destroy
+    // the owned buffer/editor instead of leaving a drifted lockstep state.
+    _ = try appendSlot(a, bp, ep, null, .{});
     try a.workspace.had_crlf.append(a.allocator, false);
     activateBuffer(a, a.workspace.buffers.items.len - 1);
 }
@@ -358,12 +364,7 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // code freed here and rememberClosedEditor never ran, leaving the
     // reopen command permanently empty (architecture review 2026-09-23 #8).
     rememberClosedEditor(a, a.workspace.file_paths.items[a.workspace.active]);
-    _ = a.workspace.buffers.orderedRemove(a.workspace.active);
-    _ = a.workspace.editors.orderedRemove(a.workspace.active);
-    _ = a.workspace.file_paths.orderedRemove(a.workspace.active);
-    _ = a.workspace.scroll_lines.orderedRemove(a.workspace.active);
-    _ = a.workspace.had_crlf.orderedRemove(a.workspace.active);
-    _ = a.workspace.file_mtimes.orderedRemove(a.workspace.active);
+    removeSlot(a, a.workspace.active);
     // fix panes: the one pointing AT the removed editor moves to the
     // clamped index; higher indices shift down.
     {
@@ -379,15 +380,17 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
 
     if (a.workspace.buffers.items.len == 0) {
         const b = alloc.create(Buffer) catch return;
-        b.* = Buffer.init(alloc, "") catch return;
-        a.workspace.buffers.append(alloc, b) catch return;
-        const e0 = alloc.create(Editor) catch return;
+        b.* = Buffer.init(alloc, "") catch {
+            alloc.destroy(b);
+            return;
+        };
+        const e0 = alloc.create(Editor) catch {
+            b.deinit();
+            alloc.destroy(b);
+            return;
+        };
         e0.* = Editor.init(alloc, b);
-        a.workspace.editors.append(alloc, e0) catch return;
-        a.workspace.file_paths.append(alloc, null) catch return;
-        a.workspace.scroll_lines.append(alloc, 0) catch return;
-        a.workspace.file_mtimes.append(alloc, null) catch return;
-        a.workspace.had_crlf.append(alloc, false) catch return;
+        _ = appendSlot(a, b, e0, null, .{}) catch return;
         a.workspace.active = 0;
     } else if (a.workspace.active >= a.workspace.buffers.items.len) {
         a.workspace.active = a.workspace.buffers.items.len - 1;
@@ -404,7 +407,8 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
 
 pub fn activateBuffer(a: *App, idx: usize) void {
     a.workspace.active = idx;
-    highlight.active_lang = if (a.workspace.file_paths.items[idx]) |fp| langs_data.detect(fp) else null;
+    highlight.active_lang = if (a.workspace.file_paths.items[idx]) |fp| langs_data.detect(fp) else null; // DEPRECATED global (tests)
+    a.workspace.buffers.items[idx].lang = highlight.active_lang; // per-document state
     a.workspace.buffer = a.workspace.buffers.items[idx];
     a.workspace.editor = a.workspace.editors.items[idx];
     // The wrap row table is content-keyed on the ACTIVE buffer's edit serial:
@@ -420,6 +424,65 @@ pub fn activateBuffer(a: *App, idx: usize) void {
     clampScroll(
         a,
     );
+}
+
+/// Append one open-document slot across ALL the parallel lists ATOMICALLY:
+/// any allocation failure rolls back every partial append (owned buffers/
+/// editors are destroyed, the path is left with the caller to free) — the
+/// old per-list catch-continue calls left buffers/editors appended and the
+/// tail arrays missing, a permanent lockstep drift after a single OOM
+/// (architecture review 2026-09-23, P1 #1).
+pub fn appendSlot(
+    a: *App,
+    b: *Buffer,
+    e: *Editor,
+    path: ?[]u8,
+    opts: struct { shared_buffer: bool = false, had_crlf: bool = false, mtime: ?u64 = null },
+) !usize {
+    const alloc = a.allocator;
+    const idx = a.workspace.buffers.items.len;
+    errdefer {
+        if (a.workspace.file_mtimes.items.len > idx) _ = a.workspace.file_mtimes.pop();
+        if (a.workspace.had_crlf.items.len > idx) _ = a.workspace.had_crlf.pop();
+        if (a.workspace.scroll_lines.items.len > idx) _ = a.workspace.scroll_lines.pop();
+        if (a.workspace.file_paths.items.len > idx) {
+            if (a.workspace.file_paths.items[idx]) |pp| alloc.free(pp);
+            _ = a.workspace.file_paths.pop();
+        }
+        if (a.workspace.editors.items.len > idx) {
+            if (a.workspace.editors.pop()) |ee| {
+                ee.deinit();
+                alloc.destroy(ee);
+            }
+        }
+        if (a.workspace.buffers.items.len > idx and !opts.shared_buffer) {
+            if (a.workspace.buffers.pop()) |bb| {
+                bb.deinit();
+                alloc.destroy(bb);
+            }
+        } else if (a.workspace.buffers.items.len > idx) {
+            _ = a.workspace.buffers.pop(); // shared: the original slot keeps ownership
+        }
+    }
+    try a.workspace.buffers.append(alloc, b);
+    try a.workspace.editors.append(alloc, e);
+    try a.workspace.file_paths.append(alloc, path);
+    try a.workspace.scroll_lines.append(alloc, 0);
+    try a.workspace.had_crlf.append(alloc, opts.had_crlf);
+    try a.workspace.file_mtimes.append(alloc, opts.mtime);
+    return idx;
+}
+
+/// Remove slot idx from every parallel list. The caller must have taken
+/// ownership of the path (closeBuffer hands it to the closed-history ring)
+/// and of the buffer/editor (closeBuffer frees them by reference count).
+pub fn removeSlot(a: *App, idx: usize) void {
+    _ = a.workspace.buffers.orderedRemove(idx);
+    _ = a.workspace.editors.orderedRemove(idx);
+    _ = a.workspace.file_paths.orderedRemove(idx);
+    _ = a.workspace.scroll_lines.orderedRemove(idx);
+    _ = a.workspace.had_crlf.orderedRemove(idx);
+    _ = a.workspace.file_mtimes.orderedRemove(idx);
 }
 
 /// Compare the active file's mtime with the recorded one (1s timer).

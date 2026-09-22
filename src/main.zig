@@ -25,6 +25,8 @@ const Pane = app_mod.Pane;
 
 const activateBuffer = @import("editor_manager.zig").activateBuffer;
 const afterEdit = @import("editor_manager.zig").afterEdit;
+const appendSlot = @import("editor_manager.zig").appendSlot;
+const removeSlot = @import("editor_manager.zig").removeSlot;
 const applyDwmCaptionColor = @import("theme_manager.zig").applyDwmCaptionColor;
 const cancelThemePreview = @import("theme_manager.zig").cancelThemePreview;
 const checkDiskModification = @import("editor_manager.zig").checkDiskModification;
@@ -637,26 +639,35 @@ pub fn main() !void {
 
     const first_buf = try allocator.create(Buffer);
     first_buf.* = try Buffer.init(allocator, if (initial) |s| s else sample_text);
-    try a.workspace.buffers.append(allocator, first_buf);
     a.workspace.buffer = first_buf;
     const first_ed = try allocator.create(Editor);
     first_ed.* = Editor.init(allocator, a.workspace.buffer);
-    try a.workspace.editors.append(allocator, first_ed);
     a.workspace.editor = first_ed;
-    try a.workspace.file_paths.append(allocator, null); // untitled
+    // ATOMIC first slot append (see editor_manager.appendSlot): the old
+    // try-chain could leave a partial lockstep state on OOM.
+    _ = try appendSlot(a, first_buf, first_ed, null, .{
+        .had_crlf = first_had_crlf,
+        .mtime = loaded_mtime,
+    });
     if (loaded_path) |lp| {
         a.workspace.file_paths.items[0] = lp;
         highlight.active_lang = langs_data.detect(lp);
+        a.workspace.buffers.items[a.workspace.active].lang = highlight.active_lang;
     }
-    try a.workspace.scroll_lines.append(allocator, 0);
-    try a.workspace.file_mtimes.append(allocator, loaded_mtime);
-    try a.workspace.had_crlf.append(allocator, first_had_crlf);
     a.workspace.active = 0;
     try a.layout.panes.append(allocator, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
     a.layout.active_pane = 0;
 
     defer {
-        for (a.workspace.buffers.items) |b| {
+        for (a.workspace.buffers.items, 0..) |b, i| {
+            // split panes append the SAME *Buffer into several slots: free
+            // only the first occurrence, or the exit path double-frees
+            // (architecture review 2026-09-23, P1 #1).
+            var seen = false;
+            for (a.workspace.buffers.items[0..i]) |prev| {
+                if (prev == b) { seen = true; break; }
+            }
+            if (seen) continue;
             b.deinit();
             allocator.destroy(b);
         }

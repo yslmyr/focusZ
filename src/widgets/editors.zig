@@ -417,8 +417,12 @@ pub fn legacyKeySwitch(a: *App, ev: input_mod.Event) bool {
                     a,
                 );
                 const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-                const nl = lc0.line -| rows;
-                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
+                // Wrap: pages move in VISUAL rows (the scroll position is an
+                // absolute visual row, so the target row maps back to a
+                // logical line+segment; without wrap rows == logical lines).
+                const nl_row = viewport.cursorAbsRow(a, lc0) -| rows;
+                const hit = viewport.rowToLineSeg(a, nl_row);
+                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
                 if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
                 scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
                 invalidate(a, hwnd);
@@ -435,8 +439,9 @@ pub fn legacyKeySwitch(a: *App, ev: input_mod.Event) bool {
                     a,
                 );
                 const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-                const nl = @min(lc0.line + rows, a.workspace.buffer.lineCount() - 1);
-                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(nl, lc0.col);
+                const nl_row = @min(viewport.cursorAbsRow(a, lc0) + rows, viewport.totalVisualRows(a) - 1);
+                const hit = viewport.rowToLineSeg(a, nl_row);
+                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
                 if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
                 scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
                 invalidate(a, hwnd);

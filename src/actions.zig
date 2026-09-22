@@ -91,7 +91,9 @@ pub fn paletteOpenFile(a: *App, path: []const u8) void {
 pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
     for (langs_data.langs) |l| {
         if (std.mem.eql(u8, l.name, name)) {
-            highlight.active_lang = &l;
+            highlight.active_lang = &l; // DEPRECATED global (tests)
+            a.workspace.buffer.lang = &l;
+            a.renderer.invalidateStrips(); // language changed with the same content: strips must not survive
             if (a.window.hwnd != null) invalidate(a, a.window.hwnd.?);
             return;
         }
