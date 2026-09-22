@@ -42,7 +42,6 @@ const sbThumbGeom = @import("viewport.zig").sbThumbGeom;
 const scrollbarWidth = @import("viewport.zig").scrollbarWidth;
 const statusBarHeight = @import("viewport.zig").statusBarHeight;
 const textOriginX = @import("viewport.zig").textOriginX;
-const wrapCharsPerRow = @import("viewport.zig").wrapCharsPerRow;
 
 // ---- shared widget primitives (P4 finishing) ----
 // focus draw.jai vocabulary (draw_rect / draw_rounded_rect / draw_button /
@@ -424,9 +423,7 @@ fn drawPaneSplitters(a: *App) void {
 pub const wrapSegments = viewport.wrapSegments;
 
 pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
-    const cpr = wrapCharsPerRow(
-        a,
-    );
+    const text_w = viewport.wrapTextWidth(a);
     var seg_starts: [256]usize = undefined;
     var row: usize = 0;
     var ln = a.workspace.editor.viewport.scroll_line;
@@ -435,14 +432,14 @@ pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
         var lb_heap: ?[]u8 = null;
         defer if (lb_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, ln, &lb, &lb_heap);
-        const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
+        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
         row += nsegs;
     }
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
     defer if (lb_heap) |h| a.allocator.free(h);
     const content = lineContentBig(a, lc.line, &lb, &lb_heap);
-    const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
+    const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
     var k: usize = 0;
     while (k + 1 < nsegs and seg_starts[k + 1] <= lc.col) k += 1;
     return row + k;
@@ -472,15 +469,13 @@ pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
     const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
     var from_col: usize = 0;
     if (a.layout.line_wrap) {
-        const cpr = wrapCharsPerRow(
-            a,
-        );
+        const text_w = viewport.wrapTextWidth(a);
         var lb: [8192]u8 = undefined;
         var lb_heap: ?[]u8 = null;
         defer if (lb_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, lc.line, &lb, &lb_heap);
         var seg_starts: [256]usize = undefined;
-        const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
+        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
         var k: usize = 0;
         while (k + 1 < nsegs and seg_starts[k + 1] <= col) k += 1;
         from_col = seg_starts[k];
@@ -647,9 +642,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     const lh = lineHeight(
         a,
     );
-    const cpr = wrapCharsPerRow(
-        a,
-    );
+    const text_w = viewport.wrapTextWidth(a);
     const y0 = a.layout.draw_y0 + padTop(
         a,
     );
@@ -664,7 +657,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
         var content_heap: ?[]u8 = null;
         defer if (content_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, line, &line_buf, &content_heap);
-        const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
+        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
 
         var seg: usize = 0;
         while (seg < nsegs) : (seg += 1) {
@@ -754,13 +747,13 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
             // tokens clipped to the segment (cached strip keyed by content +
             // segment index + wrap width, so resizing re-wraps to new keys)
             {
-                const text_w = a.layout.draw_w - gutterWidth(
+                const seg_span = a.layout.draw_w - gutterWidth(
                     a,
                 );
-                const sw: i32 = @intFromFloat(@max(1.0, text_w)); // wrap never scrolls horizontally
+                const sw: i32 = @intFromFloat(@max(1.0, seg_span)); // wrap never scrolls horizontally
                 const sh: i32 = @intFromFloat(@max(1.0, lh));
                 const key = stripHash(content) ^ (@as(u64, seg) *% 0x9E3779B97F4A7C15) ^
-                    (@as(u64, cpr) *% 0xC2B2AE3D27D4EB4F) ^ a.painter.strip_salt;
+                    (@as(u64, @intFromFloat(text_w)) *% 0xC2B2AE3D27D4EB4F) ^ a.painter.strip_salt;
                 if (a.renderer.findStrip(key, sw, sh)) |bmp| {
                     a.renderer.drawStrip(bmp, textOriginX(
                         a,

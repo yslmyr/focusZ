@@ -479,24 +479,40 @@ pub fn visibleRows(a: *App) usize {
 }
 
 /// Split one line's content into wrap-segment START offsets (byte offsets
-/// within the line, snapped to UTF-8 char boundaries). Lives here (not in
-/// paint) because wrap-aware NAVIGATION needs it too.
-pub fn wrapSegments(content: []const u8, cpr: usize, starts: []usize) usize {
-    if (cpr == 0) return 1;
+/// within the line, snapped to UTF-8 char boundaries). Segments break by
+/// MEASURED WIDTH: a character that would push past `text_w` starts the next
+/// row. The previous char-count segmentation (cpr bytes, cpr calibrated on
+/// ASCII digits) wrapped CJK text at ~half the editor width — a CJK glyph is
+/// 3 bytes but ~1.7 ASCII columns wide (user report: 折行在编辑器中央、撑不满).
+pub fn wrapSegments(a: *App, content: []const u8, text_w: f32, starts: []usize) usize {
+    if (text_w <= 1.0) return 1;
     starts[0] = 0;
     var n: usize = 1;
     var pos: usize = 0;
+    var x: f32 = 0;
     while (pos < content.len) {
-        var seg_end = @min(pos + cpr, content.len);
-        // snap forward to a UTF-8 char boundary
-        while (seg_end < content.len and (content[seg_end] & 0xC0) == 0x80) seg_end += 1;
-        if (seg_end >= content.len) break;
-        pos = seg_end;
-        if (n >= starts.len) break;
-        starts[n] = pos;
-        n += 1;
+        const clen: usize = std.unicode.utf8ByteSequenceLength(content[pos]) catch 1;
+        const char_w = a.renderer.measureText(content[pos .. pos + clen]);
+        if (x + char_w > text_w and pos > starts[n - 1]) {
+            if (n >= starts.len) break;
+            starts[n] = pos;
+            n += 1;
+            x = 0;
+        }
+        x += char_w;
+        pos += clen;
     }
     return n;
+}
+
+/// Usable text width for wrap segmentation (the pane span right of the
+/// gutter, padding on both sides).
+pub fn wrapTextWidth(a: *App) f32 {
+    return a.layout.draw_w - gutterWidth(
+        a,
+    ) - padLeft(
+        a,
+    ) * 2.0;
 }
 
 /// The wrap segment containing `col` of `line`, plus per-segment facts.
@@ -512,13 +528,13 @@ fn wrapLineContent(a: *App, line: usize, stack: []u8, heap: *?[]u8) []const u8 {
 }
 
 fn wrapSegOf(a: *App, line: usize, col: usize) WrapSeg {
-    const cpr = wrapCharsPerRow(a);
+    const text_w = wrapTextWidth(a);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
     defer if (lb_heap) |h| a.allocator.free(h);
     const content = wrapLineContent(a, line, &lb, &lb_heap);
     var starts: [256]usize = undefined;
-    const nsegs = wrapSegments(content, cpr, &starts);
+    const nsegs = wrapSegments(a, content, text_w, &starts);
     var k: usize = 0;
     while (k + 1 < nsegs and starts[k + 1] <= col) k += 1;
     const seg_end = if (k + 1 < nsegs) starts[k + 1] else content.len;
@@ -644,17 +660,6 @@ pub fn clampScroll(a: *App) void {
 
 /// Bytes per wrap segment for the current pane (avg char width estimate,
 /// UTF-8 boundary snapping happens at segment use).
-pub fn wrapCharsPerRow(a: *App) usize {
-    const avg = a.renderer.measureText("0123456789") / 10.0;
-    if (avg <= 0.5) return 80;
-    const text_w = a.layout.draw_w - gutterWidth(
-        a,
-    ) - padLeft(
-        a,
-    ) * 2.0;
-    const n: usize = @intFromFloat(text_w / avg);
-    return @max(8, n);
-}
 
 /// Measure width of the first n UTF-8 bytes of line content (n snapped to char boundary).
 pub fn measurePrefix(a: *App, content: []const u8, n: usize) f32 {

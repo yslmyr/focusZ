@@ -1083,11 +1083,11 @@ test "wrap-aware Up/Down move by visual row" {
     const a = &fx.app;
     a.layout.line_wrap = true;
     fx.syncLayout();
-    const cpr = viewport.wrapCharsPerRow(a);
+    const text_w = viewport.wrapTextWidth(a);
     var content_buf: [8192]u8 = undefined;
     const content = a.workspace.buffer.lineSlice(0, &content_buf);
     var starts: [256]usize = undefined;
-    const nsegs = viewport.wrapSegments(content, cpr, &starts);
+    const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
     try std.testing.expect(nsegs >= 3);
     const ed = a.workspace.editor;
 
@@ -1136,6 +1136,30 @@ test "wrap mode never scrolls horizontally in ensureCursorVisible" {
     a.workspace.editor.viewport.scroll_x = 0;
     viewport.ensureCursorVisible(a);
     try std.testing.expectEqual(@as(f32, 0), a.workspace.editor.viewport.scroll_x);
+}
+
+
+test "wrap fills the editor width with CJK text" {
+    // User report: 折行在编辑器中央、撑不满整个编辑器. Byte-count segmentation
+    // (cpr bytes calibrated on ASCII digits) wrapped CJK at ~half the width: a
+    // CJK glyph is 3 bytes but ~1.7 ASCII columns wide. Width-based segments
+    // must fill the text area (>= 85%) without overflowing it.
+    var fx: CaretFx = .{};
+    try fx.setup("中" ** 60 ++ "\n");
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout();
+    const text_w = viewport.wrapTextWidth(a);
+    var content_buf: [8192]u8 = undefined;
+    const content = a.workspace.buffer.lineSlice(0, &content_buf);
+    var starts: [256]usize = undefined;
+    const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
+    try std.testing.expect(nsegs >= 2); // 60 CJK glyphs overflow one row
+    const w0 = a.renderer.measureText(content[0..starts[1]]);
+    std.debug.print("CJK wrap: seg width {d:.0} of {d:.0} ({d:.0}%)\n", .{ w0, text_w, w0 / text_w * 100.0 });
+    try std.testing.expect(w0 >= text_w * 0.85); // fills the editor width
+    try std.testing.expect(w0 <= text_w + 1.0); // and does not overflow it
 }
 
 test "d2d windowed swapchain present path works" {
@@ -2214,12 +2238,12 @@ test "caret client position uses the wrap segment row" {
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
-    fx.syncLayout(); // wrapCharsPerRow reads layout.draw_w (paintFullFrame sets it)
-    const cpr = viewport.wrapCharsPerRow(a);
+    fx.syncLayout(); // wrapTextWidth reads layout.draw_w (paintFullFrame sets it)
+    const text_w = viewport.wrapTextWidth(a);
     var content_buf: [8192]u8 = undefined;
     const content = a.workspace.buffer.lineSlice(0, &content_buf);
     var starts: [256]usize = undefined;
-    const nsegs = @import("viewport.zig").wrapSegments(content, cpr, &starts);
+    const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
     try std.testing.expect(nsegs >= 2); // 120 chars vs the estimated chars-per-row
     const seg = @min(nsegs - 1, 2);
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1);
@@ -2250,11 +2274,11 @@ test "caret x resets to the wrap segment start when crossing a wrap boundary" {
     const a = &fx.app;
     a.layout.line_wrap = true;
     fx.syncLayout();
-    const cpr = viewport.wrapCharsPerRow(a);
+    const text_w = viewport.wrapTextWidth(a);
     var content_buf: [8192]u8 = undefined;
     const content = a.workspace.buffer.lineSlice(0, &content_buf);
     var starts: [256]usize = undefined;
-    const nsegs = @import("viewport.zig").wrapSegments(content, cpr, &starts);
+    const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
     try std.testing.expect(nsegs >= 2);
     const seg = 1;
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1); // one char into segment 1
@@ -2265,7 +2289,7 @@ test "caret x resets to the wrap segment start when crossing a wrap boundary" {
     const want_x = @floor(text_left + a.renderer.measureText("a")); // one char into the segment
     const got = caretClientPos(a).x;
     if (@abs(@as(i32, got) - @as(i32, @intFromFloat(want_x))) > 2) {
-        std.debug.print("wrap caret x: got {d}, want ~{d} (segment start {d}, cpr {d})\n", .{ got, @as(i32, @intFromFloat(want_x)), starts[seg], cpr });
+        std.debug.print("wrap caret x: got {d}, want ~{d} (segment start {d})\n", .{ got, @as(i32, @intFromFloat(want_x)), starts[seg] });
     }
     try std.testing.expect(@abs(@as(i32, got) - @as(i32, @intFromFloat(want_x))) <= 2);
 }

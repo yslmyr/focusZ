@@ -1,5 +1,35 @@
 # focusZ (Zig + GDI+)
 
+## 折行在编辑器中央、撑不满（用户报告，2026-09-22）
+
+**现象**：折行不在编辑器右缘，而在约中央处就折了，行没有撑满编辑器。
+
+**真因**：`wrapSegments` 按 **cpr 个字节**切段，cpr 按 ASCII 数字宽校准
+（`text_w / digit_advance`）。中文一个字 **3 字节**、显示宽约 1.7 个 ASCII 列
+——35 字节的段只装 ~11 个汉字 ≈ **53% 宽度**，恰好"在中央折行"。纯 ASCII
+内容字节≈列，所以此前看不出。
+
+**修法**：`wrapSegments` 改为**按实测宽度切段**——逐字符测量（DWrite 测量，
+单字符按串缓存），累计宽度越过 `text_w` 即折到下一行；`wrapTextWidth` 提供
+可用宽（pane 宽 - 行号栏 - 两侧 pad）。调用面全部随签名更新：paint 的
+`wrapRowOfCursor / caretPrefixWidth / drawWrappedLines`、viewport 的
+`wrapSegOf`、**widgets/editors.zig 的点击→视觉行映射**（漏改会让点击错位，
+编译器当场抓住）；strip 缓存键的 cpr 因子换成量化后的 text_w（resize 失效
+语义不变）。`wrapCharsPerRow` 删除。
+
+**与 focus 的偏差说明**：focus 是固定字符网格（char_x_advance 一致），"每行
+N 字符"即填满；本移植的 CJK 经 DWrite 回退字体按比例宽渲染，只能按实测宽度
+切段才能等价"填满"。
+
+**红/绿**：`wrap fills the editor width with CJK text`（60 汉字行：首段实测
+宽度 ≥85% 且 ≤100% 文本区宽）——修前 CJK 段 ~53% 红，修后 **100%** 绿。实机
+目验（Alt+Z 开折行、Unicode 注入中文长行）：折行点在右缘、续行无行号、无渗入。
+`test-render` 110/110、`test` 全绿，exe 已同步。
+
+**驱动注**：焦点合成测试键的修饰位 1=Ctrl/2=Shift/4=Alt——之前驱动测试发
+`PostTestKey(0x5A, 1)` 实为 **Ctrl+Z（撤销）**，Alt+Z 折行开关从未真正开过；
+应发 mods=4。
+
 ## 折行 Up/Down 按视觉行导航 + 滚屏不再与行号重叠（用户报告，2026-09-22）
 
 **现象**：① 第一行折行后，从第二视觉行上移直接跳到第一逻辑行的第一段——应该

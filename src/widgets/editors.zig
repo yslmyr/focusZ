@@ -96,7 +96,8 @@ const scrollbarOnlyPaint = @import("../paint.zig").scrollbarOnlyPaint;
 const splitPane = @import("../editor_manager.zig").splitPane;
 const stripCrlf = @import("../editor_manager.zig").stripCrlf;
 const updateTitle = @import("../editor_manager.zig").updateTitle;
-const wrapSegments = @import("../paint.zig").wrapSegments;
+const wrapSegments = @import("../viewport.zig").wrapSegments;
+const wrapTextWidth = @import("../viewport.zig").wrapTextWidth;
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.
@@ -133,7 +134,6 @@ const buildPanelHeight = viewport.buildPanelHeight;
 const visibleRows = viewport.visibleRows;
 const ensureCursorVisible = viewport.ensureCursorVisible;
 const clampScroll = viewport.clampScroll;
-const wrapCharsPerRow = viewport.wrapCharsPerRow;
 const measurePrefix = viewport.measurePrefix;
 const measurePrefixBytes = viewport.measurePrefixBytes;
 const qpcNow = viewport.qpcNow;
@@ -207,9 +207,7 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
 
     if (a.layout.line_wrap) {
         // walk logical lines accumulating wrap segments
-        const cpr = wrapCharsPerRow(
-            a,
-        );
+        const text_w = wrapTextWidth(a);
         var seg_starts: [256]usize = undefined;
         line = a.workspace.editor.viewport.scroll_line;
         var consumed: usize = 0;
@@ -218,7 +216,7 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
             var heap0: ?[]u8 = null;
             defer if (heap0) |hh| a.allocator.free(hh);
             const content0 = lineContentBig(a, line, &line_buf, &heap0);
-            const nsegs = wrapSegments(content0, cpr, &seg_starts);
+            const nsegs = wrapSegments(a, content0, text_w, &seg_starts);
             if (consumed + nsegs > row_i) {
                 const seg = row_i - consumed;
                 seg_base = if (seg < nsegs) seg_starts[seg] else 0;
