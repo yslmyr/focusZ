@@ -557,8 +557,8 @@ pub fn ensureWrapTable(a: *App) usize {
         // >8KB line's allocation except the last (architecture review
         // 2026-09-23, P1 折行表长行泄漏).
         var lb_heap: ?[]u8 = null;
-        defer if (lb_heap) |h| a.allocator.free(h);
-        const content = wrapLineContent(a, line, &lb, &lb_heap);
+        defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
+        const content = a.workspace.buffer.lineContentBig(line, &lb, &lb_heap);
         var starts: [256]usize = undefined;
         total += wrapSegments(a, content, text_w, &starts);
     }
@@ -602,8 +602,8 @@ pub fn cursorAbsRow(a: *App, lc: anytype) usize {
     const base = lineStartRow(a, lc.line);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
-    const content = wrapLineContent(a, lc.line, &lb, &lb_heap);
+    defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
+    const content = a.workspace.buffer.lineContentBig(lc.line, &lb, &lb_heap);
     const text_w = wrapTextWidth(a);
     var starts: [256]usize = undefined;
     const nsegs = wrapSegments(a, content, text_w, &starts);
@@ -615,21 +615,12 @@ pub fn cursorAbsRow(a: *App, lc: anytype) usize {
 /// The wrap segment containing `col` of `line`, plus per-segment facts.
 const WrapSeg = struct { start: usize, seg: usize, nsegs: usize, seg_len: usize };
 
-/// Line content with the >8KB heap path (paint.lineContentBig's twin; a
-/// separate copy because viewport cannot import paint — paint imports here).
-fn wrapLineContent(a: *App, line: usize, stack: []u8, heap: *?[]u8) []const u8 {
-    const need = a.workspace.buffer.lineLenNoNewline(line);
-    if (need <= stack.len) return a.workspace.buffer.lineSlice(line, stack);
-    heap.* = a.allocator.alloc(u8, need) catch return a.workspace.buffer.lineSlice(line, stack);
-    return a.workspace.buffer.lineSlice(line, heap.*.?);
-}
-
 fn wrapSegOf(a: *App, line: usize, col: usize) WrapSeg {
     const text_w = wrapTextWidth(a);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
-    const content = wrapLineContent(a, line, &lb, &lb_heap);
+    defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
+    const content = a.workspace.buffer.lineContentBig(line, &lb, &lb_heap);
     var starts: [256]usize = undefined;
     const nsegs = wrapSegments(a, content, text_w, &starts);
     var k: usize = 0;

@@ -32,7 +32,6 @@ const PaneRect = viewport.PaneRect;
 const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const invalidate = @import("paint.zig").invalidate;
-const lineContentBig = @import("paint.zig").lineContentBig;
 pub fn activatePane(a: *App, i: usize) void {
     if (a.layout.panes.items.len == 0) return;
     const idx = @min(i, a.layout.panes.items.len - 1);
@@ -462,7 +461,7 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     while (line < total_lines) : (line += 1) {
         var c_heap: ?[]u8 = null;
         defer if (c_heap) |h| a.allocator.free(h);
-        const content = lineContentBig(a, line, &scratch, &c_heap);
+        const content = a.workspace.buffer.lineContentBig(line, &scratch, &c_heap);
         var spaces: usize = 0;
         var i: usize = 0;
         while (i < content.len and (content[i] == ' ' or content[i] == '\t')) : (i += 1) {

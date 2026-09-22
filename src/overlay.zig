@@ -27,7 +27,6 @@ const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const executeCommand = @import("actions.zig").executeCommand;
 const input = @import("input/input.zig");
 const invalidate = @import("paint.zig").invalidate;
-const lineContentBig = @import("paint.zig").lineContentBig;
 const openFile = @import("editor_manager.zig").openFile;
 const visibleRows = @import("viewport.zig").visibleRows;
 
@@ -44,7 +43,7 @@ fn barHeight(a: *App) f32 {
 
 /// Rows currently in the list (commands: capped at 16 like paintOverlay, files
 /// at 128); the other kinds have no list.
-fn listCount(a: *App) usize {
+pub fn listCount(a: *App) usize {
     return switch (a.overlay.kind) {
         .commands => blk: {
             var list: [16]commands.Command = undefined;
@@ -350,7 +349,7 @@ pub fn findNextMatch(a: *App) void {
         while (line_i < end_line) : (line_i += 1) {
             var content_heap: ?[]u8 = null;
             defer if (content_heap) |h| a.allocator.free(h);
-            const content = lineContentBig(a, line_i, &line_buf, &content_heap);
+            const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
             const from = if (pass == 0 and line_i == start_line)
                 a.workspace.buffer.byteToLineCol(search_origin).col
             else
@@ -512,7 +511,7 @@ pub fn replaceAll(a: *App) void {
     outer: while (line_i < buf.lineCount()) : (line_i += 1) {
         var content_heap: ?[]u8 = null;
         defer if (content_heap) |h| a.allocator.free(h);
-        const content = lineContentBig(a, line_i, &line_buf, &content_heap);
+        const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
         var from: usize = 0;
         while (std.mem.indexOf(u8, content[from..], needle)) |idx| {
             if (count >= starts.len) break :outer;

@@ -64,7 +64,6 @@ const handleAutoClose = @import("../editor_manager.zig").handleAutoClose;
 const invalidate = @import("../paint.zig").invalidate;
 const invalidateScroll = @import("../paint.zig").invalidateScroll;
 const invalidateScrollbar = @import("../paint.zig").invalidateScrollbar;
-const lineContentBig = @import("../paint.zig").lineContentBig;
 const loadSavedTheme = @import("../theme_manager.zig").loadSavedTheme;
 const loadSession = @import("../editor_manager.zig").loadSession;
 const onProjectPick = @import("../search.zig").onProjectPick;
@@ -217,8 +216,8 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         line = hit.line;
         var seg_starts0: [256]usize = undefined;
         var heap0: ?[]u8 = null;
-        defer if (heap0) |hh| a.allocator.free(hh);
-        const content0 = lineContentBig(a, line, &line_buf, &heap0);
+        defer if (heap0) |hh| a.workspace.buffer.allocator.free(hh);
+        const content0 = a.workspace.buffer.lineContentBig(line, &line_buf, &heap0);
         _ = wrapSegments(a, content0, wrapTextWidth(a), &seg_starts0);
         seg_base = if (hit.seg < seg_starts0.len) seg_starts0[hit.seg] else 0;
     } else {
@@ -227,8 +226,8 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     }
     // column: linear scan measuring UTF-8 prefixes (within the segment)
     var content_heap: ?[]u8 = null;
-    defer if (content_heap) |hh| a.allocator.free(hh);
-    const content = lineContentBig(a, line, &line_buf, &content_heap);
+    defer if (content_heap) |hh| a.workspace.buffer.allocator.free(hh);
+    const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
     // r.x matters for non-first panes: without it a click in the right pane
     // measures its column from the LEFT pane's text origin — hundreds of px
     // past the click — and the caret always clamps to end-of-line.

@@ -27,7 +27,9 @@ const buildPanelHeight = @import("viewport.zig").buildPanelHeight;
 const cursorWidth = @import("viewport.zig").cursorWidth;
 const displayPath = @import("search.zig").displayPath;
 const filteredCommands = @import("overlay.zig").filteredCommands;
+const widgets_build_panel = @import("widgets/build_panel.zig");
 const filteredFiles = @import("overlay.zig").filteredFiles;
+const overlay_mod = @import("overlay.zig");
 const gutterWidth = @import("viewport.zig").gutterWidth;
 const lineHeight = @import("viewport.zig").lineHeight;
 const updateScrollTween = @import("viewport.zig").updateScrollTween;
@@ -196,21 +198,6 @@ pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
     }
     a.painter.invalidated = true;
     platform.invalidate(.{ .handle = hwnd });
-}
-
-/// Line content for read-only paths : lines longer than `stack` get an
-/// exact-size heap copy instead of the old silent 8KB truncation. `heap`
-/// must be freed by the caller:
-/// var heap: ?[]u8 = null;
-/// defer if (heap) |h| app.allocator.free(h);
-/// On allocation failure the truncated stack slice is returned — read-only
-/// degradation, no data can be lost (unlike the H2 edit paths).
-pub fn lineContentBig(a: *App, line: usize, stack: []u8, heap: *?[]u8) []const u8 {
-    const need = a.workspace.buffer.lineLenNoNewline(line);
-    if (need <= stack.len) return a.workspace.buffer.lineSlice(line, stack);
-    const h = a.allocator.alloc(u8, need) catch return a.workspace.buffer.lineSlice(line, stack);
-    heap.* = h;
-    return a.workspace.buffer.lineSlice(line, h);
 }
 
 /// Opt-in frame dump (FOCUSZ_FRAME_DUMP=<path>): after every presented frame
@@ -457,8 +444,8 @@ pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
         const text_w = viewport.wrapTextWidth(a);
         var lb: [8192]u8 = undefined;
         var lb_heap: ?[]u8 = null;
-        defer if (lb_heap) |h| a.allocator.free(h);
-        const content = lineContentBig(a, lc.line, &lb, &lb_heap);
+        defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
+        const content = a.workspace.buffer.lineContentBig(lc.line, &lb, &lb_heap);
         var seg_starts: [256]usize = undefined;
         const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
         var k: usize = 0;
@@ -669,8 +656,8 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     outer: while (line < a.workspace.buffer.lineCount()) : (line += 1) {
         const start = a.workspace.buffer.lineColToByte(line, 0);
         var content_heap: ?[]u8 = null;
-        defer if (content_heap) |h| a.allocator.free(h);
-        const content = lineContentBig(a, line, &line_buf, &content_heap);
+        defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
+        const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
         const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
 
         var seg: usize = seg_start_index;
@@ -858,8 +845,8 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             const start = a.workspace.buffer.lineColToByte(line, 0);
             const end = a.workspace.buffer.lineColToByte(line, std.math.maxInt(usize));
             var content_heap: ?[]u8 = null;
-            defer if (content_heap) |h| a.allocator.free(h);
-            const content = lineContentBig(a, line, &line_buf, &content_heap);
+            defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
+            const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
 
             // Line number FIRST, in its own gutter zone (focus scopes the two
             // zones with separate scissors: push_scissor(rect) for the editor
@@ -1237,13 +1224,11 @@ pub fn scrollbarOnlyPaint(a: *App) bool {
 }
 
 pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
-    const ph = buildPanelHeight(
-        a,
-    );
-    const py = @as(f32, @floatFromInt(hpx)) - statusBarHeight(
-        a,
-    ) - ph;
-    a.renderer.fillRect(0, py, @as(f32, @floatFromInt(wpx)), ph, a.renderer.overlay_bg_brush);
+    _ = hpx; // geometry comes from build_panel.rect() (single source with the hit test)
+    const rect = widgets_build_panel.rect(a);
+    const ph = rect.h;
+    const py = rect.y;
+    a.renderer.fillRect(rect.x, py, rect.w, ph, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, py, @as(f32, @floatFromInt(wpx)), 1.0 * a.renderer.dpi_scale, a.renderer.gutter_brush);
 
     const lh = lineHeight(
@@ -1329,6 +1314,7 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
 
 /// Draw the command palette (Alt+X) or go-to-line (Ctrl+G) overlay.
 pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
+    _ = hpx; // geometry comes from overlay.box() (single source with the hit test)
     const lh = lineHeight(
         a,
     );
@@ -1336,17 +1322,17 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
         a,
     );
     const scale = a.renderer.dpi_scale;
-    const base_y = @as(f32, @floatFromInt(hpx)) - statusBarHeight(
-        a,
-    ); // above status bar
+    // SINGLE GEOMETRY SOURCE: the hit test (overlay.contains) uses the same
+    // overlay.box() — the two must never drift (architecture review 2026-09-23).
+    const obox = overlay_mod.box(a);
+    const base_y = obox.y + obox.h; // bottom of the overlay stack
 
     // Command list above the input bar.
     if (a.overlay.kind == .commands or a.overlay.kind == .files) {
         if (a.overlay.kind == .commands) {
             var list: [16]commands.Command = undefined;
             const n = filteredCommands(a, &list);
-            const list_h = @as(f32, @floatFromInt(n)) * lh;
-            const list_top = base_y - bar_h - list_h;
+            const list_top = obox.y;
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const y = list_top + @as(f32, @floatFromInt(i)) * lh;
@@ -1370,8 +1356,7 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
         } else {
             var list: [128][]const u8 = undefined;
             const n = filteredFiles(a, &list);
-            const list_h = @as(f32, @floatFromInt(n)) * lh;
-            const list_top = base_y - bar_h - list_h;
+            const list_top = obox.y;
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const y = list_top + @as(f32, @floatFromInt(i)) * lh;
