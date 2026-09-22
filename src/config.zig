@@ -11,7 +11,7 @@
 const std = @import("std");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
-const build = @import("build.zig");
+const build = @import("build_system.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;

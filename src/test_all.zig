@@ -11,7 +11,7 @@ test {
     _ = @import("regex.zig");
     _ = @import("editor.zig");
     _ = @import("file_io.zig");
-    _ = @import("build.zig");
+    _ = @import("build_system.zig");
     _ = @import("config.zig");
     _ = @import("input/event.zig");
     _ = @import("input/windows.zig");

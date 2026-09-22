@@ -6,7 +6,7 @@ const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const palette = @import("palette.zig");
-const build = @import("build.zig");
+const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
@@ -423,7 +423,7 @@ pub fn dirOfPath(path: []const u8, wbuf: *[1024]u16) usize {
 
 /// Does the directory contain a project marker?
 pub fn hasProjectMarker(wbuf: *[1024]u16, len: usize) bool {
-    const markers = [_][]const u8{ ".git", "build.zig", "build.zig.zon", "focus-config", ".focus-config", "package.json", ".svn", "Makefile", "CMakeLists.txt" };
+    const markers = [_][]const u8{ ".git", "build_system.zig", "build.zig.zon", "focus-config", ".focus-config", "package.json", ".svn", "Makefile", "CMakeLists.txt" };
     var probe: [1024 + 32]u16 = @splat(0);
     @memcpy(probe[0..len], wbuf[0..len]);
     for (markers) |mk| {
