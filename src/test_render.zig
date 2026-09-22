@@ -735,6 +735,116 @@ test "confirm dialog colors follow the loaded theme" {
     try std.testing.expect(themed_px * 10 >= total); // >=90% of the button core
 }
 
+test "confirm dialog button text is vertically centered" {
+    // User report: 弹框按钮文字没有居中，沉在按钮底部. drawText's y contract
+    // is the LINE-CELL top (the D2D path centers the glyph line box inside
+    // the cell itself); the dialog used to center the raw font height instead,
+    // double-offsetting the text down by (dw_line_h - font_px)/2. The button
+    // text's ink band must sit symmetric inside the button.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    const cache_alloc = std.heap.page_allocator;
+    app_local.allocator = cache_alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes.deinit(alloc);
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(alloc);
+    }
+    try app_local.workspace.file_paths.append(alloc, null);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer {
+        app_local.workspace.file_paths.clearRetainingCapacity();
+        app_local.workspace.file_paths.deinit(alloc);
+        app_local.workspace.file_mtimes.clearRetainingCapacity();
+        app_local.workspace.file_mtimes.deinit(alloc);
+        app_local.workspace.had_crlf.clearRetainingCapacity();
+        app_local.workspace.had_crlf.deinit(alloc);
+    }
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    app_local.window.client_w = 640;
+    app_local.window.client_h = 480;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    editor.dirty = true;
+    @import("widgets/dialog.zig").requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    const lay = @import("paint.zig").confirmDialogLayout(a).?;
+    const btn = lay.buttons[1]; // "Don't Save": light text on the red tone
+    const bw: usize = @intCast(a.renderer.backSize().w);
+
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc); // strip-warm, see the hover test
+    const px = try a.renderer.readbackPixels(alloc);
+    defer alloc.free(px);
+
+    // Text ink inside the button: bright greyish pixels (the BFC9DB label)
+    // against the 772222 destructive fill. "Don't Save" has no descenders, so
+    // the ink band is the visible glyph box - centering it in the button is
+    // the user-visible contract.
+    const x0: usize = @intFromFloat(btn.x + 2);
+    const x1: usize = @intFromFloat(btn.x + btn.w - 2);
+    const by0: usize = @intFromFloat(btn.y);
+    const by1: usize = @intFromFloat(btn.y + btn.h);
+    var ink_top: usize = 99999;
+    var ink_bottom: usize = 0;
+    var yy = by0;
+    while (yy < by1) : (yy += 1) {
+        var xx = x0;
+        while (xx < x1) : (xx += 1) {
+            const v = px[yy * bw + xx];
+            const rr = (v >> 16) & 0xFF;
+            const gg = (v >> 8) & 0xFF;
+            const bb = v & 0xFF;
+            const greyish = @abs(@as(i32, @intCast(rr)) - @as(i32, @intCast(gg))) < 40 and
+                @abs(@as(i32, @intCast(gg)) - @as(i32, @intCast(bb))) < 40;
+            if (greyish and rr > 150) {
+                ink_top = @min(ink_top, yy);
+                ink_bottom = @max(ink_bottom, yy);
+                break;
+            }
+        }
+    }
+    try std.testing.expect(ink_bottom > 0); // ink found at all
+    const top_gap = ink_top - by0;
+    const bottom_gap = by1 - 1 - ink_bottom;
+    if (@abs(@as(i32, @intCast(top_gap)) - @as(i32, @intCast(bottom_gap))) > 2) {
+        std.debug.print("button text not centered: ink y{d}-{d} in button y{d}-{d} (top gap {d}, bottom gap {d})\n", .{ ink_top, ink_bottom, by0, by1, top_gap, bottom_gap });
+    }
+    try std.testing.expect(@abs(@as(i32, @intCast(top_gap)) - @as(i32, @intCast(bottom_gap))) <= 2);
+}
+
 test "d2d windowed swapchain present path works" {
     // The completion criterion for the D2D backend: presentation through a
     // flip-model swapchain (CopyResource canvas -> back buffer, then

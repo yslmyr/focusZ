@@ -1,5 +1,24 @@
 # focusZ (Zig + GDI+)
 
+## 弹框按钮文字沉底 → 行单元居中（用户报告，2026-09-22）
+
+**现象**：弹框按钮文字没有垂直居中，沉在按钮底部。头部条与消息行同病（同一段
+居中算术）。
+
+**真因**：`drawText` 的 y 契约是**行单元顶**——D2D 路径内部还会加
+`(line_height - dw_line_h)/2` 把字形行盒居中进单元（`render.zig drawChunk`，
+为了让基线落进编辑器行网格）。弹框却按"y = 字形顶"用 `(h - font_px)/2` 计算，
+两组偏移叠加，文字整体下沉 `(dw_line_h - font_px)/2`——96dpi 实测墨迹带
+top gap 14px / bottom gap 7px（沉 7px），200% DPI 下加倍。
+
+**修法**：头部、消息、按钮三处统一改为**行单元居中**——
+`(h - r.line_height) / 2`：把整个行单元放进盒子里居中，字形行盒由渲染器居中
+进单元，视觉墨迹即对称。像素断言：按钮墨迹带上下留空差 ≤±2px。
+
+**红/绿**：`test_render` `confirm dialog button text is vertically centered`
+（真实 paint，按钮内亮灰墨迹带 vs 按钮矩形：修前 14/7 红，修后对称绿）。
+`test-render` 104/104、`test` 全绿，exe 已同步。
+
 ## 弹框配色跟随主题：shadow_dark / background3/4 / ui_* 全链接入槽（用户报告，2026-09-22）
 
 **现象**：弹框（阴影颜色）应配主题。排查确认：确认框的**每一个颜色**在换主题后都

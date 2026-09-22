@@ -1522,7 +1522,6 @@ fn drawConfirmDialog(a: *App) void {
     const scale: f32 = @max(1.0, r.dpi_scale);
     const margin: f32 = @floor(12.0 * scale);
     const radius = @floor(r.measureText("0") / 2.0); // focus: rounding_radius = char_size / 2
-    const font_h: f32 = @max(1.0, r.font_px);
     const header: []const u8 = switch (dialog_mod.activeDialog(a)) {
         .quit => dialog_mod.QuitDialog.question(),
         .close => dialog_mod.CloseDialog.question(),
@@ -1552,9 +1551,14 @@ fn drawConfirmDialog(a: *App) void {
     // fillRect squared off the box's rounded top corners.
     r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.header_h, radius, r.dialog_header_brush);
     r.fillRect(lay.box.x, lay.box.y + lay.header_h - radius, lay.box.w, radius, r.dialog_header_brush);
-    r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - font_h) / 2.0, r.ui_default_brush);
+    // drawText's y contract is the LINE-CELL top (the renderer centers the
+    // glyph line box inside the cell itself), so centering the CELL — not the
+    // raw font height — is what centers the visible text. Centering font_px
+    // here double-offset and sank the text toward the button's bottom edge
+    // (user report: 弹框按钮文字沉在按钮底部).
+    r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - r.line_height) / 2.0, r.ui_default_brush);
     r.fillRect(lay.box.x, lay.box.y + lay.header_h - scale, lay.box.w, scale, r.back_brush);
-    r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - font_h) / 2.0, r.ui_default_brush);
+    r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - r.line_height) / 2.0, r.ui_default_brush);
 
     const buttons = dialog_mod.activeButtons(a) orelse return;
     for (buttons[0..lay.count], 0..) |b, i| {
@@ -1577,6 +1581,6 @@ fn drawConfirmDialog(a: *App) void {
             // brighten with a light wash on top of the tone instead.
             r.fillRoundRectArgb(rect.x, rect.y, rect.w, rect.h, radius, 0x26FFFFFF);
         }
-        r.drawText(b.label, rect.x + margin, rect.y + (rect.h - font_h) / 2.0, text_brush);
+        r.drawText(b.label, rect.x + margin, rect.y + (rect.h - r.line_height) / 2.0, text_brush);
     }
 }
