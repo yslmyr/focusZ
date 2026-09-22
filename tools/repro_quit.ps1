@@ -7,7 +7,8 @@
 #   .\tools\repro_quit.ps1            # full flow: close->confirm->Y
 #   .\tools\repro_quit.ps1 -Key altf4 # drive Alt+F4 instead of WM_CLOSE
 param(
-  [ValidateSet('close','altf4')][string]$Key = 'close'
+  [ValidateSet('close','altf4')][string]$Key = 'close',
+  [switch]$NewFile
 )
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing
@@ -58,6 +59,13 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if ($script:hw -eq [IntPtr]::Zero) { Write-Output 'FAIL no window'; exit 1 }
 Start-Sleep -Milliseconds 1200
+
+# Optional: open a SECOND buffer through the create_new_file action (Ctrl+N)
+# first - the user's report (2026-09-22) ran through that path.
+if ($NewFile) {
+  [void][Drv]::PostTestKey($script:hw, 0x4E, 1)
+  Start-Sleep -Milliseconds 400
+}
 
 # dirty the untitled buffer: type "hello"
 foreach ($c in "hello".ToCharArray()) { [void][Drv]::PostChar($script:hw, [int]$c) }

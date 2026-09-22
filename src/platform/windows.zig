@@ -280,10 +280,25 @@ pub fn queryFrequency() u64 {
     return @intCast(li.QuadPart);
 }
 
+/// OpenClipboard with a bounded retry. Sole ownership is momentary and racy:
+/// any clipboard manager, another editor window, or a process being torn down
+/// can hold it for a few ms, and the old single-shot call dropped the copy on
+/// the floor (a Ctrl+C that silently copies nothing; the same race made the
+/// paste round-trip test flap when a just-killed instance was still the
+/// clipboard owner). ~40ms worst case, only while contended.
+fn openClipboard(owner: Handle) bool {
+    var attempt: usize = 0;
+    while (attempt < 5) : (attempt += 1) {
+        if (w.OpenClipboard(owner) != 0) return true;
+        sleepMs(10);
+    }
+    return false;
+}
+
 /// CF_UNICODETEXT write. The UTF-8 -> UTF-16 conversion stays with the callers
 /// (it is a text utility, not a platform service).
 pub fn clipboardWrite(owner: Handle, utf16: []const u16) void {
-    if (w.OpenClipboard(owner) == 0) return;
+    if (!openClipboard(owner)) return;
     defer _ = w.CloseClipboard();
     _ = w.EmptyClipboard();
     const bytes = w.GlobalAlloc(w.GMEM_MOVEABLE, (utf16.len + 1) * 2);
@@ -302,7 +317,7 @@ pub fn clipboardWrite(owner: Handle, utf16: []const u16) void {
 
 /// CF_UNICODETEXT read: raw UTF-16 units (caller converts and frees).
 pub fn clipboardReadUtf16(alloc: std.mem.Allocator, owner: Handle) ?[]u16 {
-    if (w.OpenClipboard(owner) == 0) return null;
+    if (!openClipboard(owner)) return null;
     defer _ = w.CloseClipboard();
     const handle = w.GetClipboardData(w.CF_UNICODETEXT);
     if (handle == null) return null;
