@@ -1520,7 +1520,7 @@ fn drawConfirmDialog(a: *App) void {
     const r = &a.renderer;
     const scale: f32 = @max(1.0, r.dpi_scale);
     const margin: f32 = @floor(12.0 * scale);
-    const radius = 6.0 * scale;
+    const radius = @floor(r.measureText("0") / 2.0); // focus: rounding_radius = char_size / 2
     const font_h: f32 = @max(1.0, r.font_px);
     const header: []const u8 = switch (dialog_mod.activeDialog(a)) {
         .quit => dialog_mod.QuitDialog.question(),
@@ -1537,7 +1537,7 @@ fn drawConfirmDialog(a: *App) void {
     // rounded rect in shadow_dark; no blur primitive in GDI+/D2D, so 8
     // stacked low-alpha layers approximate the softness - densest at the
     // box edge, fading outward).
-    const shadow_size = font_h * 1.6; // focus: char_x_advance * 2, widened for the grey editor
+    const shadow_size = r.measureText("0") * 2.0; // focus: char_x_advance * 2
     const layers: usize = 8;
     const step = shadow_size / @as(f32, @floatFromInt(layers));
     var li: usize = 1;
@@ -1545,12 +1545,12 @@ fn drawConfirmDialog(a: *App) void {
         const e = @as(f32, @floatFromInt(li)) * step;
         r.fillRoundRect(lay.box.x - e, lay.box.y - e, lay.box.w + 2.0 * e, lay.box.h + 2.0 * e, radius + e, r.dialog_shadow_brush);
     }
-    // Crisp contour: a border-colored round rect behind the fill leaves a
-    // 1px ring around the box edge.
-    r.fillRoundRect(lay.box.x - scale, lay.box.y - scale, lay.box.w + 2.0 * scale, lay.box.h + 2.0 * scale, radius + scale, r.dialog_border_brush);
     r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.box.h, radius, r.dialog_bg_brush);
-    // Header strip (square bottom edge against the divider).
-    r.fillRect(lay.box.x, lay.box.y, lay.box.w, lay.header_h, r.dialog_header_brush);
+    // Header strip: ROUND top corners, square bottom (focus
+    // draw_rounded_rect_with_corners tl/tr=.in, bl/br=.none). A plain
+    // fillRect squared off the box's rounded top corners.
+    r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.header_h, radius, r.dialog_header_brush);
+    r.fillRect(lay.box.x, lay.box.y + lay.header_h - radius, lay.box.w, radius, r.dialog_header_brush);
     r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - font_h) / 2.0, r.ui_default_brush);
     r.fillRect(lay.box.x, lay.box.y + lay.header_h - scale, lay.box.w, scale, r.back_brush);
     r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - font_h) / 2.0, r.ui_default_brush);

@@ -38,13 +38,9 @@ pub const Theme = struct {
     dialog_bg: u32 = 0xFF242424,
     dialog_header: u32 = 0xFF2E2E2E,
     // One layer of the dialog's soft shadow: focus's shadow_dark 0E161C7F
-    // approximated with 8 stacked layers, each ~12% alpha (1-(1-0.122)^8
-    // = 0.64 accumulated at the box edge - a bit denser than focus's 50%
-    // because the port's grey editor swallows contrast).
-    dialog_shadow: u32 = 0x1F_0E_16_1C,
-    // Crisp 1px contour around the dialog box (ui_neutral at 25%): the soft
-    // shadow alone gets swallowed on the grey editor.
-    dialog_border: u32 = 0x40_4C_4C_4C,
+    // (50% AT the box edge, fading to 0 over a 2-char extent) approximated
+    // with 8 stacked layers, each ~8.3% alpha (1-(1-0.083)^8 = 0.5).
+    dialog_shadow: u32 = 0x15_0E_16_1C,
     ui_default: u32 = 0xFFBFC9DB,
     ui_warning: u32 = 0xFFF8AD34,
     ui_error: u32 = 0xFF772222,
