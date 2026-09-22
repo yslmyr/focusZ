@@ -1,5 +1,41 @@
 # focusZ (Zig + GDI+)
 
+## 弹框配色跟随主题：shadow_dark / background3/4 / ui_* 全链接入槽（用户报告，2026-09-22）
+
+**现象**：弹框（阴影颜色）应配主题。排查确认：确认框的**每一个颜色**在换主题后都
+纹丝不动——不止阴影，盒底、头部条、三个按钮的色调全部保持内置默认。
+
+**对照 focus**：`draw.jai draw_generic_confirm_dialog` 的用色**全部走主题槽**——
+盒子 `BACKGROUND_3`、头部条 `BACKGROUND_4`（1px 分隔线 BACKGROUND_1）、阴影
+`SHADOW_DARK`、按钮/文字 `UI_*`；`config_parser.jai` 把 `background3/4`、
+`shadow_dark`、`ui_default/ui_warning/ui_error/ui_neutral` 都列为主题键，默认值在
+`config/default.focus-config`（RRGGBBAA：shadow_dark 0E161C7F、background3
+1A2831FF、background4 21333FFF）。主题换，弹框全跟。
+
+**真因**：`theme.zig applyKey` 只认编辑器侧的键——`shadow_dark`、`background3/4`、
+`ui_*` 全部被丢弃。用户的 solarized-dark 主题里 `ui_error: FC32FFFF`（品红）、
+`ui_warning: CB4B16FF`、`ui_neutral: 073642FF` 全部无效，弹框永远是内置的暗红/橙/灰。
+
+**修法**（theme.zig）：
+1. `applyKey` 增 7 键：`background3→dialog_bg`、`background4→dialog_header`、
+   `ui_default/ui_warning/ui_error/ui_neutral` 直取（parseRgba 已做 RRGGBBAA→ARGB）。
+2. `shadow_dark` 特殊处理：主题携带的是 focus 语义的**贴边 alpha**（0x7F=50%），
+   而移植层阴影是 8 层叠加，槽里存**单层 alpha**——`shadowLayerAlpha` 按
+   `1-(1-a)^8 == edge` 换算（0x7F → 0x15），RGB 直取。
+3. 内置默认值对齐 focus 原值：dialog_bg 242424→**1A2831**（BACKGROUND_3）、
+   dialog_header 2E2E2E→**21333F**（BACKGROUND_4）。主题未覆盖的键保持这些默认
+   ——与 focus 对缺键的行为一致。
+
+**红/绿**：`theme.zig` `dialog colors follow the theme`（七键样例 → 七槽断言 +
+shadow 分层换算 0x150E161C）；`test_render` `confirm dialog colors follow the
+loaded theme`（solarized 样例主题 → makeResources → 武装弹框 → 真实 paint，
+Don't Save 按钮核心 ≥90% 像素为主题 ui_error FC32FF 品红——锁 parse→槽→刷子→
+绘制全链）。`test-render` 103/103、`test` 全绿，exe 已同步。
+
+**测试基建注**：`readbackPixels` 返回 **u32 切片**（ARGB 序，与 Theme 同序），
+按字节下标访问会 4 倍越界；主题验证用渲染测试而非实机帧转储——本机近期
+FOCUSZ_FRAME_DUMP 连 gdip 钉住也出黑帧（疑似锁屏态）。
+
 ## 确认框按钮无 hover 响应（用户报告，2026-09-22）
 
 **现象**：确认对话框的按钮不响应鼠标悬停——移上去没有任何视觉反馈。

@@ -622,6 +622,119 @@ test "confirm dialog hover lifts the hovered button" {
     try std.testing.expectEqual(@as(usize, 0), diff_out); // nothing else moves
 }
 
+test "confirm dialog colors follow the loaded theme" {
+    // End-to-end for 弹框阴影颜色配有匹配主题: parse a solarized-style theme
+    // (shadow_dark/ui_* set), makeResources with it, arm the quit dialog and
+    // paint - the destructive button must render in the THEME's ui_error
+    // (magenta FC32FF), not the built-in default (772222). Drives the whole
+    // chain: parse -> Theme slots -> brushes -> paint.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    const cache_alloc = std.heap.page_allocator;
+    app_local.allocator = cache_alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes.deinit(alloc);
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(alloc);
+    }
+    try app_local.workspace.file_paths.append(alloc, null);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer {
+        app_local.workspace.file_paths.clearRetainingCapacity();
+        app_local.workspace.file_paths.deinit(alloc);
+        app_local.workspace.file_mtimes.clearRetainingCapacity();
+        app_local.workspace.file_mtimes.deinit(alloc);
+        app_local.workspace.had_crlf.clearRetainingCapacity();
+        app_local.workspace.had_crlf.deinit(alloc);
+    }
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    app_local.window.client_w = 640;
+    app_local.window.client_h = 480;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+
+    const themed = theme.parse(
+        \\[25]
+        \\[colors]
+        \\background0:                            002B36FF
+        \\background3:                            073642FF
+        \\background4:                            0A4250FF
+        \\shadow_dark:                            0E161C7F
+        \\ui_default:                             93A1A1FF
+        \\ui_warning:                             CB4B16FF
+        \\ui_error:                               FC32FFFF
+        \\ui_neutral:                             073642FF
+        \\
+    ).?;
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), themed);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    editor.dirty = true;
+    @import("widgets/dialog.zig").requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    const lay = @import("paint.zig").confirmDialogLayout(a).?;
+    const btn = lay.buttons[1]; // "Don't Save" -> themed ui_error FC32FF
+    const bw: usize = @intCast(a.renderer.backSize().w);
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc); // strip-warm, see the hover test
+    const px = try a.renderer.readbackPixels(alloc);
+    defer alloc.free(px);
+
+    // Count pixels inside the button that match the THEME's ui_error
+    // (FC32FF -> BGRA bytes B=FF G=32 R=FC) with a small AA tolerance.
+    const x0: i32 = @intFromFloat(btn.x + 2);
+    const x1: i32 = @intFromFloat(btn.x + btn.w - 2);
+    const y0: i32 = @intFromFloat(btn.y + 2);
+    const y1: i32 = @intFromFloat(btn.y + btn.h - 2);
+    var themed_px: usize = 0;
+    var total: usize = 0;
+    var yy = y0;
+    while (yy < y1) : (yy += 1) {
+        var xx = x0;
+        while (xx < x1) : (xx += 1) {
+            total += 1;
+            const v = px[@as(usize, @intCast(yy)) * bw + @as(usize, @intCast(xx))];
+            const rr = (v >> 16) & 0xFF; // readback u32 is ARGB like the theme
+            const gg = (v >> 8) & 0xFF;
+            const bb = v & 0xFF;
+            if (rr > 230 and gg > 30 and gg < 80 and bb > 230) themed_px += 1;
+        }
+    }
+    if (themed_px * 10 < total) {
+        std.debug.print("themed dialog: ui_error px {d}/{d} in button rect\n", .{ themed_px, total });
+    }
+    try std.testing.expect(themed_px * 10 >= total); // >=90% of the button core
+}
+
 test "d2d windowed swapchain present path works" {
     // The completion criterion for the D2D backend: presentation through a
     // flip-model swapchain (CopyResource canvas -> back buffer, then

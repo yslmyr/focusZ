@@ -31,15 +31,16 @@ pub const Theme = struct {
     search: u32 = 0x66B48EAD,
     overlay_bg: u32 = 0xFF1E1E1E,
     // Self-drawn confirm dialog (focus draw.jai draw_generic_confirm_dialog):
-    // box + header strip borrow the editor's grey ladder; the button tones are
-    // focus's defaults verbatim (config/default.focus-config, RRGGBBAA ->
-    // AARRGGBB): ui_warning F8AD34FF, ui_error 772222FF, ui_neutral 4C4C4CFF,
-    // ui_default (button text) BFC9DBFF.
-    dialog_bg: u32 = 0xFF242424,
-    dialog_header: u32 = 0xFF2E2E2E,
+    // box = BACKGROUND_3, header strip = BACKGROUND_4, button tones = the
+    // ui_* slots — all theme-configurable (focus config_parser: background3/
+    // background4/shadow_dark/ui_default/ui_warning/ui_error/ui_neutral).
+    // Defaults are focus's default.focus-config values (RRGGBBAA -> AARRGGBB).
+    dialog_bg: u32 = 0xFF1A2831, // BACKGROUND_3 1A2831FF
+    dialog_header: u32 = 0xFF21333F, // BACKGROUND_4 21333FFF
     // One layer of the dialog's soft shadow: focus's shadow_dark 0E161C7F
     // (50% AT the box edge, fading to 0 over a 2-char extent) approximated
-    // with 8 stacked layers, each ~8.3% alpha (1-(1-0.083)^8 = 0.5).
+    // with 8 stacked layers, each ~8.3% alpha (1-(1-0.083)^8 = 0.5). Theme
+    // files carry focus's edge alpha; applyKey converts per-layer.
     dialog_shadow: u32 = 0x15_0E_16_1C,
     ui_default: u32 = 0xFFBFC9DB,
     ui_warning: u32 = 0xFFF8AD34,
@@ -161,9 +162,36 @@ fn applyKey(theme: *Theme, key: []const u8, argb: u32) void {
         theme.scrollbar_hover = argb;
     } else if (std.mem.eql(u8, key, "scrollbar_background")) {
         theme.scrollbar_track = argb;
+    } else if (std.mem.eql(u8, key, "background3")) {
+        theme.dialog_bg = argb; // focus draws the dialog BOX with BACKGROUND_3
+    } else if (std.mem.eql(u8, key, "background4")) {
+        theme.dialog_header = argb; // ...and the header strip with BACKGROUND_4
+    } else if (std.mem.eql(u8, key, "shadow_dark")) {
+        // focus's shadow color carries the EDGE alpha at the box rim; the
+        // port stacks 8 layers, so store the per-layer alpha that reproduces
+        // it: 1-(1-a_layer)^8 == edge.
+        const edge: u8 = @intCast(argb >> 24);
+        theme.dialog_shadow = (@as(u32, shadowLayerAlpha(edge)) << 24) | (argb & 0x00FFFFFF);
+    } else if (std.mem.eql(u8, key, "ui_default")) {
+        theme.ui_default = argb;
+    } else if (std.mem.eql(u8, key, "ui_warning")) {
+        theme.ui_warning = argb;
+    } else if (std.mem.eql(u8, key, "ui_error")) {
+        theme.ui_error = argb;
+    } else if (std.mem.eql(u8, key, "ui_neutral")) {
+        theme.ui_neutral = argb;
     } else if (std.mem.eql(u8, key, "indent_guide")) {
         theme.indent_guide = argb;
     }
+}
+
+/// The per-layer alpha of the 8-layer shadow approximation that composites
+/// to `edge` at the box rim: 1-(1-a)^8 == edge/255 (focus draws ONE rect
+/// with that edge alpha and a shader softness; the port has no blur).
+fn shadowLayerAlpha(edge: u8) u8 {
+    const a: f64 = @as(f64, @floatFromInt(edge)) / 255.0;
+    const layer = 1.0 - std.math.pow(f64, 1.0 - a, 1.0 / 8.0);
+    return @intFromFloat(@round(layer * 255.0));
 }
 
 test "parse rgba order" {
@@ -187,6 +215,41 @@ test "parse theme file" {
     try std.testing.expectEqual(@as(u32, 0xFFECEFF4), theme.text);
     try std.testing.expectEqual(@as(u32, 0xFF81A1C1), theme.keyword);
     try std.testing.expectEqual(@as(u32, 0xFFEBCB8B), theme.comment);
+}
+
+test "dialog colors follow the theme" {
+    // focus config_parser maps shadow_dark / background3 / background4 /
+    // ui_default / ui_warning / ui_error / ui_neutral as theme slots and the
+    // confirm dialog draws every color through them (draw.jai
+    // draw_generic_confirm_dialog: box=BACKGROUND_3, header=BACKGROUND_4,
+    // shadow=SHADOW_DARK, buttons/text=ui_*). The port must accept the same
+    // keys or a themed editor keeps the built-in dialog palette (user report:
+    // 弹框阴影颜色配有匹配主题).
+    const sample =
+        \\[25]
+        \\[colors]
+        \\background3:                            1A2831FF
+        \\background4:                            21333FFF
+        \\shadow_dark:                            0E161C7F
+        \\ui_default:                             D8DEE9FF
+        \\ui_warning:                             CB4B16FF
+        \\ui_error:                               DC322FFF
+        \\ui_neutral:                             073642FF
+        \\
+    ;
+    const theme = parse(sample).?;
+    // Box/header take the focus slots' ARGB verbatim.
+    try std.testing.expectEqual(@as(u32, 0xFF1A2831), theme.dialog_bg);
+    try std.testing.expectEqual(@as(u32, 0xFF21333F), theme.dialog_header);
+    // Button tones / text color follow the theme.
+    try std.testing.expectEqual(@as(u32, 0xFFD8DEE9), theme.ui_default);
+    try std.testing.expectEqual(@as(u32, 0xFFCB4B16), theme.ui_warning);
+    try std.testing.expectEqual(@as(u32, 0xFFDC322F), theme.ui_error);
+    try std.testing.expectEqual(@as(u32, 0xFF073642), theme.ui_neutral);
+    // The shadow layer stores focus's EDGE alpha split across the 8 stacked
+    // approximation layers: 1-(1-a)^8 must reproduce focus's 0x7F edge, so
+    // a = 1-(1-127/255)^(1/8) ~= 0x15. RGB passes through.
+    try std.testing.expectEqual(@as(u32, 0x150E161C), theme.dialog_shadow);
 }
 
 test "token type keys map to their focus colors" {
