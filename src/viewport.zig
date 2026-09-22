@@ -550,11 +550,14 @@ pub fn ensureWrapTable(a: *App) usize {
     const text_w = wrapTextWidth(a);
     var total: usize = 0;
     var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
     var line: usize = 0;
     while (line < lines) : (line += 1) {
         a.layout.wrap_first_row[line] = total;
+        // Per-line heap scope: one lb_heap across the loop leaked every
+        // >8KB line's allocation except the last (architecture review
+        // 2026-09-23, P1 折行表长行泄漏).
+        var lb_heap: ?[]u8 = null;
+        defer if (lb_heap) |h| a.allocator.free(h);
         const content = wrapLineContent(a, line, &lb, &lb_heap);
         var starts: [256]usize = undefined;
         total += wrapSegments(a, content, text_w, &starts);

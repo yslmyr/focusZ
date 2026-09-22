@@ -365,17 +365,9 @@ pub fn convertToUtf8(allocator: Allocator, raw: []const u8) FileError!?[]u8 {
         // U+FFFD instead of passing raw bad bytes into the buffer .
         return sanitizeToUtf8(allocator, raw) catch error.OutOfMemory;
     }
-    const out = allocator.alloc(u8, @as(usize, @intCast(wlen)) * 3 + 1) catch return error.OutOfMemory;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < wlen) : (i += 1) {
-        n += encodeOrFffd(wbuf[i], out[n..]);
-    }
-    if (allocator.realloc(out, n)) |shrunk| {
-        return shrunk[0..n];
-    } else |_| {
-        return out[0..n];
-    }
+    // Shared decoder: also merges surrogate pairs the ACP decoder can emit
+    // for astral characters (architecture review 2026-09-23, file_io #2).
+    return utf16ToUtf8Alloc(allocator, wbuf[0..@as(usize, @intCast(wlen))]) catch error.OutOfMemory;
 }
 
 /// Replace every invalid UTF-8 sequence with U+FFFD (one per bad byte),

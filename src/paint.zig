@@ -665,16 +665,20 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
                 ), lh, a.renderer.current_line_brush);
             }
 
-            // selections (clipped to segment)
+            // selections (clipped to segment). s/e are offsets WITHIN the
+            // line, so the segment's byte span is [start+s, start+e) — the
+            // old clip to [start, start+(e-s)) measured every segment after
+            // the first from the line start and dropped its selections
+            // (architecture review 2026-09-23, P1 折行选区裁剪).
             for (all_cursors[0..cursor_n]) |cp| {
                 if (cp.anchor == cp.cursor) continue;
                 const cs = @min(cp.anchor, cp.cursor);
                 const ce = @max(cp.anchor, cp.cursor);
-                const rs = @max(cs, start);
-                const re = @min(ce, start + (e - s));
+                const rs = @max(cs, start + s);
+                const re = @min(ce, start + e);
                 if (re <= rs) continue;
-                const col0 = rs - start;
-                const col1 = re - start;
+                const col0 = rs - (start + s);
+                const col1 = re - (start + s);
                 const x0 = textOriginX(
                     a,
                 ) + measurePrefix(a, content[s .. s + col0], col0);

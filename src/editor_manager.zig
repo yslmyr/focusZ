@@ -204,55 +204,13 @@ pub const fileSize = platform.fileSize;
 pub const fileMtime = platform.fileMtime;
 
 pub fn asyncLoadThread(a: *App) void {
-    const content = loadFileRawPageAlloc(&a.loader.path);
+    // page_allocator keeps the big-file load out of the tracked allocator;
+    // file_io.loadFile restores BOM/UTF-16/ACP detection the duplicated
+    // raw reader skipped (async loads of UTF-16/GBK files used to be mojibake).
+    const content = file_io.loadFile(std.heap.page_allocator, &a.loader.path) catch null;
     a.loader.content = content;
     a.loader.done.store(true, .release);
     _ = platform.postMessage(a.window.hwnd, WM_APP_LOAD_DONE, 0, 0);
-}
-
-pub fn loadFileRawPageAlloc(path_w: [*:0]const u16) ?[]u8 {
-    const alloc = std.heap.page_allocator;
-    const handle = platform.createFileW(
-        path_w,
-        w.GENERIC_READ,
-        w.FILE_SHARE_READ,
-        null,
-        w.OPEN_EXISTING,
-        w.FILE_ATTRIBUTE_NORMAL,
-        null,
-    );
-    if (handle == w.INVALID_HANDLE_VALUE) return null;
-    defer _ = platform.closeHandle(handle);
-
-    var size: w.LARGE_INTEGER = undefined;
-    if (platform.getFileSizeEx(handle, &size) == 0) return null;
-    const len: usize = @intCast(size.QuadPart);
-
-    const buf = alloc.alloc(u8, len + 1) catch return null;
-    var read_total: usize = 0;
-    while (read_total < len) {
-        var n: u32 = 0;
-        const chunk: u32 = @intCast(@min(len - read_total, std.math.maxInt(u32)));
-        if (platform.readFile(handle, buf.ptr + read_total, chunk, &n, null) == 0) {
-            alloc.free(buf);
-            return null;
-        }
-        if (n == 0) break;
-        read_total += n;
-    }
-    buf[read_total] = 0;
-    if (alloc.realloc(buf, read_total)) |s| {
-        return s;
-    } else |_| {
-        // Keep allocation length == slice length for the caller's free .
-        const exact = alloc.alloc(u8, read_total) catch {
-            alloc.free(buf);
-            return null;
-        };
-        @memcpy(exact, buf[0..read_total]);
-        alloc.free(buf);
-        return exact;
-    }
 }
 
 /// Returns false when a load is already in flight (a second concurrent
@@ -446,6 +404,11 @@ pub fn activateBuffer(a: *App, idx: usize) void {
     highlight.active_lang = if (a.workspace.file_paths.items[idx]) |fp| langs_data.detect(fp) else null;
     a.workspace.buffer = a.workspace.buffers.items[idx];
     a.workspace.editor = a.workspace.editors.items[idx];
+    // The wrap row table is content-keyed on the ACTIVE buffer's edit serial:
+    // a different document with the same line count and width would hit the
+    // stale key and reuse the previous document's visual rows (architecture
+    // review 2026-09-23, P1 折行缓存缺少文档身份).
+    a.layout.wrap_key = 0;
     // the active pane now shows this buffer; its scroll rides on the editor
     if (a.layout.panes.items.len > 0) a.layout.panes.items[a.layout.active_pane].editor_idx = idx;
     a.overlay.kind = .none;
