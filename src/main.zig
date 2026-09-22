@@ -952,6 +952,10 @@ test "plain characters typed in an overlay reach its field" {
     a.input.collect(@import("c.zig").w.WM_CHAR, 0x06, 0);
     drainInputFrame(a);
     try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
+    // Opening the overlay must itself schedule the paint (2026-09-22: the
+    // quit confirm armed by WM_CLOSE painted nothing on an idle window and
+    // the app looked unquittable - openOverlay is where the frame goes dirty).
+    try std.testing.expect(a.painter.invalidated);
 
     // Frame 2: type "ok.@6" the way a real keyboard does - a KEYDOWN then its
     // WM_CHAR per character. The '.' keydown carries an OEM vk (0xBE) whose

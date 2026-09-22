@@ -250,6 +250,13 @@ pub fn openOverlay(a: *App, kind: OverlayKind) void {
     a.overlay.replace_len = 0;
     a.overlay.mouse_press = null;
     a.window.last_input_tick = platform.nowTicks();
+    // Opening an overlay is a visible change, and nothing else repaints an
+    // idle window (no caret timer; the disk poll only paints on a state
+    // flip). Without this the quit confirm armed by the X button never
+    // reached the screen and the app looked unquittable - "无法退出程序，
+    // 确认消息弹出很慢" (2026-09-22). Same for the find bar before its
+    // first typed character.
+    invalidate(a, a.window.hwnd);
 }
 
 pub fn closeOverlay(a: *App) void {
