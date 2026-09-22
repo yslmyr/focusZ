@@ -129,8 +129,10 @@ pub fn maxScrollPx(a: *App) f32 {
     const rows: f32 = @floatFromInt(visibleRows(
         a,
     ));
-    const lines: f32 = @floatFromInt(a.workspace.buffer.lineCount());
-    return @max(0.0, lines - rows) * lineHeight(
+    // wrap: rows are VISUAL rows (a logical line spans several), so both the
+    // content height and the max scroll count visual rows.
+    const total: f32 = @floatFromInt(totalVisualRows(a));
+    return @max(0.0, total - rows) * lineHeight(
         a,
     );
 }
@@ -190,12 +192,11 @@ pub fn startScrollTween(a: *App, target_px: f32) void {
 /// app.workspace.editor.viewport.scroll_line is derived from the applied px each frame, so logic never
 /// sees a stale row.
 pub fn scrollToLineTarget(a: *App, target_line: usize) void {
-    const rows = visibleRows(
-        a,
-    );
-    const max_scroll = a.workspace.buffer.lineCount() -| rows;
-    const target = @min(target_line, max_scroll);
-    startScrollTween(a, @as(f32, @floatFromInt(target)) * lineHeight(
+    // With wrap on the caller passes an ABSOLUTE VISUAL ROW (the scroll
+    // position is a row, not a logical line); startScrollTween clamps it
+    // against the wrap-aware maxScrollPx.
+    _ = visibleRows(a);
+    startScrollTween(a, @as(f32, @floatFromInt(target_line)) * lineHeight(
         a,
     ));
 }
@@ -515,6 +516,99 @@ pub fn wrapTextWidth(a: *App) f32 {
     ) * 2.0;
 }
 
+// ---- visual-row scroll model ----
+// With wrap on, the scroll position (viewport.scroll_line — same field,
+// reinterpreted) is the FIRST VISIBLE ABSOLUTE VISUAL ROW: logical lines
+// span several visual rows and the view scrolls one ROW at a time. The row
+// table (first absolute row of every logical line + the total) backs every
+// row <-> line conversion; the key (edit serial, line count, wrap width,
+// wrap flag) rebuilds it on edits/resizes/toggle.
+
+pub fn wrapTableKey(a: *App) u64 {
+    const bits: u64 = @as(u32, @bitCast(wrapTextWidth(a)));
+    return a.workspace.buffer.edit_serial *% 0x9E3779B97F4A7C15 ^
+        (@as(u64, a.workspace.buffer.lineCount()) << 1) ^
+        bits ^ @as(u64, @intFromBool(a.layout.line_wrap));
+}
+
+/// Build/reuse the wrap row table; returns the total visual row count.
+pub fn ensureWrapTable(a: *App) usize {
+    const lines = a.workspace.buffer.lineCount();
+    const key = wrapTableKey(a);
+    if (a.layout.wrap_key == key and a.layout.wrap_first_row.len >= lines) return a.layout.wrap_total;
+    if (a.layout.wrap_first_row.len < lines) {
+        // page-owned like the renderer caches: the table is a process-
+        // lifetime cache, and tests use testing.allocator for the editor
+        // (a leaking cache there would fail the whole suite)
+        const grown = std.heap.page_allocator.realloc(a.layout.wrap_first_row, lines) catch {
+            // keep a stale table rather than crashing: the callers below
+            // clamp their row math, the view just degrades for this frame
+            return a.layout.wrap_total;
+        };
+        a.layout.wrap_first_row = grown;
+    }
+    const text_w = wrapTextWidth(a);
+    var total: usize = 0;
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| a.allocator.free(h);
+    var line: usize = 0;
+    while (line < lines) : (line += 1) {
+        a.layout.wrap_first_row[line] = total;
+        const content = wrapLineContent(a, line, &lb, &lb_heap);
+        var starts: [256]usize = undefined;
+        total += wrapSegments(a, content, text_w, &starts);
+    }
+    a.layout.wrap_key = key;
+    a.layout.wrap_total = total;
+    return total;
+}
+
+/// Total VISUAL rows of the file (logical lines when wrap is off).
+pub fn totalVisualRows(a: *App) usize {
+    if (!a.layout.line_wrap) return a.workspace.buffer.lineCount();
+    return ensureWrapTable(a);
+}
+
+/// Absolute visual row -> (logical line, segment index) via the row table.
+pub fn rowToLineSeg(a: *App, row: usize) struct { line: usize, seg: usize } {
+    _ = ensureWrapTable(a);
+    const lines = a.workspace.buffer.lineCount();
+    const first = a.layout.wrap_first_row;
+    // binary search: the greatest line whose first row <= row
+    var lo: usize = 0;
+    var hi: usize = lines;
+    while (lo + 1 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (first[mid] <= row) lo = mid else hi = mid;
+    }
+    return .{ .line = lo, .seg = row - first[lo] };
+}
+
+/// Absolute visual row of a logical line's FIRST segment.
+pub fn lineStartRow(a: *App, line: usize) usize {
+    if (!a.layout.line_wrap) return line;
+    _ = ensureWrapTable(a);
+    if (line >= a.workspace.buffer.lineCount()) return if (a.layout.wrap_total > 0) a.layout.wrap_total - 1 else 0;
+    return a.layout.wrap_first_row[line];
+}
+
+/// Absolute visual row of a (line, column) position.
+pub fn cursorAbsRow(a: *App, lc: anytype) usize {
+    if (!a.layout.line_wrap) return lc.line;
+    const base = lineStartRow(a, lc.line);
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| a.allocator.free(h);
+    const content = wrapLineContent(a, lc.line, &lb, &lb_heap);
+    const text_w = wrapTextWidth(a);
+    var starts: [256]usize = undefined;
+    const nsegs = wrapSegments(a, content, text_w, &starts);
+    var k: usize = 0;
+    while (k + 1 < nsegs and starts[k + 1] <= lc.col) k += 1;
+    return base + k;
+}
+
 /// The wrap segment containing `col` of `line`, plus per-segment facts.
 const WrapSeg = struct { start: usize, seg: usize, nsegs: usize, seg_len: usize };
 
@@ -601,17 +695,27 @@ pub fn ensureCursorVisible(a: *App) void {
     const rows = visibleRows(
         a,
     );
-    if (lc.line < a.workspace.editor.viewport.scroll_line) scrollToLineTarget(a, lc.line);
-    if (lc.line >= a.workspace.editor.viewport.scroll_line + rows) scrollToLineTarget(a, lc.line - rows + 1);
-
-    // Horizontal follow: wrap never scrolls horizontally (each row is already
-    // the wrapped width). The wrap-unaware line prefix here used to explode
-    // scroll_x and shove every row left over the line numbers (user report:
-    // 滚屏导致编辑器内容与行号重叠显示).
+    // Wrap: the scroll position is an ABSOLUTE VISUAL ROW and the caret's
+    // row is its absolute visual row (first_row[line] + segment). The old
+    // logical-line checks were off by every row the wrapped lines above add.
     if (a.layout.line_wrap) {
+        const abs = cursorAbsRow(a, lc);
+        if (abs < a.workspace.editor.viewport.scroll_line) {
+            scrollToLineTarget(a, abs);
+        } else if (abs >= a.workspace.editor.viewport.scroll_line + rows) {
+            scrollToLineTarget(a, abs -| (rows - 1));
+        }
+        // Horizontal follow skipped: wrap never scrolls horizontally (each
+        // row is already the wrapped width). The wrap-unaware line prefix
+        // here used to explode scroll_x and shove every row left over the
+        // line numbers (user report: 滚屏导致编辑器内容与行号重叠显示).
         a.workspace.editor.viewport.scroll_x = 0;
         return;
     }
+    if (lc.line < a.workspace.editor.viewport.scroll_line) scrollToLineTarget(a, lc.line);
+    if (lc.line >= a.workspace.editor.viewport.scroll_line + rows) scrollToLineTarget(a, lc.line - rows + 1);
+
+    // horizontal follow: keep the caret column inside the viewport
     const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
     const cursor_px = measurePrefixBytes(a, line_start, lc.col);
     const view_w = @as(f32, @floatFromInt(a.window.client_w)) - gutterWidth(
@@ -632,7 +736,9 @@ pub fn clampScroll(a: *App) void {
     const rows = visibleRows(
         a,
     );
-    const max_scroll = a.workspace.buffer.lineCount() -| rows;
+    // wrap: the scroll position is an absolute VISUAL row — clamp against
+    // the total visual row count, not the logical line count.
+    const max_scroll = totalVisualRows(a) -| rows;
     if (a.workspace.editor.viewport.scroll_line > max_scroll) {
         // FOCUSZ_TRACE witness: every scroll_line reduction names its cause.
         // A window that merely LOSES FOCUS must never appear here (focus only

@@ -423,26 +423,11 @@ fn drawPaneSplitters(a: *App) void {
 pub const wrapSegments = viewport.wrapSegments;
 
 pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
-    const text_w = viewport.wrapTextWidth(a);
-    var seg_starts: [256]usize = undefined;
-    var row: usize = 0;
-    var ln = a.workspace.editor.viewport.scroll_line;
-    while (ln < lc.line and ln < a.workspace.buffer.lineCount()) : (ln += 1) {
-        var lb: [8192]u8 = undefined;
-        var lb_heap: ?[]u8 = null;
-        defer if (lb_heap) |h| a.allocator.free(h);
-        const content = lineContentBig(a, ln, &lb, &lb_heap);
-        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
-        row += nsegs;
-    }
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
-    const content = lineContentBig(a, lc.line, &lb, &lb_heap);
-    const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
-    var k: usize = 0;
-    while (k + 1 < nsegs and seg_starts[k + 1] <= lc.col) k += 1;
-    return row + k;
+    // The row table (viewport) holds every line's absolute first visual row;
+    // the caret's row is its line's base + the segment containing the column,
+    // minus the first visible row (the scroll position IS an absolute row in
+    // wrap mode).
+    return viewport.cursorAbsRow(a, lc) -| a.workspace.editor.viewport.scroll_line;
 }
 
 // ---- caret geometry: the ONE place the caret's client position is computed --
@@ -651,7 +636,11 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     var num_buf: [16]u8 = undefined;
 
     var row: usize = 0;
-    var line = a.workspace.editor.viewport.scroll_line;
+    // The scroll position IS an absolute visual row: start at its (line,
+    // segment) — the rows before it belong to earlier lines/segments.
+    const first = viewport.rowToLineSeg(a, a.workspace.editor.viewport.scroll_line);
+    var line = first.line;
+    var seg_start_index: usize = first.seg;
     outer: while (line < a.workspace.buffer.lineCount()) : (line += 1) {
         const start = a.workspace.buffer.lineColToByte(line, 0);
         var content_heap: ?[]u8 = null;
@@ -659,7 +648,8 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
         const content = lineContentBig(a, line, &line_buf, &content_heap);
         const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
 
-        var seg: usize = 0;
+        var seg: usize = seg_start_index;
+        seg_start_index = 0; // only the FIRST line starts mid-line
         while (seg < nsegs) : (seg += 1) {
             if (row >= rows) break :outer;
             const y = y0 + @as(f32, @floatFromInt(row)) * lh + a.workspace.editor.viewport.scroll_yoff;
@@ -1120,8 +1110,10 @@ pub fn drawPaneScrollbar(a: *App, active: bool) void {
         a,
     );
     const tx = a.layout.draw_x0 + a.layout.draw_w - sbw;
-    const lines: f32 = @floatFromInt(a.workspace.buffer.lineCount());
-    const content_h = lines * lineHeight(
+    // wrap: the content height counts VISUAL rows (a wrapped line occupies
+    // several), so the thumb length and range match what scrolling covers.
+    const rows_total: f32 = @floatFromInt(viewport.totalVisualRows(a));
+    const content_h = rows_total * lineHeight(
         a,
     );
     if (content_h > a.layout.draw_h and a.layout.draw_h > 0) {

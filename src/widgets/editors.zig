@@ -206,26 +206,21 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     var line_buf: [8192]u8 = undefined;
 
     if (a.layout.line_wrap) {
-        // walk logical lines accumulating wrap segments
-        const text_w = wrapTextWidth(a);
-        var seg_starts: [256]usize = undefined;
-        line = a.workspace.editor.viewport.scroll_line;
-        var consumed: usize = 0;
-        var found = false;
-        while (line < a.workspace.buffer.lineCount()) : (line += 1) {
-            var heap0: ?[]u8 = null;
-            defer if (heap0) |hh| a.allocator.free(hh);
-            const content0 = lineContentBig(a, line, &line_buf, &heap0);
-            const nsegs = wrapSegments(a, content0, text_w, &seg_starts);
-            if (consumed + nsegs > row_i) {
-                const seg = row_i - consumed;
-                seg_base = if (seg < nsegs) seg_starts[seg] else 0;
-                found = true;
-                break;
-            }
-            consumed += nsegs;
-        }
-        if (!found) line = a.workspace.buffer.lineCount() -| 1;
+        // The scroll position IS an absolute visual row: row_i is the offset
+        // within the visible window, so the clicked absolute row is
+        // scroll_line + row_i; the wrap row table maps it back to (logical
+        // line, segment). (The old loop re-walked lines from scroll_line
+        // treating it as a LOGICAL line — off by every visual row the
+        // wrapped lines above add.)
+        const abs_row = a.workspace.editor.viewport.scroll_line + row_i;
+        const hit = viewport.rowToLineSeg(a, abs_row);
+        line = hit.line;
+        var seg_starts0: [256]usize = undefined;
+        var heap0: ?[]u8 = null;
+        defer if (heap0) |hh| a.allocator.free(hh);
+        const content0 = lineContentBig(a, line, &line_buf, &heap0);
+        _ = wrapSegments(a, content0, wrapTextWidth(a), &seg_starts0);
+        seg_base = if (hit.seg < seg_starts0.len) seg_starts0[hit.seg] else 0;
     } else {
         line = @min(a.workspace.editor.viewport.scroll_line + row_i, a.workspace.buffer.lineCount() -| 1);
         seg_base = 0;

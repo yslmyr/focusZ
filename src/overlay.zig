@@ -446,7 +446,8 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
                 const rows = visibleRows(
                     a,
                 );
-                a.workspace.editor.viewport.scroll_line = line -| (rows / 2);
+                // wrap: scroll in VISUAL rows — start at the target line's first segment
+    a.workspace.editor.viewport.scroll_line = viewport.lineStartRow(a, line) -| (rows / 2);
                 clampScroll(
                     a,
                 );

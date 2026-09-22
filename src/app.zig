@@ -120,6 +120,13 @@ pub const PaneLayout = struct {
     split_ratio_x: f32 = 0.5, // vertical divider position in the text area
     split_ratio_y: f32 = 0.5, // horizontal divider position in the text area
     line_wrap: bool = false, // soft line wrap (Alt-Z toggles)
+    // Wrap row table (the visual-row scroll model): wrap_first_row[line] =
+    // the absolute visual row of that line's FIRST segment; wrap_total = all
+    // visual rows of the file. Rebuilt when wrapTableKey changes (edit serial,
+    // line count, wrap width, wrap toggle); capacity is reused across paints.
+    wrap_first_row: []usize = &.{},
+    wrap_key: u64 = 0,
+    wrap_total: usize = 0,
     project_root: ?[]u8 = null, // explicit workspace root (project switch)
     draw_x0: f32 = 0,
     draw_y0: f32 = 0,

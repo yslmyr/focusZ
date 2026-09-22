@@ -1,5 +1,46 @@
 # focusZ (Zig + GDI+)
 
+## 折行滚动模型改为绝对视觉行（用户批准方案，2026-09-22）
+
+**背景**：上轮修复后遗留——折行下滚轮步进、滚动条长度、可见行数仍按**逻辑
+行**计算（滚轮一格跳过多个视觉行、滚动条 thumb 过长、长折行文件滚不到底）。
+按批准方案把滚动位置模型改为**绝对视觉行**。
+
+**模型**：wrap 开启时 `viewport.scroll_line`（同一字段，语义重定义）=
+**首可见绝对视觉行**；tween/px 机制原样复用（1 行 = 1 视觉行 = line_height）。
+新增**行→首视觉行映射表**（`Layout.wrap_first_row` + `wrap_total`，键 =
+`edit_serial ^ 行数 ^ 折行宽位模式 ^ wrap`，编辑/resize/切换自动重建，容量
+跨帧复用，分配走 page_allocator——与渲染缓存同为进程级缓存）。核心换算：
+
+- `ensureWrapTable / totalVisualRows / rowToLineSeg（二分）/ lineStartRow /
+  cursorAbsRow`（viewport.zig）；
+- `maxScrollPx / clampScroll`：内容高与上限按**视觉行总数**；
+- `ensureCursorVisible`：**绝对行号精确判断**——`abs = cursorAbsRow`，
+  `abs < scroll_row` 或 `abs >= scroll_row + 可见行数` 时滚动到
+  `abs -| (可见行数-1)`；水平跟随仍跳过（wrap 永不横滚）；
+- `drawWrappedLines`：从 `rowToLineSeg(scroll_line)`（行, 段）起画——首行
+  可以从任意段开始，续行不画行号；
+- `wrapRowOfCursor` 退化为查表（`cursorAbsRow - scroll_line`），删掉逐行
+  累计的 O(视口行数×段切分) 旧实现；
+- **点击映射**（`widgets/editors.zig hitTest`）：`scroll_row + 行内偏移`
+  查表得（行, 段），替换旧的逻辑行逐步循环——旧法在折行下点击越靠下偏得
+  越多；
+- **滚动条**内容高按视觉行总数（thumb 长度/范围真实）；
+- **go-to-line / 构建面板定位**：`lineStartRow(line) -| rows/2`。
+
+**回归面**：滚轮 tween 机制未动（px 域），像素对比测试（含 wrap=True 循环）
+全绿；点击定位有既有 13 处 hitTest 断言 + 新增映射表/点击/精确滚动三个测试。
+
+**测试**：`wrap row table: totals, row->line, click mapping`（表构建 35 行=
+折行首行 4 段 + 30 行 + 尾随空行；rowToLineSeg 三点；点击视觉行→逻辑行）
+与 `ensureCursorVisible scrolls by absolute visual row in wrap`（屏内不动；
+屏外精确滚到 `abs-(R-1)`，断言 tween 目标——落地由既有 tween 测试覆盖）。
+**110→112 全绿**（表分配用 page_allocator 后，先前 wrap 循环滚动测试的缓存
+泄漏也随之消失）。
+
+**已知边界**：多光标 Up/Down/页面光标移动（PgUp/PgDn 移光标）仍按逻辑行；
+会话恢复的滚动位置在 wrap 下是近似值。
+
 ## 折行在编辑器中央、撑不满（用户报告，2026-09-22）
 
 **现象**：折行不在编辑器右缘，而在约中央处就折了，行没有撑满编辑器。

@@ -1162,6 +1162,84 @@ test "wrap fills the editor width with CJK text" {
     try std.testing.expect(w0 <= text_w + 1.0); // and does not overflow it
 }
 
+
+test "wrap row table: totals, row->line, click mapping" {
+    // The visual-row scroll model: scroll_line (wrap) IS the first visible
+    // absolute visual row; the row table backs totals, row->line-segment and
+    // click mapping.
+    var fx: CaretFx = .{};
+    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30)); // line 0 wraps
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout();
+    const text_w = viewport.wrapTextWidth(a);
+    var starts: [256]usize = undefined;
+    var content_buf: [8192]u8 = undefined;
+    const content = a.workspace.buffer.lineSlice(0, &content_buf);
+    const nsegs0 = viewport.wrapSegments(a, content, text_w, &starts);
+    try std.testing.expect(nsegs0 >= 3);
+
+    const total = viewport.ensureWrapTable(a);
+    std.debug.print("WRAPTBL nsegs0={d} total={d} first=({d},{d},{d},{d})\n", .{ nsegs0, total, a.layout.wrap_first_row[0], a.layout.wrap_first_row[1], a.layout.wrap_first_row[2], a.layout.wrap_first_row[3] });
+    try std.testing.expectEqual(@as(usize, nsegs0 + a.workspace.buffer.lineCount() - 1), total);
+    try std.testing.expectEqual(@as(usize, 0), a.layout.wrap_first_row[0]);
+    try std.testing.expectEqual(@as(usize, nsegs0), a.layout.wrap_first_row[1]);
+
+    const mid = viewport.rowToLineSeg(a, nsegs0);
+    try std.testing.expectEqual(@as(usize, 1), mid.line);
+    try std.testing.expectEqual(@as(usize, 0), mid.seg);
+    const last = viewport.rowToLineSeg(a, total - 1);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineCount() - 1), last.line);
+
+    // Click mapping: visual row nsegs0 (the row after the wrapped line 0)
+    // hits logical line 1; the next row hits line 2 ("x" rows are single).
+    a.workspace.editor.viewport.scroll_line = 0;
+    a.workspace.editor.viewport.scroll_px = 0;
+    a.workspace.editor.viewport.scroll_yoff = 0;
+    const hit = widgets.editors.hitTest(a, @intFromFloat(a.layout.draw_x0 + 100), @intFromFloat(padTop(a) + @as(f32, @floatFromInt(nsegs0)) * lineHeight(a) + 3));
+    try std.testing.expectEqual(@as(usize, 1), hit.line);
+    const hit2 = widgets.editors.hitTest(a, @intFromFloat(a.layout.draw_x0 + 100), @intFromFloat(padTop(a) + @as(f32, @floatFromInt(nsegs0 + 1)) * lineHeight(a) + 3));
+    try std.testing.expectEqual(@as(usize, 2), hit2.line);
+}
+
+test "ensureCursorVisible scrolls by absolute visual row in wrap" {
+    // The caret's absolute visual row drives the follow scroll: with a
+    // multi-segment wrapped line 0 and R visible rows, a caret on line 2
+    // (abs row nsegs+1) is inside the first screen — no scroll; a caret
+    // beyond the window scrolls exactly to abs - (R - 1).
+    var fx: CaretFx = .{};
+    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 60));
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout();
+    const text_w = viewport.wrapTextWidth(a);
+    var content_buf: [8192]u8 = undefined;
+    const content = a.workspace.buffer.lineSlice(0, &content_buf);
+    var starts: [256]usize = undefined;
+    const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
+    const rows = visibleRows(a);
+    try std.testing.expect(rows >= 3);
+
+    a.workspace.editor.viewport.scroll_line = 0;
+    a.workspace.editor.viewport.scroll_px = 0;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(2, 0);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    viewport.ensureCursorVisible(a);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.viewport.scroll_line);
+
+    const far_line: usize = nsegs + rows + 5;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(far_line, 0);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    viewport.ensureCursorVisible(a);
+    const abs = viewport.cursorAbsRow(a, .{ .line = far_line, .col = 0 });
+    // The follow scroll retargets the 0.1s pixel tween; the contract here is
+    // the TARGET row (landing mechanics are covered by the tween tests).
+    const want_scroll_row = abs -| (rows - 1);
+    try std.testing.expectEqual(@as(f32, @as(f32, @floatFromInt(want_scroll_row)) * lineHeight(a)), a.workspace.editor.viewport.scroll_px_target);
+}
+
 test "d2d windowed swapchain present path works" {
     // The completion criterion for the D2D backend: presentation through a
     // flip-model swapchain (CopyResource canvas -> back buffer, then
