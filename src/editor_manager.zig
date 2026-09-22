@@ -361,6 +361,24 @@ pub fn openFile(a: *App, path: []const u8) !void {
     activateBuffer(a, a.workspace.buffers.items.len - 1);
 }
 
+/// Create a fresh empty untitled buffer and make it active (focus
+/// create_new_file). There is no path to read, so this is the same shape as
+/// the placeholder buffer closeBuffer falls back to: an empty Buffer with a
+/// null file_paths entry, which a later save routes through Save As.
+pub fn newUntitledBuffer(a: *App) !void {
+    const bp = try a.allocator.create(Buffer);
+    bp.* = try Buffer.init(a.allocator, "");
+    try a.workspace.buffers.append(a.allocator, bp);
+    const ep = try a.allocator.create(Editor);
+    ep.* = Editor.init(a.allocator, bp);
+    try a.workspace.editors.append(a.allocator, ep);
+    try a.workspace.file_paths.append(a.allocator, null);
+    try a.workspace.scroll_lines.append(a.allocator, 0);
+    try a.workspace.file_mtimes.append(a.allocator, null);
+    try a.workspace.had_crlf.append(a.allocator, false);
+    activateBuffer(a, a.workspace.buffers.items.len - 1);
+}
+
 pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     if (a.workspace.buffers.items.len == 0) return;
     const alloc = a.workspace.editors.items[a.workspace.active].allocator;
