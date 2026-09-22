@@ -21,3 +21,4 @@ tools/baseline/*.png
 tools/baseline/_recheck/
 # A6 runs of the IME batches (frames only; the pairs lists are tracked)
 tools/baseline/_ime_*/
+FOCUSZ EDITOR SESSION FILE (local path state)

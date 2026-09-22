@@ -1,6 +1,8 @@
-// GENERATED from focus src/actions.jai + config/default.focus-config —
-// the full focus command set with focus's default bindings.
-// Regenerate via tools; hand-edit the dispatch in main.zig, not this table.
+// Hand-maintained command table (focus command set + focusZ additions).
+// NOT generated: do not run tools/_gen_commands.py against this file — that
+// one-shot port generator would overwrite the hand-written fuzzyScore
+// ranking, replace_in_buffer and the tests below (see the warning header
+// in tools/_gen_commands.py).
 const std = @import("std");
 
 pub const CommandId = enum {

@@ -1,3 +1,12 @@
+# WARNING: DO NOT Rerun This Script Against src/commands.zig.
+#
+# This was a one-shot port-time generator (reads ../focus/src/actions.jai and
+# ../focus/config/default.focus-config and OVERWRITES src/commands.zig).
+# src/commands.zig has since been heavily hand-edited (replace_in_buffer,
+# fuzzyScore/palette ranking, tests) — rerunning the generator deletes those
+# and breaks the build (verified 2026-09-23: 10 insertions / 80 deletions).
+# Kept for history only; src/commands.zig is now hand-maintained.
+
 import re
 
 # Parse actions.jai action lists
