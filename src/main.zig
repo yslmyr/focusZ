@@ -284,6 +284,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // first, and teardown always runs via DestroyWindow ->
             // WM_DESTROY (adversarial review r2, P0-6). Passing WM_CLOSE to
             // DefWindowProc here used to destroy the window without asking.
+            render.trace("wm_close arrived", .{});
             @import("widgets/dialog.zig").requestQuit(a);
             return 0;
         },

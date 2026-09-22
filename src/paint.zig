@@ -172,6 +172,7 @@ pub fn invalidate(a: *App, hwnd: w.HWND) void {
 pub fn invalidateNow(a: *App, hwnd: w.HWND) void {
     invalidate(a, hwnd);
     platform.updateWindow(.{ .handle = hwnd });
+    render.trace("invalidateNow: done", .{});
 }
 
 /// Only the scroll position changed — allow the incremental scroll path.

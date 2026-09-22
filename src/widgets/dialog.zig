@@ -289,6 +289,7 @@ pub fn finalQuit(a: *App) void {
 
 /// Entry point for every quit request. Dirty buffers get the confirm first.
 pub fn requestQuit(a: *App) void {
+    @import("../render.zig").trace("requestQuit: already_active={}", .{a.quit_confirm.isActive()});
     for (a.workspace.editors.items) |ed| {
         if (ed.dirty) {
             a.quit_pending = true;
@@ -302,6 +303,7 @@ pub fn requestQuit(a: *App) void {
             // WM_PAINT can sit behind caption-button tracking on the real
             // X-button path. UpdateWindow bypasses the queue entirely.
             @import("../paint.zig").invalidateNow(a, a.window.hwnd);
+            @import("../render.zig").trace("requestQuit: armed + invalidateNow done", .{});
             return;
         }
     }
