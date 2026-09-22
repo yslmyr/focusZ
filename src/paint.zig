@@ -869,6 +869,51 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             defer if (content_heap) |h| a.allocator.free(h);
             const content = lineContentBig(a, line, &line_buf, &content_heap);
 
+            // Line number FIRST, in its own gutter zone (focus scopes the two
+            // zones with separate scissors: push_scissor(rect) for the editor
+            // and push_scissor(line_number_panel) for the numbers). The text
+            // below is then clipped to the area RIGHT of the gutter, so at
+            // scroll_x > 0 no content bleeds over the numbers (user report:
+            // 编辑器文字和行号栏重叠显示).
+            if (a.window.show_line_numbers) {
+                const num = std.fmt.bufPrint(&num_buf, "{d}", .{line + 1}) catch continue;
+                const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(
+                    a,
+                )));
+                const sh: i32 = @intFromFloat(@max(1.0, lh));
+                const key = stripHash(num) ^ 0xAB1749C6D3F7A115 ^ a.painter.strip_salt;
+                if (a.renderer.findStrip(key, gw, sh)) |bmp| {
+                    a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
+                } else if (a.renderer.beginStrip(gw, sh)) {
+                    const num_w = a.renderer.measureText(num);
+                    a.renderer.drawText(num, gutterWidth(
+                        a,
+                    ) - padLeft(
+                        a,
+                    ) - num_w - 6.0, 0, a.renderer.line_no_brush);
+                    a.renderer.storeStrip(key, gw, sh);
+                    if (a.renderer.findStrip(key, gw, sh)) |bmp|
+                        a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
+                } else {
+                    const num_w = a.renderer.measureText(num);
+                    a.renderer.drawText(num, a.layout.draw_x0 + gutterWidth(
+                        a,
+                    ) - padLeft(
+                        a,
+                    ) - num_w - 6.0, y, a.renderer.line_no_brush);
+                }
+            }
+
+            // Everything below belongs to the TEXT area: clip it to the span
+            // right of the gutter for this row.
+            const text_clip_x = a.layout.draw_x0 + gutterWidth(
+                a,
+            );
+            a.renderer.pushClip(text_clip_x, a.layout.draw_y0, a.layout.draw_w - gutterWidth(
+                a,
+            ), a.layout.draw_h);
+            defer a.renderer.popClip();
+
             // current line highlight
             if (line == cursor_lc.line) {
                 a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
@@ -929,36 +974,6 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 a.renderer.fillRect(x0, y, x1 - x0, lineHeight(
                     a,
                 ), a.renderer.selection_brush);
-            }
-
-            // line number (cached strip; right-aligned inside a gutter-wide strip)
-            if (a.window.show_line_numbers) {
-                const num = std.fmt.bufPrint(&num_buf, "{d}", .{line + 1}) catch continue;
-                const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(
-                    a,
-                )));
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripHash(num) ^ 0xAB1749C6D3F7A115 ^ a.painter.strip_salt;
-                if (a.renderer.findStrip(key, gw, sh)) |bmp| {
-                    a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-                } else if (a.renderer.beginStrip(gw, sh)) {
-                    const num_w = a.renderer.measureText(num);
-                    a.renderer.drawText(num, gutterWidth(
-                        a,
-                    ) - padLeft(
-                        a,
-                    ) - num_w - 6.0, 0, a.renderer.line_no_brush);
-                    a.renderer.storeStrip(key, gw, sh);
-                    if (a.renderer.findStrip(key, gw, sh)) |bmp|
-                        a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-                } else {
-                    const num_w = a.renderer.measureText(num);
-                    a.renderer.drawText(num, a.layout.draw_x0 + gutterWidth(
-                        a,
-                    ) - padLeft(
-                        a,
-                    ) - num_w - 6.0, y, a.renderer.line_no_brush);
-                }
             }
 
             // find-match highlights (under text)
@@ -1027,12 +1042,20 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         }
     } // else (no wrap)
 
-    // carets: one block cursor per cursor (skip selecting ones)
+    // carets: one block cursor per cursor (skip selecting ones). Clipped to
+    // the text area like the row content: at scroll_x > 0 a caret on a
+    // scrolled-off column must not draw over the line numbers.
     {
         const tick = platform.nowTicks();
         const since_input = tick -| a.window.last_input_tick;
         const blink_on = (tick % 5000) < 2500; // focus: 5s blink period
         const show = since_input < 1000 or blink_on;
+        a.renderer.pushClip(a.layout.draw_x0 + gutterWidth(
+            a,
+        ), a.layout.draw_y0, a.layout.draw_w - gutterWidth(
+            a,
+        ), a.layout.draw_h);
+        defer a.renderer.popClip();
         if (show) {
             for (all_cursors[0..cursor_n]) |cp| {
                 if (cp.anchor != cp.cursor) continue; // has selection: no caret
@@ -1563,24 +1586,25 @@ fn drawConfirmDialog(a: *App) void {
     const buttons = dialog_mod.activeButtons(a) orelse return;
     for (buttons[0..lay.count], 0..) |b, i| {
         const rect = lay.buttons[i];
-        const tone_brush = switch (b.tone) {
-            .warning => r.ui_warning_brush,
-            .destructive => r.ui_error_brush,
-            .neutral => r.ui_neutral_brush,
+        // focus draw_button: the fill is SEMI-TRANSPARENT over the dialog box
+        // (vec4 alpha 0.6, hover 0.7) and the label is always UI_DEFAULT —
+        // that blend is what keeps the label readable under ANY theme (the
+        // button color always mixes with the box color behind it). Opaque
+        // fills broke exactly that: a light neutral + light ui_default theme
+        // rendered an invisible Cancel (user report).
+        const tone_argb = switch (b.tone) {
+            .warning => a.theme.ui_warning,
+            .destructive => a.theme.ui_error,
+            .neutral => a.theme.ui_neutral,
         };
-        const text_brush = if (b.tone == .warning) r.back_brush else r.ui_default_brush;
+        const fill_alpha: u32 = if (i == a.confirm_hover) 0xB3 else 0x99; // 0.7 hover / 0.6 rest
+        const text_brush = r.ui_default_brush; // focus passes UI_DEFAULT for every button
         if (i == lay.focused) {
             // focus: outline rect (expand 4) + inner background, then the fill
             r.fillRoundRect(rect.x - 4.0 * scale, rect.y - 4.0 * scale, rect.w + 8.0 * scale, rect.h + 8.0 * scale, radius + 4.0 * scale, r.ui_default_brush);
             r.fillRoundRect(rect.x - 2.0 * scale, rect.y - 2.0 * scale, rect.w + 4.0 * scale, rect.h + 4.0 * scale, radius, r.dialog_bg_brush);
         }
-        r.fillRoundRect(rect.x, rect.y, rect.w, rect.h, radius, tone_brush);
-        if (i == a.confirm_hover) {
-            // focus draw_button: hovering lifts the fill (alpha 0.6 -> 0.7
-            // over the dialog background); the port's fills are opaque, so
-            // brighten with a light wash on top of the tone instead.
-            r.fillRoundRectArgb(rect.x, rect.y, rect.w, rect.h, radius, 0x26FFFFFF);
-        }
+        r.fillRoundRectArgb(rect.x, rect.y, rect.w, rect.h, radius, (fill_alpha << 24) | (tone_argb & 0x00FFFFFF));
         r.drawText(b.label, rect.x + margin, rect.y + (rect.h - r.line_height) / 2.0, text_brush);
     }
 }

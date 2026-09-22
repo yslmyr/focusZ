@@ -1,5 +1,37 @@
 # focusZ (Zig + GDI+)
 
+## Cancel 文字与底色同色不可见 + 横向滚动文字渗入行号栏（用户报告，2026-09-22）
+
+**现象一**：Cancel 按钮文字与按钮颜色几乎一样，看不到文字（主题化后暴露）。
+**现象二**：光标右移触发横向滚动后，编辑器文字与行号栏重叠显示；另观察到
+"没有横向滚动条"。
+
+**现象一根因**：focus `draw_button` 的按钮底色是 **vec4 alpha 0.6（悬停 0.7）
+的半透明色**，画在弹框盒上，文字一律 UI_DEFAULT——按钮色永远与盒色混合，任何
+主题下都与文字拉开对比。移植层此前是**实色底** + 自创的"warning 用深字"特例：
+主题一旦把 ui_neutral 与 ui_default 配成同亮度（用户主题正是），文字即隐形。
+
+**修法一**：按钮底色改 `fillRoundRectArgb(tone | 0x99)`（悬停 `0xB3`）——focus
+的 0.6/0.7 alpha 原语义；文字统一 ui_default（与 focus 一致，删除特例）；上一批
+的白罩 hover 逻辑删除（alpha 0.6→0.7 本身就是 focus 的悬停表现）。
+
+**现象二根因**：行内容 strip 画在 `textOriginX`（= 行号栏右缘 - scroll_x），
+`scroll_x > 0` 时 strip 左端落进行号栏区域，而**没有任何裁剪**。focus 用双
+scissor：编辑区整体一层、行号面板独立一层。
+
+**修法二**：`drawPaneBody` 每行先画行号，随后把当前行/缩进参考线/选区/查找高亮/
+行内容全部包进**文本区 clip**（行号右缘 → pane 右缘）；循环后的光标绘制同样
+包进文本区 clip。
+
+**横向滚动条**：focus 编辑器**也没有横向滚动条**（`draw_scrollbar` 只有竖向
+调用；横向滚动靠光标跟随自动滚）——现状即 focus parity，不补。
+
+**红/绿**：`confirm dialog button fill blends with the box like focus`
+（Cancel 纯底像素 == tone*0.6+box*0.4，悬停帧 == *0.7，逐通道 ±3）；`horizontal
+scroll never draws text over the line numbers`（300 字符长行 + scroll_x=320
+真实 paint，行号栏内亮色像素 == 0）。`test-render` 106/106、`test` 全绿，exe 已
+同步。实机帧目验不可用（锁屏态两后端转储均黑），以像素测试为准。
+
 ## 弹框按钮文字沉底 → 行单元居中（用户报告，2026-09-22）
 
 **现象**：弹框按钮文字没有垂直居中，沉在按钮底部。头部条与消息行同病（同一段

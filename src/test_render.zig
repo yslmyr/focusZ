@@ -691,7 +691,10 @@ test "confirm dialog colors follow the loaded theme" {
         \\ui_neutral:                             073642FF
         \\
     ).?;
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), themed);
+    // The app always calls makeResources(a.theme) — mirror that so the
+    // paint-side tone lookup (a.theme.ui_*) and the renderer brushes agree.
+    app_local.theme = themed;
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     editor.dirty = true;
@@ -709,12 +712,18 @@ test "confirm dialog colors follow the loaded theme" {
     const px = try a.renderer.readbackPixels(alloc);
     defer alloc.free(px);
 
-    // Count pixels inside the button that match the THEME's ui_error
-    // (FC32FF -> BGRA bytes B=FF G=32 R=FC) with a small AA tolerance.
+    // Count pixels inside the button that match the THEME's ui_error BLENDED
+    // with the themed box at focus's 0.6 fill alpha (FC32FF over 073642 at
+    // 0.6 ~= 9A34B3) with a small AA tolerance — the button is no longer the
+    // raw tone color since the focus-parity alpha fill.
     const x0: i32 = @intFromFloat(btn.x + 2);
     const x1: i32 = @intFromFloat(btn.x + btn.w - 2);
     const y0: i32 = @intFromFloat(btn.y + 2);
     const y1: i32 = @intFromFloat(btn.y + btn.h - 2);
+    // theme ui_error FC32FF blended over themed box 073642 at focus's 0.6 fill
+    const blendR: u32 = @intFromFloat(@round(0xFC * 0.6 + 0x07 * 0.4));
+    const blendG: u32 = @intFromFloat(@round(0x32 * 0.6 + 0x36 * 0.4));
+    const blendB: u32 = @intFromFloat(@round(0xFF * 0.6 + 0x42 * 0.4));
     var themed_px: usize = 0;
     var total: usize = 0;
     var yy = y0;
@@ -723,10 +732,11 @@ test "confirm dialog colors follow the loaded theme" {
         while (xx < x1) : (xx += 1) {
             total += 1;
             const v = px[@as(usize, @intCast(yy)) * bw + @as(usize, @intCast(xx))];
-            const rr = (v >> 16) & 0xFF; // readback u32 is ARGB like the theme
+            const rr = (v >> 16) & 0xFF;
             const gg = (v >> 8) & 0xFF;
             const bb = v & 0xFF;
-            if (rr > 230 and gg > 30 and gg < 80 and bb > 230) themed_px += 1;
+            const d = @max(@max(@abs(@as(i32, @intCast(rr)) - @as(i32, @intCast(blendR))), @abs(@as(i32, @intCast(gg)) - @as(i32, @intCast(blendG)))), @abs(@as(i32, @intCast(bb)) - @as(i32, @intCast(blendB))));
+            if (d <= 12) themed_px += 1;
         }
     }
     if (themed_px * 10 < total) {
@@ -843,6 +853,222 @@ test "confirm dialog button text is vertically centered" {
         std.debug.print("button text not centered: ink y{d}-{d} in button y{d}-{d} (top gap {d}, bottom gap {d})\n", .{ ink_top, ink_bottom, by0, by1, top_gap, bottom_gap });
     }
     try std.testing.expect(@abs(@as(i32, @intCast(top_gap)) - @as(i32, @intCast(bottom_gap))) <= 2);
+}
+
+test "confirm dialog button fill blends with the box like focus" {
+    // User report: Cancel 文字与按钮颜色一样看不到. focus draw_button fills
+    // with the tone color at VEC4 ALPHA 0.6 (hover 0.7) over the dialog box
+    // and labels every button UI_DEFAULT - the blend keeps the label readable
+    // under any theme. The port used opaque tone fills, so a theme with a
+    // light neutral + light ui_default rendered an invisible Cancel. This
+    // locks the blended fill: cancel-fill pixel == tone*0.6 + box*0.4.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    const cache_alloc = std.heap.page_allocator;
+    app_local.allocator = cache_alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes.deinit(alloc);
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(alloc);
+    }
+    try app_local.workspace.file_paths.append(alloc, null);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer {
+        app_local.workspace.file_paths.clearRetainingCapacity();
+        app_local.workspace.file_paths.deinit(alloc);
+        app_local.workspace.file_mtimes.clearRetainingCapacity();
+        app_local.workspace.file_mtimes.deinit(alloc);
+        app_local.workspace.had_crlf.clearRetainingCapacity();
+        app_local.workspace.had_crlf.deinit(alloc);
+    }
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    app_local.window.client_w = 640;
+    app_local.window.client_h = 480;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    editor.dirty = true;
+    @import("widgets/dialog.zig").requestQuit(a);
+    const lay = @import("paint.zig").confirmDialogLayout(a).?;
+    const cancel = lay.buttons[2]; // "Cancel" (neutral tone)
+    const bw: usize = @intCast(a.renderer.backSize().w);
+    // A fill-only sample point: left inset before the label (label starts at
+    // x + margin), vertically centered (clear of the rounded corners).
+    const sx: usize = @intFromFloat(cancel.x + 5);
+    const sy: usize = @intFromFloat(cancel.y + cancel.h / 2);
+
+    const expected = struct {
+        fn blend(tone: u32, bg: u32, alpha: u32) u32 {
+            const af = @as(f64, @floatFromInt(alpha)) / 255.0;
+            const rt: f64 = @floatFromInt((tone >> 16) & 0xFF);
+            const gt: f64 = @floatFromInt((tone >> 8) & 0xFF);
+            const bt: f64 = @floatFromInt(tone & 0xFF);
+            const rg: f64 = @floatFromInt((bg >> 16) & 0xFF);
+            const gg: f64 = @floatFromInt((bg >> 8) & 0xFF);
+            const bgb: f64 = @floatFromInt(bg & 0xFF);
+            const r: u32 = @intFromFloat(@round(rt * af + rg * (1.0 - af)));
+            const g: u32 = @intFromFloat(@round(gt * af + gg * (1.0 - af)));
+            const b: u32 = @intFromFloat(@round(bt * af + bgb * (1.0 - af)));
+            return (r << 16) | (g << 8) | b;
+        }
+    }.blend;
+
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    const rest = blk: {
+        const px0 = try a.renderer.readbackPixels(alloc);
+        defer alloc.free(px0);
+        break :blk try alloc.dupe(u32, px0);
+    };
+    defer alloc.free(rest);
+
+    app_local.confirm_hover = 2; // hover Cancel: alpha 0.7
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    const px = try a.renderer.readbackPixels(alloc);
+    defer alloc.free(px);
+
+    const tone = app_local.theme.ui_neutral;
+    const box = app_local.theme.dialog_bg;
+    const v_rest = rest[sy * bw + sx] | 0xFF000000;
+    const v_hover = px[sy * bw + sx] | 0xFF000000;
+    const e_rest = expected(tone, box, 0x99);
+    const e_hover = expected(tone, box, 0xB3);
+    const dr = struct {
+        fn d(x1: u32, x2: u32) u32 {
+            return @max(x1, x2) - @min(x1, x2);
+        }
+    }.d;
+    const d_rest = @max(dr((v_rest >> 16) & 0xFF, (e_rest >> 16) & 0xFF), @max(dr((v_rest >> 8) & 0xFF, (e_rest >> 8) & 0xFF), dr(v_rest & 0xFF, e_rest & 0xFF)));
+    const d_hover = @max(dr((v_hover >> 16) & 0xFF, (e_hover >> 16) & 0xFF), @max(dr((v_hover >> 8) & 0xFF, (e_hover >> 8) & 0xFF), dr(v_hover & 0xFF, e_hover & 0xFF)));
+    if (d_rest > 3 or d_hover > 3) {
+        std.debug.print("cancel fill: rest {x:0>6} want {x:0>6} (d={d}), hover {x:0>6} want {x:0>6} (d={d})\n", .{ v_rest & 0xFFFFFF, e_rest, d_rest, v_hover & 0xFFFFFF, e_hover, d_hover });
+    }
+    try std.testing.expect(d_rest <= 3);
+    try std.testing.expect(d_hover <= 3);
+}
+
+test "horizontal scroll never draws text over the line numbers" {
+    // User report: 往右移动光标后编辑器文字和行号栏重叠显示. Row content is
+    // positioned at textOriginX (gutter right edge - scroll_x), so at
+    // scroll_x > 0 the line strip's left end lands INSIDE the gutter unless
+    // the text area is clipped (focus scopes editor + line numbers with
+    // separate scissors).
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    const cache_alloc = std.heap.page_allocator;
+    app_local.allocator = cache_alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes.deinit(alloc);
+    }
+    const long_line = "A" ** 300;
+    var buffer = try Buffer.init(alloc, long_line ++ "\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(alloc);
+    }
+    try app_local.workspace.file_paths.append(alloc, null);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer {
+        app_local.workspace.file_paths.clearRetainingCapacity();
+        app_local.workspace.file_paths.deinit(alloc);
+        app_local.workspace.file_mtimes.clearRetainingCapacity();
+        app_local.workspace.file_mtimes.deinit(alloc);
+        app_local.workspace.had_crlf.clearRetainingCapacity();
+        app_local.workspace.had_crlf.deinit(alloc);
+    }
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    app_local.window.client_w = 640;
+    app_local.window.client_h = 480;
+    app_local.layout.line_wrap = false;
+    app_local.workspace.editor.viewport.scroll_x = 40.0 * 8.0; // scroll the line head out
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    const gwr: usize = @intFromFloat(gutterWidth(a));
+    const x0: usize = @intFromFloat(a.layout.draw_x0);
+    try std.testing.expect(gwr > x0 + 10); // gutter wide enough to matter
+
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc); // strip-warm, see the hover test
+    const px = try a.renderer.readbackPixels(alloc);
+    defer alloc.free(px);
+
+    // Bright text-colored pixels (E4E4E4-ish) inside the GUTTER span mean
+    // line content leaked over the numbers. The line-number color (7A7A7A)
+    // stays below the threshold.
+    const bh: usize = @intCast(a.renderer.backSize().h);
+    const bw2: usize = @intCast(a.renderer.backSize().w);
+    var leaked: usize = 0;
+    var y: usize = @intFromFloat(app_local.layout.draw_y0 + 10);
+    while (y < bh - 10) : (y += 1) {
+        var x = x0;
+        while (x < gwr - 2) : (x += 1) {
+            const v = px[y * bw2 + x];
+            if ((v >> 16) & 0xFF > 200 and (v >> 8) & 0xFF > 200 and v & 0xFF > 200) leaked += 1;
+        }
+    }
+    if (leaked > 0) {
+        std.debug.print("h-scroll leak: {d} bright px in gutter x{d}-{d}\n", .{ leaked, x0, gwr });
+    }
+    try std.testing.expectEqual(@as(usize, 0), leaked);
 }
 
 test "d2d windowed swapchain present path works" {
