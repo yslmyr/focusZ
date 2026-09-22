@@ -1,5 +1,59 @@
 # focusZ (Zig + GDI+)
 
+## 审查整改第二批：坐标/输入 bug、语言入文档、slot 原子化、配置重载（2026-09-23）
+
+继续两份架构审查的剩余项（542b2f3 → 6ad06e7，共 5 笔）：
+
+**真 bug 修复**（542b2f3）：
+1. 折行**点击段内 x**：命中比较测行首前缀而点击 x 是段内——段 1 以后的点击
+   全部落段首；段左缘 early return 返回 col=0。改段内相对测量 + 段左缘返回
+   seg_base；
+2. `measurePrefixBytes` 固定 8KB 截断——光标/IME 与点击的行内容范围不一致，
+   补堆路径；
+3. overlay/palette 粘贴按字节容量截断，接近满时多字节字符写入前半即断
+   （非法 UTF-8）——只接受完整码点；
+4. **GDI+ 弹框文字沉底**：gdip drawChunk 无行盒居中——补
+   `GdipGetFontHeightGivenDPI` 行距、整数像素偏移（镜像 D2D 语义），
+   GDI+ 居中测试转绿。
+
+**结构收敛**（8a84a8b / 77cf5f8）：
+5. `src/build.zig` → **build_system.zig**（与根 Zig 构建脚本消歧，12 处
+   import 同步）；
+6. overlay/build_panel **几何单源**：paintOverlay/paintBuildPanel 改调
+   `overlay.box()` / `build_panel.rect()`（旧：命中与绘制各一份公式靠注释
+   同步）；
+7. **行内容读取下沉** `Buffer.lineContentBig`——paint/viewport 的手工孪生
+   删除，10 处调用点统一（heap free 随 buffer.allocator）；
+8. **file_io UTF-16 解码去重**：字节变体先换端序再走共享合并解码器。
+
+**语言入文档**（P2 #4）：
+9. `Buffer.lang` 字段；`tokenizeLineLang` 显式接收语言（全局变量仅测试
+   兼容）；strip 键混入语言身份（同内容换语言不再用旧色条带，手动选语言
+   立即失效条带）；activateBuffer/启动/手动选语言三设置点同步——分屏双
+   文档异语言不再互串。
+
+**Workspace/导航**（c250344 / 6ad06e7）：
+10. **slot 原子化**：`appendSlot/removeSlot` 唯一入口，任一分配失败整体回
+    滚（owned 销毁、shared 只弹出）——splitPane 的 catch{} 无回滚与
+    async/newUntitled 的 try 链中途 return 失步路径全部消除；closeBuffer
+    兜底补失败清理；
+11. **共享 Buffer 退出双释放**：splitPane 把同一 *Buffer 追加两个槽，退出
+    defer 逐项销毁双释放——去重只释放首次出现；
+12. legacy PageUp/Down **折行感知**（按绝对视觉行落点）；
+13. **项目切换重载配置**（P2 #7 核心）：onProjectPick 设置新根后重跑
+    loadConfig——项目 focus-config 的键位/构建命令对恢复/切换的项目生效。
+
+**剩余项（如实列出，未完成）**：① Workspace 平行数组 → 记录结构（原子化
+入口已消除正确性风险，91 处 .items 读取的结构迁移留待独立批次）；②
+paint/render/editor 大文件拆分（路线图标注"逐 PR"）；③ overlay/palette
+单行输入 Module 统一（bug 已修，结构统一未做）；④ 命令表/legacy switch
+行为合并（页移动已 wrap 感知，其余分叉未逐项迁移）；⑤ 补充发现 12 条未
+核实项；⑥ GDI+ 两个 fast-path 像素对比失败（scroll 0.4px 64px 差 / tween
+9253px 差）为既有差异，未归因未修复。
+
+**验证**：D2D test-render 与 test 全绿（112/112）；GDI+ 107 过/3 跳/2 失
+败（较审查基线 3 失败少 1——居中已修）；根目录 exe 已同步。
+
 ## 审查整改第一批：拆雷 / P1 真 bug / 死代码与重复收敛（两份 2026-09-23 架构审查）
 
 按 `docs/architecture-review-2026-09-23.md`（41-agent 审查，37 条确认）与
