@@ -788,14 +788,27 @@ pub fn measurePrefix(a: *App, content: []const u8, n: usize) f32 {
 
 /// Measure width of line prefix up to byte offset col (from line start offset).
 pub fn measurePrefixBytes(a: *App, line_start: usize, col: usize) f32 {
-    // EXPLICIT CAP : column mapping is measured up to 8KB of line; a
-    // click beyond that clamps to this width. Bumping to a heap path here
-    // would allocate per click for a pathological case.
+    // Heap path past 8KB: the click mapping reads the whole line via
+    // lineContentBig, so caret/IME measurement must cover the same span or
+    // long-line clicks, caret drawing and horizontal follow disagree
+    // (architecture review 2026-09-23, P1 >8KB 测量范围).
     var buf: [8192]u8 = undefined;
-    const slice = a.workspace.buffer.copyRange(line_start, line_start + col, &buf);
+    var heap: ?[]u8 = null;
+    defer if (heap) |h| a.allocator.free(h);
+    const slice = if (col <= buf.len) a.workspace.buffer.copyRange(line_start, line_start + col, &buf) else blk: {
+        heap = a.allocator.alloc(u8, col) catch
+            break :blk a.workspace.buffer.copyRange(line_start, line_start + col, &buf);
+        break :blk a.workspace.buffer.copyRange(line_start, line_start + col, heap.?);
+    };
     var w16: [8192]u16 = undefined;
-    const n16 = render.toUtf16(slice, &w16);
-    return a.renderer.measureUtf16(&w16, n16);
+    var w16_heap: ?[]u16 = null;
+    defer if (w16_heap) |h| a.allocator.free(h);
+    const w16_dst: []u16 = if (slice.len <= w16.len) w16[0..] else blk: {
+        w16_heap = a.allocator.alloc(u16, slice.len) catch break :blk w16[0..];
+        break :blk w16_heap.?;
+    };
+    const n16 = render.toUtf16(slice, w16_dst);
+    return a.renderer.measureUtf16(w16_dst, n16);
 }
 
 pub fn qpcFreqCached(a: *App) u64 {

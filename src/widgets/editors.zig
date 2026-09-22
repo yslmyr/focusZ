@@ -237,7 +237,7 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     ) - padLeft(
         a,
     ) + a.workspace.editor.viewport.scroll_x;
-    if (target_x <= 0) return .{ .line = line, .col = 0 };
+    if (target_x <= 0) return .{ .line = line, .col = seg_base }; // segment's left edge
 
     // UTF-16 mirror sized to the content (the fixed [8192]u16 mapped
     // clicks past ~8K units to a truncated prefix; UTF-16 units never
@@ -263,10 +263,17 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         byte_track += render.utf16CodepointBytes(w16_dst, i);
         i += render.utf16CodepointUnits(w16_dst, i);
     }
-    var prev_end: f32 = if (i == 0) 0.0 else a.renderer.measureUtf16(w16_dst[0..i], i);
+    // Within-SEGMENT measurement: the segment is drawn at the text origin,
+    // so its first char's x is 0. Measuring from the LINE start compared the
+    // click against a prefix that includes every earlier segment, and the
+    // first comparison already won — clicks after the first wrap segment
+    // always landed on the segment's first char (architecture review
+    // 2026-09-23, P1 折行点击). Without wrap seg_base is 0 and this is the
+    // plain line-relative scan.
+    var prev_end: f32 = 0.0;
     while (i < n16) {
         const units = render.utf16CodepointUnits(w16_dst, i);
-        const char_end = a.renderer.measureUtf16(w16_dst[0 .. i + units], i + units);
+        const char_end = prev_end + a.renderer.measureUtf16(w16_dst[i..], units);
         if (target_x < (prev_end + char_end) / 2.0) break; // left half -> caret before char
         byte_pos += render.utf16CodepointBytes(w16_dst, i);
         prev_end = char_end;

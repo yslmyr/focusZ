@@ -168,6 +168,7 @@ pub const Renderer = struct {
 
     text_format: ?*gdip.IDWriteTextFormat = null,
     dw_baseline: f32 = 0, // DWrite line baseline (px) for draw positioning
+    gdip_line_h: f32 = 0, // GDI+ font line spacing (cell-centering on the gdip backend)
     dw_line_h: f32 = 0, // raw DWrite line height (px)
     strip_bmp_d2d: ?*gdip.ID2D1Bitmap1 = null, // strip being rendered
     // Device-loss recovery (TDR / driver upgrade): makeResources records the
@@ -1149,6 +1150,10 @@ pub const Renderer = struct {
 
         if (gdip.GdipCreateFont(family, font_size_px, gdip.FontStyleRegular, gdip.UnitPixel, &self.font) != gdip.Ok)
             return error.GdiplusFailed;
+        // The GDI+ font's own line spacing: the cell-centering offset in
+        // drawChunk mirrors the D2D path (which centers the DWrite line box).
+        _ = gdip.GdipGetFontHeightGivenDPI(self.font, dpi, &self.gdip_line_h);
+        if (self.gdip_line_h <= 0) self.gdip_line_h = font_size_px;
 
         // Tab stops every 4 em so tabs align to columns (tab_size = 4).
         var tab_stops: [16]f32 = undefined;
@@ -1562,7 +1567,11 @@ pub const Renderer = struct {
             );
             return self.measureUtf16(chunk, chunk.len);
         }
-        var rect = gdip.RectF{ .X = x, .Y = y, .Width = 10000.0, .Height = 10000.0 };
+        // Center the GDI+ line box inside the cell exactly like the D2D path
+        // centers the DWrite line box — without it, centered text (dialog
+        // buttons/header) sat low and the GDI+ pixel-parity tests failed.
+        const top = y + @floor((self.line_height - self.gdip_line_h) * 0.5);
+        var rect = gdip.RectF{ .X = x, .Y = top, .Width = 10000.0, .Height = 10000.0 };
         _ = gdip.GdipDrawString(
             self.graphics,
             chunk.ptr,

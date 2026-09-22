@@ -326,7 +326,8 @@ pub fn overlayPaste(a: *App) void {
     for (text) |ch| {
         if (ch == '\r') continue; // CRLF collapses into the LF's space
         const c: u8 = if (ch == '\n') ' ' else ch;
-        if (len.* + 1 >= buf.len) break;
+        const need = std.unicode.utf8ByteSequenceLength(c) catch 1; // whole code point or skip
+        if (len.* + need >= buf.len) break;
         buf[len.*] = c;
         len.* += 1;
     }
