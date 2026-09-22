@@ -413,6 +413,90 @@ test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
     try std.testing.expect(cjk_w > 4.0 * r.line_height * 0.5);
 }
 
+test "d2d mixed CJK/Latin lines keep the line grid content-invariant" {
+    // Regression (user report: 中英文混排显示高度不一致). Unpinned, DWrite
+    // computes per-line metrics from the runs, so a line containing fallback
+    // CJK lays out ~11% taller than a Latin-only line (YaHei's taller ascent:
+    // 25.5 vs 23.0 px at 14pt/96dpi). DrawTextW happens to place runs on the
+    // FORMAT's baseline, so the rendered grid hides the drift today - the
+    // assertions below lock BOTH layers: rendered ink (the user-visible
+    // property) and layout metrics (GetLineMetrics consumers, multi-line
+    // layouts). focus derives line_height from the MAIN font only;
+    // SetLineSpacing(UNIFORM) gives DWrite the same invariant.
+    const th = theme.Theme{};
+    var r: render.Renderer = .{};
+    try r.startup();
+    r.tryUpgradeToD2d();
+    defer r.shutdown();
+    if (r.backend != .d2d) return error.SkipZigTest;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
+    defer r.destroyBackBuffer();
+    var font_name: [64:0]u16 = @splat(0);
+    const fn_len = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
+    font_name[fn_len] = 0;
+    try r.makeResources(@ptrCast(&font_name), th);
+    const fmt = r.text_format orelse return error.SkipZigTest;
+
+    const latin = std.unicode.utf8ToUtf16LeStringLiteral("Mg");
+    var mixed_buf: [8]u16 = undefined;
+    const mixed_len = try std.unicode.utf8ToUtf16Le(mixed_buf[0..], "M\u{4E2D}g");
+    const mixed = mixed_buf[0..mixed_len];
+
+    const m_latin = render.dwriteLineMetrics(fmt, latin);
+    const m_mixed = render.dwriteLineMetrics(fmt, mixed);
+
+    try std.testing.expect(m_latin.height > 0);
+
+    // RENDERED ink first (the user-visible symptom), then the layout metrics
+    // underneath: draw both lines at the same y and compare the leading-gg
+    // ink tops - what the user actually sees.
+    const alloc = std.testing.allocator;
+    const inkTop = struct {
+        fn f(rr: *render.Renderer, a: std.mem.Allocator, text: []const u8, bg: u32) !usize {
+            rr.beginFrame();
+            rr.clear(bg);
+            rr.drawText(text, 4, 4, rr.white_brush);
+            const px = try rr.readbackPixels(a);
+            defer a.free(px);
+            const wpx = 320;
+            // leading-gg window: two Fira advances (~0.6em each) from x=4
+            const adv = rr.measureText("g");
+            const winR: usize = @intFromFloat(4.0 + 2.0 * adv);
+            var top: usize = 9999;
+            for (0..64) |y| {
+                var x = @as(usize, 4);
+                while (x < winR) : (x += 1) {
+                    if ((px[y * wpx + x] & 0x00FFFFFF) != (bg & 0x00FFFFFF)) {
+                        top = @min(top, y);
+                        break;
+                    }
+                }
+            }
+            return top;
+        }
+    }.f;
+    const top_latin = try inkTop(&r, alloc, "gggg", th.background);
+    const top_mixed = try inkTop(&r, alloc, "gg\u{4E2D}gg", th.background);
+    if (top_latin != top_mixed) {
+        std.debug.print("rendered ink drift: latin gg top={d}, mixed gg top={d}\n", .{ top_latin, top_mixed });
+    }
+    try std.testing.expect(top_latin < 9999);
+    try std.testing.expect(top_latin == top_mixed);
+
+    if (m_latin.height != m_mixed.height or m_latin.baseline != m_mixed.baseline) {
+        std.debug.print("line metrics drift: latin h={d} b={d}  mixed h={d} b={d}\n", .{ m_latin.height, m_latin.baseline, m_mixed.height, m_mixed.baseline });
+    }
+    try std.testing.expectEqual(m_latin.height, m_mixed.height);
+    try std.testing.expectEqual(m_latin.baseline, m_mixed.baseline);
+
+    // The pinned grid must also match what makeDWriteFormat probed with
+    // ("Mg"): the editor line_height / dw_baseline the paint path uses.
+    try std.testing.expectEqual(r.dw_line_h, m_mixed.height);
+    try std.testing.expectEqual(r.dw_baseline, m_mixed.baseline);
+}
+
 test "d2d windowed swapchain present path works" {
     // The completion criterion for the D2D backend: presentation through a
     // flip-model swapchain (CopyResource canvas -> back buffer, then

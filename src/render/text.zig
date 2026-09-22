@@ -469,6 +469,22 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
     return width;
 }
 
+/// Line metrics (height + baseline) DWrite reports for `units` laid out on
+/// `format`. Zero height when the layout could not be created. The regression
+/// test for the mixed-script line grid reads this; makeDWriteFormat probes
+/// with it too.
+pub fn dwriteLineMetrics(format: *gdip.IDWriteTextFormat, units: []const u16) struct { height: f32, baseline: f32 } {
+    var layout: ?*gdip.IDWriteTextLayout = null;
+    if (dw_factory.?.lpVtbl[0].CreateTextLayout.?(dw_factory.?, units.ptr, @intCast(units.len), format, 1e6, 1e6, &layout) != 0)
+        return .{ .height = 0, .baseline = 0 };
+    defer _ = layout.?.lpVtbl[0].Release.?(layout);
+    var lm: [1]gdip.DWRITE_LINE_METRICS = undefined;
+    var lm_count: u32 = 0;
+    if (layout.?.lpVtbl[0].GetLineMetrics.?(layout.?, &lm, 1, &lm_count) != 0 or lm_count == 0)
+        return .{ .height = 0, .baseline = 0 };
+    return .{ .height = lm[0].height, .baseline = lm[0].baseline };
+}
+
 /// DWrite text format + line metrics for the d2d backend (Renderer.text_format,
 /// dw_line_h, dw_baseline, line_height).
 pub fn makeDWriteFormat(self: anytype, font_size_px: f32) !void {
@@ -501,16 +517,23 @@ pub fn makeDWriteFormat(self: anytype, font_size_px: f32) !void {
 
     // Line metrics from a one-line layout: line height drives the grid,
     // the baseline positions text inside the (taller) editor line box.
-    var layout: ?*gdip.IDWriteTextLayout = null;
     const probe = std.unicode.utf8ToUtf16LeStringLiteral("Mg");
-    if (dw_factory.?.lpVtbl[0].CreateTextLayout.?(dw_factory.?, probe.ptr, 2, format.?, 1e6, 1e6, &layout) != 0)
-        return error.DWriteFailed;
-    defer _ = layout.?.lpVtbl[0].Release.?(layout);
-    var lm: [1]gdip.DWRITE_LINE_METRICS = undefined;
-    var lm_count: u32 = 0;
-    if (layout.?.lpVtbl[0].GetLineMetrics.?(layout.?, &lm, 1, &lm_count) != 0 or lm_count == 0)
-        return error.DWriteFailed;
-    self.dw_line_h = lm[0].height;
-    self.dw_baseline = lm[0].baseline;
-    self.line_height = lm[0].height * line_height_scale;
+    const m = dwriteLineMetrics(format.?, probe);
+    if (m.height == 0) return error.DWriteFailed;
+    self.dw_line_h = m.height;
+    self.dw_baseline = m.baseline;
+    self.line_height = m.height * line_height_scale;
+
+    // Pin the line grid: by default DWrite sizes each line from its runs, so
+    // a fallback CJK run (taller ascent - YaHei pushes it ~2.5px at 14pt)
+    // sinks that line's baseline below every Latin-only line - the
+    // mixed-script height drift. focus derives line_height from the main
+    // font alone; UNIFORM forces height+baseline onto every layout whatever
+    // the content. Set AFTER the probe above (which reads the natural box).
+    _ = format.?.lpVtbl[0].SetLineSpacing.?(
+        format.?,
+        gdip.DWRITE_LINE_SPACING_METHOD_UNIFORM,
+        m.height,
+        m.baseline,
+    );
 }

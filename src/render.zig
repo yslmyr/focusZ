@@ -37,6 +37,7 @@ const asRenderTarget = text.asRenderTarget;
 // Text pipeline public surface (implementations in src/render/text.zig).
 pub const toUtf16 = text.toUtf16;
 pub const fallbackGlyphAvailable = text.fallbackGlyphAvailable;
+pub const dwriteLineMetrics = text.dwriteLineMetrics;
 pub const utf16CodepointUnits = text.utf16CodepointUnits;
 pub const utf16CodepointBytes = text.utf16CodepointBytes;
 
@@ -1080,8 +1081,12 @@ pub const Renderer = struct {
         self.theme_bg = theme.background;
         // Device-loss recovery re-runs makeResources with these.
         self.last_theme = theme;
-        var fam_len: usize = 0;
-        while (fam_len < self.last_family.len - 1 and fallback_family[fam_len] != 0) : (fam_len += 1) {}
+    var fam_len: usize = 0;
+    while (fam_len < self.last_family.len - 1 and fallback_family[fam_len] != 0) : (fam_len += 1) {}
+    // recoverDeviceLost re-enters with last_family itself; copying it onto
+    // itself aliases and panics in ReleaseSafe. The buffer already holds
+    // the family in that case, so the copy is only for fresh callers.
+    if (@intFromPtr(fallback_family) != @intFromPtr(&self.last_family))
         @memcpy(self.last_family[0..fam_len], fallback_family[0..fam_len]);
 
         const dpi = desktopDpi();

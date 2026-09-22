@@ -1,5 +1,44 @@
 # focusZ (Zig + GDI+)
 
+## 中英文混排"行高不一致"排查：钉死 DWrite 行度量 + 设备恢复自别名崩溃（用户实机报告，2026-09-22）
+
+**现象**：编辑器中英文混排显示高度不一致。
+
+**排查结论（像素级实测，orca computeruse 截图 + 帧转储 + node 扫描）**：
+1. **行网格在渲染层不漂移**——gggg / gg中gg / gggg 三行的行首 gg 格内墨迹偏移
+   实测 **0px**（96dpi 测试环境、200% DPI 实机窗口、GDI+ 后端三处一致），修复前后相同：
+   `D2D1RenderTarget::DrawTextW` 把 run 画在 **format 基字体**的基线上，回退 run
+   只按自身字形相对该基线出墨，行位置不随内容移动。
+2. **真正的漂移在 layout 层**：不钉行距时 DWrite 按行内 run 计算每行度量，含回退 CJK
+   的行比纯拉丁行**高 ~11%**（14pt/96dpi 实测 25.49 vs 22.97，基线 19.75 vs 17.23）。
+   渲染路径今天恰好不读它，但任何 `GetLineMetrics` 消费方/多行 layout 一用就现形。
+3. 混排行里**中文字形本身**相对英文的高低/字重差（中字下探基线 ~0.29em、笔画偏细）是
+   YaHei×Fira Code Retina 的字体固有度量，与 Edge（同为 DWrite、同字体回退链）一致，
+   非行错位、非 focusZ 缺陷；GDI+ 路径的中字则偏小居中——两后端字形外观略异，行网格同齐。
+
+**对照 focus**：`main.jai` 的 `line_height = floor(font_main.default_line_spacing *
+line_height_scale_percent/100)`——行高只由主字体决定，与行内容无关。DWrite 需要
+`SetLineSpacing(UNIFORM)` 才有同样的不变量。
+
+**修法**：
+1. `render/text.zig makeDWriteFormat`：先用 "Mg" 探针读自然行盒（dw_line_h/dw_baseline/
+   line_height 的来源），随后 `SetLineSpacing(UNIFORM, height, baseline)` 钉死——
+   此后 DWrite 对任何内容的 layout 都用主字体行网格。
+2. 顺手修 `render.zig recoverDeviceLost`：设备丢失恢复把 `last_family` 自己传回
+   `makeResources`，`@memcpy` 自别名在 ReleaseSafe 直接 panic（基线上的 swapchain
+   测试即崩）——同指针时跳过拷贝。
+
+**红/绿**：新测试 `d2d mixed CJK/Latin lines keep the line grid content-invariant`
+——渲染墨迹断言（gggg 与 gg中gg 同 y 绘制、行首 gg 墨迹顶相等）+ `GetLineMetrics`
+断言（latin/mixed 行高与基线相等）；撤掉 SetLineSpacing 时 metrics 断言红
+（25.49≠22.97）、渲染断言绿（与排查结论 1 一致）。`test-render` 99/99
+（swapchain 测试不再崩）、`test` 全绿。
+
+**实机**：`tools/repro_mixline.ps1`（起 exe + CRLF fixture + FOCUSZ_FRAME_DUMP +
+poke）+ `tools/_mixline_scan.mjs`（模色背景/亮度阈值分带、行号簇剔除、格内偏移判定）；
+orca 截图转裸帧同扫。注意 D2D 的 app 自身 readback 在锁屏/翻转模型下可能全黑
+（已知症状），此时用截图路径。主目录 exe 已同步。
+
 ## 脏文件退出"无法退出"→ 自绘按钮对话框（用户实机报告 + 验收迭代，2026-09-22）
 
 **现象**：新建文件（Ctrl+N）改脏后点 X，程序看起来死住——没有对话框、按键也不响应；
