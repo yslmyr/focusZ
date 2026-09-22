@@ -2171,6 +2171,38 @@ test "caret client position uses the wrap segment row" {
     try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(base))), caretClientPos(a).y);
 }
 
+test "caret x resets to the wrap segment start when crossing a wrap boundary" {
+    // User report: 折行后光标移到行末再右移，到了下一行但横向位置还在折行前
+    // 的地方. The caret x used to measure the prefix from the LINE START, so
+    // a caret one char into segment k sat (k segments) too far right. It must
+    // measure within the segment: one char into segment 1 = one char from the
+    // text origin. caretClientPos is the shared geometry (paint + IME anchor).
+    var fx: CaretFx = .{};
+    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30));
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout();
+    const cpr = viewport.wrapCharsPerRow(a);
+    var content_buf: [8192]u8 = undefined;
+    const content = a.workspace.buffer.lineSlice(0, &content_buf);
+    var starts: [256]usize = undefined;
+    const nsegs = @import("paint.zig").wrapSegments(content, cpr, &starts);
+    try std.testing.expect(nsegs >= 2);
+    const seg = 1;
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1); // one char into segment 1
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+
+    const r = paneRect(a, 0);
+    const text_left = r.x + gutterWidth(a) + padLeft(a);
+    const want_x = @floor(text_left + a.renderer.measureText("a")); // one char into the segment
+    const got = caretClientPos(a).x;
+    if (@abs(@as(i32, got) - @as(i32, @intFromFloat(want_x))) > 2) {
+        std.debug.print("wrap caret x: got {d}, want ~{d} (segment start {d}, cpr {d})\n", .{ got, @as(i32, @intFromFloat(want_x)), starts[seg], cpr });
+    }
+    try std.testing.expect(@abs(@as(i32, got) - @as(i32, @intFromFloat(want_x))) <= 2);
+}
+
 test "caret client position keeps the sub-row scroll remainder" {
     // During the wheel tween the content sits on a fractional pixel; the IME
     // anchor must carry that remainder, otherwise the candidate list lags a

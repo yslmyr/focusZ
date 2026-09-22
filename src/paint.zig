@@ -479,16 +479,40 @@ pub fn caretRowOffset(a: *App, lc: anytype) usize {
     return lc.line -| a.workspace.editor.viewport.scroll_line;
 }
 
+/// Horizontal width of the prefix UP TO `col` measured WITHIN the caret's
+/// wrap segment: with wrap on, the segment start (not the line start) is the
+/// origin — measuring from the line start made a caret that crossed a wrap
+/// boundary land at its pre-wrap horizontal position (user report). Without
+/// wrap this is the plain line prefix.
+pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
+    const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
+    var from_col: usize = 0;
+    if (a.layout.line_wrap) {
+        const cpr = wrapCharsPerRow(
+            a,
+        );
+        var lb: [8192]u8 = undefined;
+        var lb_heap: ?[]u8 = null;
+        defer if (lb_heap) |h| a.allocator.free(h);
+        const content = lineContentBig(a, lc.line, &lb, &lb_heap);
+        var seg_starts: [256]usize = undefined;
+        const nsegs = wrapSegments(content, cpr, &seg_starts);
+        var k: usize = 0;
+        while (k + 1 < nsegs and seg_starts[k + 1] <= col) k += 1;
+        from_col = seg_starts[k];
+    }
+    return measurePrefixBytes(a, line_start + from_col, col - from_col);
+}
+
 /// Caret block top-left in CLIENT pixels (floating point) for the pane drawn
 /// at (origin_x, origin_y) with the sub-row vertical offset `yoff`.
 /// `row_off` comes from caretRowOffset. Was inline in drawPaneBody:
 /// x = textOriginX + measurePrefixBytes(line_start, col),
 /// y = draw_y0 + padTop + row_off * lineHeight + scroll_yoff.
 pub fn caretOrigin(a: *App, origin_x: f32, origin_y: f32, yoff: f32, lc: anytype, row_off: usize) struct { x: f32, y: f32 } {
-    const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
     return .{
         .x = origin_x + gutterWidth(a) + padLeft(a) - a.workspace.editor.viewport.scroll_x +
-            measurePrefixBytes(a, line_start, lc.col),
+            caretPrefixWidth(a, lc, lc.col),
         .y = origin_y + padTop(a) + @as(f32, @floatFromInt(row_off)) * lineHeight(a) + yoff,
     };
 }
@@ -1072,14 +1096,13 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 const caret = caretOrigin(a, a.layout.draw_x0, a.layout.draw_y0, a.workspace.editor.viewport.scroll_yoff, lc, row_off);
                 const x = caret.x;
                 const y = caret.y;
-                const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
                 const line_end_byte = a.workspace.buffer.lineColToByte(lc.line, std.math.maxInt(usize));
                 var cw: f32 = 9.0 * a.renderer.dpi_scale;
                 var char_len: usize = 0;
                 if (cp.cursor < line_end_byte) {
                     const nxt = a.workspace.buffer.nextChar(cp.cursor);
                     char_len = nxt - cp.cursor;
-                    const w_full = measurePrefixBytes(a, line_start, lc.col + char_len);
+                    const w_full = caretPrefixWidth(a, lc, lc.col + char_len);
                     cw = w_full - (x - textOriginX(
                         a,
                     ));
