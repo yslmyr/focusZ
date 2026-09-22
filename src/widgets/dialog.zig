@@ -189,6 +189,27 @@ pub fn activeButtons(a: *const App) ?[]const Button {
 pub fn handleEvent(a: *App, ev: input.Event) bool {
     const which = activeDialog(a);
     if (which == .none) return false;
+    // Hover tracking (focus draw_button's hot state): hit-test the shared
+    // layout on every move and light the button under the pointer. Change-
+    // gated so wandering the message line costs no repaint.
+    if (ev.kind == .mouse_move) {
+        var hover: usize = std.math.maxInt(usize);
+        if (@import("../paint.zig").confirmDialogLayout(a)) |lay| {
+            const fx: f32 = @floatFromInt(ev.x);
+            const fy: f32 = @floatFromInt(ev.y);
+            for (lay.buttons[0..lay.count], 0..) |r, i| {
+                if (fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h) {
+                    hover = i;
+                    break;
+                }
+            }
+        }
+        if (a.confirm_hover != hover) {
+            a.confirm_hover = hover;
+            @import("../paint.zig").invalidate(a, a.window.hwnd);
+        }
+        return true; // modal: moves feed the dialog only
+    }
     // Buttons are clickable (focus draw_button answers on click; a click
     // OUTSIDE the box cancels - draw_generic_confirm_dialog's outside rule).
     if (ev.kind == .mouse_button) {
@@ -294,6 +315,7 @@ pub fn requestQuit(a: *App) void {
         if (ed.dirty) {
             a.quit_pending = true;
             a.quit_confirm.show();
+            a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
             // The dialog is its own surface now: any open command-bar overlay
             // comes down (focus closes its overlays for a modal dialog).
             @import("../overlay.zig").closeOverlay(a);
@@ -320,6 +342,7 @@ fn answer(a: *App, result: ?Result) void {
     a.confirm.close(r);
     a.overlay.kind = .none;
     a.overlay.len = 0;
+    a.confirm_hover = std.math.maxInt(usize);
     const em = @import("../editor_manager.zig");
     switch (r) {
         .ok, .ok_to_all => {
@@ -338,6 +361,7 @@ fn answer(a: *App, result: ?Result) void {
 /// Open the close confirm (the ONLY way the dialog becomes visible).
 pub fn openClose(a: *App) void {
     a.confirm.show();
+    a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
     @import("../overlay.zig").closeOverlay(a);
     a.window.last_input_tick = platform.nowTicks();
     @import("../paint.zig").invalidateNow(a, a.window.hwnd);

@@ -1183,6 +1183,72 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     try std.testing.expect(!a.quit_pending);
 }
 
+test "confirm dialog buttons track mouse hover" {
+    // focus draw_button's hot state: the button under the pointer lights up.
+    // The dialog tracks hover through mouse_move events against the SAME
+    // shared layout the painter and the click hit-test use, change-gated so
+    // wandering the message line costs no repaint.
+    const alloc = std.testing.allocator;
+    const dlg = @import("widgets/dialog.zig");
+    const confirmDialogLayout = @import("paint.zig").confirmDialogLayout;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    defer app_local.workspace.buffers.deinit(alloc);
+    try app_local.workspace.file_paths.append(alloc, null);
+    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    defer app_local.workspace.file_mtimes.deinit(alloc);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer app_local.workspace.had_crlf.deinit(alloc);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer app_local.workspace.editors.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+    app_local.window.client_w = 1200;
+    app_local.window.client_h = 800;
+
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), a.confirm_hover); // armed clean
+
+    // Moving over buttons[1] lights exactly that button.
+    const lay = confirmDialogLayout(a).?;
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_move, .x = @intFromFloat(lay.buttons[1].x + 3), .y = @intFromFloat(lay.buttons[1].y + 3) });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), a.confirm_hover);
+
+    // Moving off the button row clears the hover.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_move, .x = 4, .y = 4 });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), a.confirm_hover);
+
+    // Hover rides on the shared layout: the point that lights buttons[1] is
+    // inside the rect the click hit-test would also resolve to buttons[1].
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_move, .x = @intFromFloat(lay.buttons[1].x + 3), .y = @intFromFloat(lay.buttons[1].y + 3) });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), a.confirm_hover);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .x = @intFromFloat(lay.buttons[1].x + 3), .y = @intFromFloat(lay.buttons[1].y + 3), .pressed = true });
+    drainInputFrame(a);
+    try std.testing.expect(!a.quit_confirm.isActive()); // same geometry answers the click
+}
+
 test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean" {
     // focus's deferred quit: Save saves every dirty buffer and runs the quit
     // gate again - all clean quits, a still-dirty buffer (cancelled

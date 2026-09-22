@@ -1,5 +1,34 @@
 # focusZ (Zig + GDI+)
 
+## 确认框按钮无 hover 响应（用户报告，2026-09-22）
+
+**现象**：确认对话框的按钮不响应鼠标悬停——移上去没有任何视觉反馈。
+
+**对照 focus**：`draw.jai draw_button` 的即时态——`is_hovering_over(button_ui_id)`
+时底色 alpha 0.6→**0.7**（悬停变亮），按下时按钮下沉 1px；聚焦按钮另带描边环
+（上一批已做）。移植层的按钮是固定 tone 底色 + 点击命中，完全没有悬停态。
+
+**修法**：
+1. `dialog.handleEvent` 增加 `mouse_move` 分支：与绘制/点击**共用同一份
+   `confirmDialogLayout`** 做命中测试，更新 `App.confirm_hover`，**变化才
+   invalidate**（在消息行上游走零重绘）；弹框活跃时 move 事件被模态吞掉，
+   不再漏给滚动条等。
+2. `drawConfirmDialog` 对悬停按钮叠 `0x26FFFFFF` 亮罩（`fillRoundRectArgb`
+   现成的按帧刷子模式，不加主题槽）——移植层按钮是实色，用亮罩近似 focus
+   的 alpha 抬升。
+3. `requestQuit` / `openClose` / `resolve` 三处重置 hover，防跨弹框残留。
+
+**红/绿**：`main.zig` `confirm dialog buttons track mouse hover`（move 到
+buttons[1] → hover=1、移开 → none、同几何点击应答 Don't Save）；`test_render`
+`confirm dialog hover lifts the hovered button`（hover none vs hover 两帧真实
+paint 像素对比：悬停按钮内 **4675px 变化、按钮外 0px**——锁定"只有悬停的按钮
+变"）。`test-render` 101/101、`test` 全绿。GUI 目验受桌面其他窗口干扰
+（orca 截图两度捕到无关窗口），以像素测试为准。
+
+**测试基建注**：`paint(a, dc)` 用屏幕 DC 时按**桌面尺寸**出帧（`dcClientRect`），
+与 640x480 的布局假设错位——离屏渲染一律过兼容内存 DC（wheel 测试同坑）；
+冷帧直绘与热帧 strip blit 有亚像素 AA 差，像素对比前先空paint一帧预热。
+
 ## 中英文混排"行高不一致"排查：钉死 DWrite 行度量 + 设备恢复自别名崩溃（用户实机报告，2026-09-22）
 
 **现象**：编辑器中英文混排显示高度不一致。

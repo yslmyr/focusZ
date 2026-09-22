@@ -1571,6 +1571,12 @@ fn drawConfirmDialog(a: *App) void {
             r.fillRoundRect(rect.x - 2.0 * scale, rect.y - 2.0 * scale, rect.w + 4.0 * scale, rect.h + 4.0 * scale, radius, r.dialog_bg_brush);
         }
         r.fillRoundRect(rect.x, rect.y, rect.w, rect.h, radius, tone_brush);
+        if (i == a.confirm_hover) {
+            // focus draw_button: hovering lifts the fill (alpha 0.6 -> 0.7
+            // over the dialog background); the port's fills are opaque, so
+            // brighten with a light wash on top of the tone instead.
+            r.fillRoundRectArgb(rect.x, rect.y, rect.w, rect.h, radius, 0x26FFFFFF);
+        }
         r.drawText(b.label, rect.x + margin, rect.y + (rect.h - font_h) / 2.0, text_brush);
     }
 }

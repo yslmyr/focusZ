@@ -364,6 +364,11 @@ pub const App = struct {
     /// A quit is waiting on the quit_confirm answer (drawn as the confirm
     /// overlay with the quit wording, withdrawn by Cancel).
     quit_pending: bool = false,
+    /// Confirm-dialog button under the pointer (index into the active
+    /// dialog's buttons; maxInt = none). Tracked by dialog.handleEvent's
+    /// mouse_move so drawConfirmDialog can lift the hovered button - focus
+    /// draw_button's is_hovering_over state.
+    confirm_hover: usize = std.math.maxInt(usize),
 
     qpc_freq: u64 = 0,
 

@@ -497,6 +497,131 @@ test "d2d mixed CJK/Latin lines keep the line grid content-invariant" {
     try std.testing.expectEqual(r.dw_baseline, m_mixed.baseline);
 }
 
+test "confirm dialog hover lifts the hovered button" {
+    // focus draw_button: hovering a button lifts its fill (alpha 0.6 -> 0.7).
+    // The port paints the lift as a light wash over the tone color; drive the
+    // real paint twice (hover none vs hover on buttons[1]) and require the
+    // hovered button's pixels to change - and ONLY those to change.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    const cache_alloc = std.heap.page_allocator;
+    app_local.allocator = cache_alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+        app_local.layout.panes.deinit(alloc);
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer {
+        app_local.workspace.buffers.clearRetainingCapacity();
+        app_local.workspace.buffers.deinit(alloc);
+        app_local.workspace.editors.clearRetainingCapacity();
+        app_local.workspace.editors.deinit(alloc);
+    }
+    try app_local.workspace.file_paths.append(alloc, null);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer {
+        app_local.workspace.file_paths.clearRetainingCapacity();
+        app_local.workspace.file_paths.deinit(alloc);
+        app_local.workspace.file_mtimes.clearRetainingCapacity();
+        app_local.workspace.file_mtimes.deinit(alloc);
+        app_local.workspace.had_crlf.clearRetainingCapacity();
+        app_local.workspace.had_crlf.deinit(alloc);
+    }
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    app_local.window.client_w = 640;
+    app_local.window.client_h = 480;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    // Paint through a MEMORY DC: paint() sizes the frame from the DC's client
+    // rect, and the screen DC would render at desktop size instead of the
+    // 640x480 the layout below assumes (the wheel test hits the same trap).
+    const mem_dc = platform.createCompatibleDC(dc);
+    defer platform.deleteDC(mem_dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    app_local.viewport.char_advance = app_local.renderer.measureText("0");
+
+    editor.dirty = true;
+    @import("widgets/dialog.zig").requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    const lay = @import("paint.zig").confirmDialogLayout(a).?;
+    const btn = lay.buttons[1]; // "Don't Save" (destructive tone)
+    const bw: usize = @intCast(a.renderer.backSize().w);
+    const x0: usize = @intFromFloat(@max(0, btn.x));
+    const x1: usize = @intFromFloat(@min(@as(f32, @floatFromInt(app_local.window.client_w)), btn.x + btn.w));
+    const y0: usize = @intFromFloat(@max(0, btn.y));
+    const y1: usize = @intFromFloat(@min(@as(f32, @floatFromInt(app_local.window.client_h)), btn.y + btn.h));
+    try std.testing.expect(x1 > x0 and y1 > y0); // sane rect inside the frame
+
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    // Warm the strip cache: a cold render's directly-drawn lines differ from
+    // later cache-hit blits by sub-pixel AA (see the wheel test) and would
+    // swamp the wash comparison.
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    const before = try a.renderer.readbackPixels(alloc);
+    defer alloc.free(before);
+
+    app_local.confirm_hover = 1;
+    app_local.painter.need_full = true;
+    app_local.painter.invalidated = false;
+    paint(a, mem_dc);
+    const after = try a.renderer.readbackPixels(alloc);
+    defer alloc.free(after);
+
+    var diff_in: usize = 0;
+    var diff_out: usize = 0;
+    // classify with a 2px margin: the rounded fill's AA reaches half a pixel
+    // past the truncated int bbox
+    const mx0 = x0 -| 2;
+    const mx1 = @min(x1 + 2, bw);
+    const my0 = y0 -| 2;
+    const my1 = @min(y1 + 2, @as(usize, @intCast(a.renderer.backSize().h)));
+    for (after, 0..) |pa, idx| {
+        if (pa == before[idx]) continue;
+        const yy = idx / bw;
+        const xx = idx % bw;
+        if (xx >= mx0 and xx < mx1 and yy >= my0 and yy < my1) diff_in += 1 else diff_out += 1;
+    }
+    if (diff_in == 0 or diff_out != 0) {
+        var min_x: usize = 99999;
+        var max_x: usize = 0;
+        var min_y: usize = 99999;
+        var max_y: usize = 0;
+        for (after, 0..) |pa, idx| {
+            if (pa == before[idx]) continue;
+            const yy = idx / bw;
+            const xx = idx % bw;
+            if (xx < min_x) min_x = xx;
+            if (xx > max_x) max_x = xx;
+            if (yy < min_y) min_y = yy;
+            if (yy > max_y) max_y = yy;
+        }
+        std.debug.print("hover wash: in={d} out={d} (rect x{d}-{d} y{d}-{d}) diff bbox x{d}-{d} y{d}-{d}\n", .{ diff_in, diff_out, x0, x1, y0, y1, min_x, max_x, min_y, max_y });
+    }
+    try std.testing.expect(diff_in > 0); // the hovered button visibly lifts
+    try std.testing.expectEqual(@as(usize, 0), diff_out); // nothing else moves
+}
+
 test "d2d windowed swapchain present path works" {
     // The completion criterion for the D2D backend: presentation through a
     // flip-model swapchain (CopyResource canvas -> back buffer, then
