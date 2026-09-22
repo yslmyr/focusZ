@@ -1071,6 +1071,73 @@ test "horizontal scroll never draws text over the line numbers" {
     try std.testing.expectEqual(@as(usize, 0), leaked);
 }
 
+test "wrap-aware Up/Down move by visual row" {
+    // User report: 第一行折行后，从第二行上移直接跳到第一行开头（逻辑行），
+    // 应该到折行后的第一段. Up/Down must navigate VISUAL rows: within a
+    // wrapped line, from segment k to segment k-1/k+1 keeping the
+    // within-segment column; at segment 0 up goes to the PREVIOUS logical
+    // line's LAST segment.
+    var fx: CaretFx = .{};
+    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30));
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout();
+    const cpr = viewport.wrapCharsPerRow(a);
+    var content_buf: [8192]u8 = undefined;
+    const content = a.workspace.buffer.lineSlice(0, &content_buf);
+    var starts: [256]usize = undefined;
+    const nsegs = viewport.wrapSegments(content, cpr, &starts);
+    try std.testing.expect(nsegs >= 3);
+    const ed = a.workspace.editor;
+
+    // One char into segment 1 -> Up lands one char into segment 0.
+    ed.cursor = a.workspace.buffer.lineColToByte(0, starts[1] + 1);
+    ed.anchor = ed.cursor;
+    viewport.moveUpVisual(a, false);
+    const up_lc = a.workspace.buffer.byteToLineCol(ed.cursor);
+    try std.testing.expectEqual(@as(usize, 0), up_lc.line);
+    try std.testing.expectEqual(@as(usize, starts[0] + 1), up_lc.col);
+
+    // Back down returns to the same spot in segment 1.
+    viewport.moveDownVisual(a, false);
+    try std.testing.expectEqual(@as(usize, starts[1] + 1), a.workspace.buffer.byteToLineCol(ed.cursor).col);
+
+    // Line 1 ("x", single segment) -> Up goes to the LAST segment of line 0.
+    ed.cursor = a.workspace.buffer.lineColToByte(1, 0);
+    ed.anchor = ed.cursor;
+    viewport.moveUpVisual(a, false);
+    const lc0 = a.workspace.buffer.byteToLineCol(ed.cursor);
+    try std.testing.expectEqual(@as(usize, 0), lc0.line);
+    try std.testing.expectEqual(@as(usize, starts[nsegs - 1]), lc0.col);
+
+    // And Down from the last segment of line 0 returns to line 1.
+    viewport.moveDownVisual(a, false);
+    const lc1 = a.workspace.buffer.byteToLineCol(ed.cursor);
+    try std.testing.expectEqual(@as(usize, 1), lc1.line);
+    try std.testing.expectEqual(@as(usize, 0), lc1.col);
+}
+
+test "wrap mode never scrolls horizontally in ensureCursorVisible" {
+    // User report: 滚屏会导致编辑器内容与行号重叠显示. The wrap-unaware
+    // horizontal follow measured the LINE prefix (huge for deep columns) and
+    // pushed scroll_x up - shoving every row left over the numbers. Wrap
+    // pins scroll_x to zero.
+    var fx: CaretFx = .{};
+    try fx.setup(("abcdefghij" ** 40) ++ "\n" ++ ("x\n" ** 30));
+    defer fx.teardown();
+    const a = &fx.app;
+    a.layout.line_wrap = true;
+    fx.syncLayout();
+    // A caret deep in the wrapped line: its LINE prefix is far beyond the
+    // viewport width.
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, 300);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.viewport.scroll_x = 0;
+    viewport.ensureCursorVisible(a);
+    try std.testing.expectEqual(@as(f32, 0), a.workspace.editor.viewport.scroll_x);
+}
+
 test "d2d windowed swapchain present path works" {
     // The completion criterion for the D2D backend: presentation through a
     // flip-model swapchain (CopyResource canvas -> back buffer, then
@@ -2152,7 +2219,7 @@ test "caret client position uses the wrap segment row" {
     var content_buf: [8192]u8 = undefined;
     const content = a.workspace.buffer.lineSlice(0, &content_buf);
     var starts: [256]usize = undefined;
-    const nsegs = @import("paint.zig").wrapSegments(content, cpr, &starts);
+    const nsegs = @import("viewport.zig").wrapSegments(content, cpr, &starts);
     try std.testing.expect(nsegs >= 2); // 120 chars vs the estimated chars-per-row
     const seg = @min(nsegs - 1, 2);
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1);
@@ -2187,7 +2254,7 @@ test "caret x resets to the wrap segment start when crossing a wrap boundary" {
     var content_buf: [8192]u8 = undefined;
     const content = a.workspace.buffer.lineSlice(0, &content_buf);
     var starts: [256]usize = undefined;
-    const nsegs = @import("paint.zig").wrapSegments(content, cpr, &starts);
+    const nsegs = @import("viewport.zig").wrapSegments(content, cpr, &starts);
     try std.testing.expect(nsegs >= 2);
     const seg = 1;
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1); // one char into segment 1

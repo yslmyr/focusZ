@@ -478,6 +478,108 @@ pub fn visibleRows(a: *App) usize {
     )));
 }
 
+/// Split one line's content into wrap-segment START offsets (byte offsets
+/// within the line, snapped to UTF-8 char boundaries). Lives here (not in
+/// paint) because wrap-aware NAVIGATION needs it too.
+pub fn wrapSegments(content: []const u8, cpr: usize, starts: []usize) usize {
+    if (cpr == 0) return 1;
+    starts[0] = 0;
+    var n: usize = 1;
+    var pos: usize = 0;
+    while (pos < content.len) {
+        var seg_end = @min(pos + cpr, content.len);
+        // snap forward to a UTF-8 char boundary
+        while (seg_end < content.len and (content[seg_end] & 0xC0) == 0x80) seg_end += 1;
+        if (seg_end >= content.len) break;
+        pos = seg_end;
+        if (n >= starts.len) break;
+        starts[n] = pos;
+        n += 1;
+    }
+    return n;
+}
+
+/// The wrap segment containing `col` of `line`, plus per-segment facts.
+const WrapSeg = struct { start: usize, seg: usize, nsegs: usize, seg_len: usize };
+
+/// Line content with the >8KB heap path (paint.lineContentBig's twin; a
+/// separate copy because viewport cannot import paint — paint imports here).
+fn wrapLineContent(a: *App, line: usize, stack: []u8, heap: *?[]u8) []const u8 {
+    const need = a.workspace.buffer.lineLenNoNewline(line);
+    if (need <= stack.len) return a.workspace.buffer.lineSlice(line, stack);
+    heap.* = a.allocator.alloc(u8, need) catch return a.workspace.buffer.lineSlice(line, stack);
+    return a.workspace.buffer.lineSlice(line, heap.*.?);
+}
+
+fn wrapSegOf(a: *App, line: usize, col: usize) WrapSeg {
+    const cpr = wrapCharsPerRow(a);
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| a.allocator.free(h);
+    const content = wrapLineContent(a, line, &lb, &lb_heap);
+    var starts: [256]usize = undefined;
+    const nsegs = wrapSegments(content, cpr, &starts);
+    var k: usize = 0;
+    while (k + 1 < nsegs and starts[k + 1] <= col) k += 1;
+    const seg_end = if (k + 1 < nsegs) starts[k + 1] else content.len;
+    return .{ .start = starts[k], .seg = k, .nsegs = nsegs, .seg_len = seg_end - starts[k] };
+}
+
+/// Wrap-aware vertical navigation: Up/Down move by VISUAL row (wrap
+/// segment), keeping the within-segment column — on the fixed character grid
+/// that IS the visual column. Without wrap callers use editor.moveUp/moveDown.
+pub fn moveUpVisual(a: *App, shift: bool) void {
+    const ed = a.workspace.editor;
+    if (!shift and ed.hasSelection()) {
+        ed.cursor = ed.selection().start;
+        ed.anchor = ed.cursor;
+        return;
+    }
+    const lc = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const cur = wrapSegOf(a, lc.line, lc.col);
+    const rel = lc.col - cur.start;
+    var target_line = lc.line;
+    var target_col: usize = 0;
+    if (cur.seg > 0) {
+        const prev = wrapSegOf(a, lc.line, cur.start -| 1); // a column inside the previous segment
+        target_col = prev.start + @min(rel, prev.seg_len);
+    } else if (lc.line > 0) {
+        target_line = lc.line - 1;
+        const last = wrapSegOf(a, target_line, std.math.maxInt(usize)); // last segment
+        target_col = last.start + @min(rel, last.seg_len);
+    } else {
+        return; // top of document
+    }
+    ed.cursor = a.workspace.buffer.lineColToByte(target_line, target_col);
+    ed.anchor = ed.cursor;
+}
+
+pub fn moveDownVisual(a: *App, shift: bool) void {
+    const ed = a.workspace.editor;
+    if (!shift and ed.hasSelection()) {
+        ed.cursor = ed.selection().end;
+        ed.anchor = ed.cursor;
+        return;
+    }
+    const lc = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const cur = wrapSegOf(a, lc.line, lc.col);
+    const rel = lc.col - cur.start;
+    var target_line = lc.line;
+    var target_col: usize = 0;
+    if (cur.seg + 1 < cur.nsegs) {
+        const next = wrapSegOf(a, lc.line, cur.start + cur.seg_len + 1); // a column inside the next segment
+        target_col = next.start + @min(rel, next.seg_len);
+    } else if (lc.line + 1 < a.workspace.buffer.lineCount()) {
+        target_line = lc.line + 1;
+        const first = wrapSegOf(a, target_line, 0);
+        target_col = first.start + @min(rel, first.seg_len);
+    } else {
+        return; // bottom of document
+    }
+    ed.cursor = a.workspace.buffer.lineColToByte(target_line, target_col);
+    ed.anchor = ed.cursor;
+}
+
 pub fn ensureCursorVisible(a: *App) void {
     const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
     const rows = visibleRows(
@@ -486,7 +588,14 @@ pub fn ensureCursorVisible(a: *App) void {
     if (lc.line < a.workspace.editor.viewport.scroll_line) scrollToLineTarget(a, lc.line);
     if (lc.line >= a.workspace.editor.viewport.scroll_line + rows) scrollToLineTarget(a, lc.line - rows + 1);
 
-    // horizontal follow: keep the caret column inside the viewport
+    // Horizontal follow: wrap never scrolls horizontally (each row is already
+    // the wrapped width). The wrap-unaware line prefix here used to explode
+    // scroll_x and shove every row left over the line numbers (user report:
+    // 滚屏导致编辑器内容与行号重叠显示).
+    if (a.layout.line_wrap) {
+        a.workspace.editor.viewport.scroll_x = 0;
+        return;
+    }
     const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
     const cursor_px = measurePrefixBytes(a, line_start, lc.col);
     const view_w = @as(f32, @floatFromInt(a.window.client_w)) - gutterWidth(

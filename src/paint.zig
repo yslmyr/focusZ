@@ -419,26 +419,10 @@ fn drawPaneSplitters(a: *App) void {
 
 /// Compute wrap segment start offsets for a line's content.
 /// Returns count; starts[0] = 0, starts[k] are byte offsets.
-pub fn wrapSegments(content: []const u8, cpr: usize, starts: []usize) usize {
-    if (cpr == 0) return 1;
-    starts[0] = 0;
-    var n: usize = 1;
-    var pos: usize = 0;
-    while (pos < content.len) {
-        var seg_end = @min(pos + cpr, content.len);
-        // snap forward to a UTF-8 char boundary
-        while (seg_end < content.len and (content[seg_end] & 0xC0) == 0x80) seg_end += 1;
-        if (seg_end >= content.len) break;
-        pos = seg_end;
-        if (n >= starts.len) break;
-        starts[n] = pos;
-        n += 1;
-    }
-    return n;
-}
-
 /// Visual row offset of the cursor (col) when wrap is on: segments of
 /// lines [scroll_line, lc.line) plus the segment containing the column.
+pub const wrapSegments = viewport.wrapSegments;
+
 pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
     const cpr = wrapCharsPerRow(
         a,
@@ -451,14 +435,14 @@ pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
         var lb_heap: ?[]u8 = null;
         defer if (lb_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, ln, &lb, &lb_heap);
-        const nsegs = wrapSegments(content, cpr, &seg_starts);
+        const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
         row += nsegs;
     }
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
     defer if (lb_heap) |h| a.allocator.free(h);
     const content = lineContentBig(a, lc.line, &lb, &lb_heap);
-    const nsegs = wrapSegments(content, cpr, &seg_starts);
+    const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
     var k: usize = 0;
     while (k + 1 < nsegs and seg_starts[k + 1] <= lc.col) k += 1;
     return row + k;
@@ -496,7 +480,7 @@ pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
         defer if (lb_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, lc.line, &lb, &lb_heap);
         var seg_starts: [256]usize = undefined;
-        const nsegs = wrapSegments(content, cpr, &seg_starts);
+        const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
         var k: usize = 0;
         while (k + 1 < nsegs and seg_starts[k + 1] <= col) k += 1;
         from_col = seg_starts[k];
@@ -680,7 +664,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
         var content_heap: ?[]u8 = null;
         defer if (content_heap) |h| a.allocator.free(h);
         const content = lineContentBig(a, line, &line_buf, &content_heap);
-        const nsegs = wrapSegments(content, cpr, &seg_starts);
+        const nsegs = viewport.wrapSegments(content, cpr, &seg_starts);
 
         var seg: usize = 0;
         while (seg < nsegs) : (seg += 1) {
