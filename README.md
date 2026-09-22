@@ -1,5 +1,97 @@
 # focusZ (Zig + GDI+)
 
+## 脏文件退出"无法退出"→ 自绘按钮对话框（用户实机报告 + 验收迭代，2026-09-22）
+
+**现象**：新建文件（Ctrl+N）改脏后点 X，程序看起来死住——没有对话框、按键也不响应；
+很久以后底部冒出一行灰字提示（"弹出很慢，并且不是对话框形式"）。修复后再测："第一次点 X
+还是不出现，再点一次才出现"，且对话框"不在编辑器中央、没有阴影轮廓、与编辑器没有层次"。
+
+**真因**：
+1. `requestQuit`（X 按钮 WM_CLOSE / Alt+F4 汇入的唯一闸口）武装确认时只改内存状态，
+   **不排帧**；而空闲窗口没有任何重绘驱动（无光标闪烁定时器；磁盘轮询只在 mtime 翻转时画；
+   `overlay.handleKey` 尾部的 invalidate 在"刚打开"那一刻不会跑）。确认框要等无关事件
+   （改窗口大小/切焦点）逼出一次 WM_PAINT 才显示——在此之前它已用模态吞掉所有输入，
+   所以"像死机"。
+2. 首次点 X 仍不可见：普通 invalidate 依赖排队 WM_PAINT，真实标题栏点击路径上它可能被
+   按钮跟踪态压住。**改为 `invalidateNow` = invalidate + `UpdateWindow`**，绕过消息队列，
+   武装即呈现。
+
+**对照 focus**：确认框是自绘按钮对话框——`draw.jai draw_generic_confirm_dialog`
+（圆角盒 + 头部条 + 消息行 + 右对齐按钮行，focus 按钮带描边环；`draw_button` 点击即应答、
+点盒外 `close_dialog(.CANCEL)`）；文案与键位取 `widgets/unsaved_buffers.jai`
+（Save `Y/S/A`、Don't Save `D/N`、Cancel `ESC/C`）；语义是 deferred quit
+（`deferred_actions.jai defer_action_quit`：Save 先保存再退出）。原实现是底部一行 Y/N
+文字提示，且 Y=直接放弃退出。
+
+**修法**：
+1. `openOverlay` 补 `invalidate`（顺带修掉 Ctrl+F 查找栏"首字符输入前不可见"的同病）。
+2. 对话框做成组件：`dialog.zig GenericConfirmDialog` 的 `Button` 增加 `tone`
+   （warning/destructive/neutral → theme `ui_warning/ui_error/ui_neutral`，focus 默认色
+   F8AD34/772222/4C4C4C）；`paint.zig confirmDialogLayout`（**绘制与鼠标命中共用一份几何**，
+   滚动条 sbThumbGeom 的模式）+ `drawConfirmDialog`。
+3. 键位/语义照 focus：Enter=焦点按钮(Save)、Tab 循环、杂字符**只吞不应答**（原实现任意字符
+   取焦点答案，焦点换成 Save 后按个 x 就会保存+退出）；Save=逐个保存脏缓冲（未命名走
+   GetSaveFileNameW）后**重过退出闸**，仍有脏则重新弹框；Don't Save=放弃并退出；Cancel=撤回。
+   Ctrl+W 关闭确认同款三按钮。
+4. 同类排查：`save_all` 动作只翻 `workspace.active` 不切 buffer，会把当前缓冲内容写进所有
+   脏文件路径（P0 级数据损坏）→ 改 `activateBuffer` 全切换。
+5. 验收迭代：盒子居中于**编辑区**（客户区减状态栏）；阴影按 focus 原参数
+   （外扩 `char_x_advance*2`、贴边密度 50%——8 层 ×8.3% alpha 叠加近似 focus 的
+   shadow_dark 软边、**无**自加描边）；圆角 `floor(char_size/2)`；头部条顶圆角、底方角。
+
+**红/绿**：main.zig 两个测试——`quitting with a dirty buffer asks first...`（脏→确认、
+杂字符不应答、Esc 撤回、D 放过）与 `quitting with Save (Y) writes dirty buffers...`
+（Y 保存到盘后重过闸）；`zig build test` **77/77**、`test-render` **98/98**。
+
+**实机**（消息驱动，`tools/repro_quit.ps1`，含 `-NewFile` 走 Ctrl+N 的原始复现路径）：
+WM_CLOSE 与 Alt+F4 两条路径确认框 **100-170ms 自绘**（修复前 3s 不画）、D 应答 ~0.5s 退出、
+鼠标点 Don't Save 按钮退出、点盒外取消、Esc 撤回；几何实测盒子中心 674 对编辑区中心 675、
+顶角圆弧 dy0→inset 10、阴影剖面 40px 内 13,13,13→13,19,19。受控场景
+smoke/typing/overlay/cjk/global-keys **26 断言 0 失败**。
+
+**工程注**：`create_new_file` 的另一半（`editor_manager.newUntitledBuffer` 定义）当时未提交，
+一次 `git add src/actions.zig` 只把调用方扫进了提交 → HEAD 引用未定义符号、独立编译不过；
+后续提交补齐并用 `git worktree add` 干净检出验证 HEAD 可独立构建（0703f70 复现失败、
+补齐后通过）。
+
+## 双击选中单词对中文/标点/空白失效（用户实机报告，2026-09-22）
+
+**现象**：双击选词"失效"——英文单词正常，中文、标点、空白串毫无反应。
+
+**真因**：双击与 Ctrl+D 共用的词判定只认 ASCII 字节（`std.ascii.isAlphanumeric or '_'`，
+逐字节检查）。中文的 UTF-8 首字节永远不是 ASCII 字母 → 词扩展结果为空 → 直接不画选区。
+实机复现对照：同一二进制双击英文单词出现选中矩形（~+3400 像素），双击中文 ≈0；窗口类样式
+含 CS_DBLCLKS、消息链（collect→dispatch→mouseDoubleClick）逐层检查完好——坏的只有词分类。
+
+**对照 focus**：`editors.jai select_word` + `utils.jai get_char_type`——按码点分类
+（word=一切非分隔符码点，**CJK 全算**、数字、`_`；number=数字与 `.`，故 `3.14` 一段；
+space；other=换行），AND 收窄扫描、行边界停、点在词后标点/行尾/EOF 时**借左词**。
+
+**修法**：新增 `Buffer.codepointAt`（逐字节解码，间隙安全；注意 Zig 0.16
+`utf8CodepointSequenceLength` 收**码点值**，按首字节须用 `utf8ByteSequenceLength`）与
+`editor.selectWordAt`，双击与 Ctrl+D 两处共用。顺手按"检查所有同类"全量排查了
+highlight/search 的 ASCII 判定（属另两个子系统，未动）。
+
+**红/绿**：4 个新单测（CJK/标点/空白/借左词/3.14/行边界/空缓冲）先行写红；`test` **76/76**
+（当时总数）、`test-render` 双模式通过。
+
+**实机**：`tools/repro_dblclick.ps1`（SendMessageW 消息级双击 + 帧转储墨迹断言）——中文双击
+从 ≈0 变为 **+8341 像素**选中矩形，英文路径无回归。
+
+## 剪贴板 OpenClipboard 竞态静默丢弃复制/粘贴（回归中发现，2026-09-22）
+
+**现象**：`test-render` 的"popup 粘贴"用例偶发失败（98/98 → 97/98 一次）——真实剪贴板往返里
+`clipboardCopy("Y")` 写入失败，palette 粘贴读回上一次的 "42"。
+
+**真因**：Windows 剪贴板独占是瞬态竞态（剪贴板管理器、另一个编辑器窗口、刚被销毁的属主进程
+都会短暂持有），而 `clipboardWrite` / `clipboardReadUtf16` 对 `OpenClipboard` 失败一律
+**静默 return**——复制无声丢失（用户可见：Ctrl+C 偶尔什么也没复制）。
+
+**修法**：新增 `openClipboard(owner)`——5 次 × 10ms 有界重试（最坏 ~40ms，仅争用时），
+写/读都走它。
+
+**验证**：修复前在 kill 掉 app 实例后必现该失败；修复后连跑 3 次 `test-render` **98/98**。
+
 ## Ctrl+F 查找框直输英文无效、仅 IME 可进：overlay 吞字符键武装回声预算（用户实机报告，2026-09-11）
 
 **现象**：Ctrl+F 打开的查找框里直接敲英文**一个都不进**；切到输入法（中文模式）组字提交反而能正常入框。
