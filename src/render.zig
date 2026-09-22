@@ -218,6 +218,12 @@ pub const Renderer = struct {
     scrollbar_brush: ?Brush = null, // scrollbar thumb
     scrollbar_hover_brush: ?Brush = null, // thumb hovered/dragging
     scrollbar_track_brush: ?Brush = null, // scrollbar track
+    dialog_bg_brush: ?Brush = null, // confirm dialog box (theme.dialog_bg)
+    dialog_header_brush: ?Brush = null, // confirm dialog header strip
+    ui_default_brush: ?Brush = null, // dialog button text / focus outlines
+    ui_warning_brush: ?Brush = null, // "Save" button tone
+    ui_error_brush: ?Brush = null, // "Don't Save" button tone
+    ui_neutral_brush: ?Brush = null, // "Cancel" button tone
 
     // Owned back buffer + presentation. The frame surface is renderer-owned
     // so a backend can swap it (GDI+: compatible DC+bitmap; D2D: device
@@ -957,6 +963,9 @@ pub const Renderer = struct {
             &self.search_brush,          &self.indent_guide_brush,
             &self.list_hover_brush,      &self.scrollbar_brush,
             &self.scrollbar_hover_brush, &self.scrollbar_track_brush,
+            &self.dialog_bg_brush,       &self.dialog_header_brush,
+            &self.ui_default_brush,      &self.ui_warning_brush,
+            &self.ui_error_brush,        &self.ui_neutral_brush,
         }) |p| {
             if (p.*) |b| self.releaseBrush(b);
             p.* = null;
@@ -1188,6 +1197,12 @@ pub const Renderer = struct {
         self.makeBrush(theme.scrollbar, &self.scrollbar_brush);
         self.makeBrush(theme.scrollbar_hover, &self.scrollbar_hover_brush);
         self.makeBrush(theme.scrollbar_track, &self.scrollbar_track_brush);
+        self.makeBrush(theme.dialog_bg, &self.dialog_bg_brush);
+        self.makeBrush(theme.dialog_header, &self.dialog_header_brush);
+        self.makeBrush(theme.ui_default, &self.ui_default_brush);
+        self.makeBrush(theme.ui_warning, &self.ui_warning_brush);
+        self.makeBrush(theme.ui_error, &self.ui_error_brush);
+        self.makeBrush(theme.ui_neutral, &self.ui_neutral_brush);
 
         // One brush per token kind (focus Token_Type -> code_* theme colors).
         for (&self.token_brushes, 0..) |*b, i| {

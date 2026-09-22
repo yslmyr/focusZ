@@ -30,6 +30,17 @@ pub const Theme = struct {
     current_line: u32 = 0xFF141414,
     search: u32 = 0x66B48EAD,
     overlay_bg: u32 = 0xFF1E1E1E,
+    // Self-drawn confirm dialog (focus draw.jai draw_generic_confirm_dialog):
+    // box + header strip borrow the editor's grey ladder; the button tones are
+    // focus's defaults verbatim (config/default.focus-config, RRGGBBAA ->
+    // AARRGGBB): ui_warning F8AD34FF, ui_error 772222FF, ui_neutral 4C4C4CFF,
+    // ui_default (button text) BFC9DBFF.
+    dialog_bg: u32 = 0xFF242424,
+    dialog_header: u32 = 0xFF2E2E2E,
+    ui_default: u32 = 0xFFBFC9DB,
+    ui_warning: u32 = 0xFFF8AD34,
+    ui_error: u32 = 0xFF772222,
+    ui_neutral: u32 = 0xFF4C4C4C,
     window_border: u32 = 0x50_88_88_88, // translucent edge line for the borderless window
     // focus default (config/default.focus-config): FCEDFC26 (RRGGBBAA)
     // -> ARGB 0x26FCEDFC.

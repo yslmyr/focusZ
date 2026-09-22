@@ -43,7 +43,7 @@ Start-Sleep -Milliseconds 300
 $env:FOCUSZ_TRACE = Join-Path $PSScriptRoot 'trace.txt'
 Remove-Item $env:FOCUSZ_TRACE -ErrorAction SilentlyContinue
 $env:FOCUSZ_TEST_INPUT = '1'
-$env:FOCUSZ_BACKEND = 'gdip'
+
 $env:FOCUSZ_FRAME_DUMP = Join-Path $PSScriptRoot 'frame.raw'
 Remove-Item $env:FOCUSZ_FRAME_DUMP -ErrorAction SilentlyContinue
 Remove-Item ($env:FOCUSZ_FRAME_DUMP + '.size') -ErrorAction SilentlyContinue
@@ -112,15 +112,15 @@ $bmp.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
 Write-Output ("SHOT " + $png)
 
-# ---- answer Y: does the process exit? ------------------------------------
-[void][Drv]::PostKey($script:hw, 0x59, $false)
+# ---- answer D (Don't Save): does the process exit? ------------------------
+[void][Drv]::PostKey($script:hw, 0x44, $false)
 Start-Sleep -Milliseconds 60
-[void][Drv]::PostChar($script:hw, 0x59)
+[void][Drv]::PostChar($script:hw, 0x44)
 Start-Sleep -Milliseconds 60
-[void][Drv]::PostKey($script:hw, 0x59, $true)
+[void][Drv]::PostKey($script:hw, 0x44, $true)
 $exited = $proc.WaitForExit(5000)
-if ($exited) { Write-Output ("RESULT path=" + $Key + " exited-after-Y within " + [int]$sw.ElapsedMilliseconds + " ms total") }
+if ($exited) { Write-Output ("RESULT path=" + $Key + " exited-after-D within " + [int]$sw.ElapsedMilliseconds + " ms total") }
 else {
-  Write-Output ("RESULT path=" + $Key + " STILL RUNNING 5s after Y - cannot quit")
+  Write-Output ("RESULT path=" + $Key + " STILL RUNNING 5s after D - cannot quit")
   if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
 }

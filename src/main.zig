@@ -1104,8 +1104,12 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     // question; Alt+F4: raw PostQuitMessage that even skipped WM_DESTROY).
     // requestQuit is the single choke point; the dirty case must confirm,
     // and Cancel must withdraw the quit without touching the session.
+    // The confirm is focus's unsaved-buffers dialog (2026-09-22): buttons
+    // Save (Y/S/A) / Don't Save (D/N) / Cancel (Escape/C), Enter takes the
+    // FOCUSED button, and a stray letter answers nothing.
     const alloc = std.testing.allocator;
     const ev = @import("input/event.zig");
+    const dlg = @import("widgets/dialog.zig");
     var app_local: App = .{};
     app_local.allocator = alloc;
     const a: *App = &app_local;
@@ -1119,38 +1123,118 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    defer app_local.workspace.buffers.deinit(alloc);
     try app_local.workspace.file_paths.append(alloc, null);
     defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    defer app_local.workspace.file_mtimes.deinit(alloc);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer app_local.workspace.had_crlf.deinit(alloc);
     try app_local.workspace.editors.append(alloc, &editor);
     defer app_local.workspace.editors.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
-    // Dirty buffer: the quit turns into the confirm question.
+    // Dirty buffer: the quit turns into the dialog (no prompt bar anymore).
     editor.dirty = true;
-    @import("widgets/dialog.zig").requestQuit(a);
+    dlg.requestQuit(a);
     try std.testing.expect(a.quit_pending);
     try std.testing.expect(a.quit_confirm.isActive());
-    try std.testing.expectEqual(app_mod.OverlayKind.confirm, a.overlay.kind);
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqual(@as(usize, 0), a.quit_confirm.focused_button_index); // Enter = "Save", focus parity
 
-    // 'N' answers Cancel: the quit is withdrawn, the session keeps running.
+    // A stray letter answers NOTHING (a random 'x' must not save-and-quit).
     a.input.beginFrame();
-    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('N'), .vk = 'N' });
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('X'), .vk = 'X' });
+    drainInputFrame(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expect(a.quit_pending);
+
+    // Escape answers Cancel: the quit is withdrawn, the session keeps running.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .escape, .vk = 0x1B });
     drainInputFrame(a);
     try std.testing.expect(!a.quit_pending);
     try std.testing.expect(!a.quit_confirm.isActive());
-    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
     try std.testing.expectEqualStrings("hello\n", blk: {
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
 
+    // 'D' / 'N' answer Don't Save: the quit proceeds (headless finalQuit is
+    // inert with no window; the state says it went through).
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('N'), .vk = 'N' });
+    drainInputFrame(a);
+    try std.testing.expect(!a.quit_pending);
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expect(editor.dirty); // Don't Save discards in memory only
+
     // Clean buffers never show the dialog (with no window in the test the
     // destroy step is inert; the point is no confirm appears).
     editor.dirty = false;
-    @import("widgets/dialog.zig").requestQuit(a);
+    dlg.requestQuit(a);
     try std.testing.expect(!a.quit_confirm.isActive());
     try std.testing.expect(!a.quit_pending);
+}
+
+test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean" {
+    // focus's deferred quit: Save saves every dirty buffer and runs the quit
+    // gate again - all clean quits, a still-dirty buffer (cancelled
+    // save-as / failed save) re-arms the dialog instead of quitting.
+    const alloc = std.testing.allocator;
+    const ev = @import("input/event.zig");
+    const dlg = @import("widgets/dialog.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "typed before quitting\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.buffers.append(alloc, &buffer);
+    defer app_local.workspace.buffers.deinit(alloc);
+    try app_local.workspace.file_paths.append(alloc, try alloc.dupe(u8, "._quit_save_test.txt"));
+    defer {
+        alloc.free(app_local.workspace.file_paths.items[0].?);
+        _ = app_local.workspace.file_paths.pop();
+        app_local.workspace.file_paths.deinit(alloc);
+    }
+    try app_local.workspace.file_mtimes.append(alloc, null);
+    defer app_local.workspace.file_mtimes.deinit(alloc);
+    try app_local.workspace.had_crlf.append(alloc, false);
+    defer app_local.workspace.had_crlf.deinit(alloc);
+    try app_local.workspace.editors.append(alloc, &editor);
+    defer app_local.workspace.editors.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+    var wide: [24:0]u16 = @splat(0);
+    const wn = std.unicode.utf8ToUtf16Le(wide[0..], "._quit_save_test.txt") catch unreachable;
+    wide[wn] = 0;
+    defer _ = platform.deleteFile(@ptrCast(&wide));
+
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    // 'Y' = Save: writes the buffer, then the re-run gate finds it clean.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('Y'), .vk = 'Y' });
+    drainInputFrame(a);
+    try std.testing.expect(!editor.dirty);
+    try std.testing.expect(!a.quit_pending); // gate passed through (headless finalQuit is inert)
+    const saved = try @import("file_io.zig").loadFile(alloc, @ptrCast(&wide));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("typed before quitting\n", saved);
 }
 
 test "a consumed chord does not eat the next typed character" {

@@ -17,6 +17,7 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
+const dialog_mod = @import("widgets/dialog.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -160,6 +161,17 @@ pub fn invalidate(a: *App, hwnd: w.HWND) void {
     a.painter.need_full = true;
     a.painter.invalidated = true;
     platform.invalidate(.{ .handle = hwnd });
+}
+
+/// invalidate + SYNCHRONOUS present. For state the user must see the instant
+/// it arms (the quit confirm): the queued WM_PAINT an ordinary invalidate
+/// relies on can sit behind caption-button tracking on the real X-button
+/// path, and the first quit attempt then showed nothing (user report
+/// 2026-09-22). UpdateWindow dispatches WM_PAINT directly, bypassing the
+/// queue.
+pub fn invalidateNow(a: *App, hwnd: w.HWND) void {
+    invalidate(a, hwnd);
+    platform.updateWindow(.{ .handle = hwnd });
 }
 
 /// Only the scroll position changed — allow the incremental scroll path.
@@ -377,6 +389,10 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
     // Command palette / go-to-line overlay on top.
     if (a.overlay.kind != .none) {
         paintOverlay(a, wpx, hpx);
+    }
+    // The self-drawn confirm dialog (quit / close) sits above everything.
+    if (dialog_mod.activeDialog(a) != .none) {
+        drawConfirmDialog(a);
     }
     // No self-drawn window border: the native frame supplies the edge line.
 }
@@ -1387,12 +1403,7 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
     a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
 
-    const prompt: []const u8 = if (a.overlay.kind == .confirm and a.quit_pending)
-        // The quit confirm shares OverlayKind.confirm with the close
-        // confirm; only the wording differs (adversarial review r2, P0-6).
-        "Unsaved changes. Quit anyway? (Y/N)"
-    else
-        overlayPrompt(a.overlay.kind);
+    const prompt: []const u8 = overlayPrompt(a.overlay.kind);
     const px = padLeft(
         a,
     ) * 2;
@@ -1426,4 +1437,122 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
     ), prompt, a.renderer.line_no_brush, a.overlay.text[0..a.overlay.len], a.renderer.white_brush, cursorWidth(
         a,
     ), a.renderer.cursor_brush);
+}
+
+// ---- self-drawn confirm dialog (focus draw.jai draw_generic_confirm_dialog) ----
+
+pub const ConfirmRect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+/// The on-screen geometry of the ACTIVE confirm dialog. Paint and the mouse
+/// hit-test share one computation (the scrollbar's sbThumbGeom pattern), so a
+/// click always lands on the button the user sees. null when no dialog is up
+/// or the metrics are not ready (headless tests before first paint).
+pub const ConfirmLayout = struct {
+    box: ConfirmRect,
+    header_h: f32,
+    entry_y: f32,
+    entry_h: f32,
+    buttons: [8]ConfirmRect,
+    results: [8]dialog_mod.Result,
+    focused: usize = std.math.maxInt(usize),
+    count: usize,
+};
+
+pub fn confirmDialogLayout(a: *App) ?ConfirmLayout {
+    const buttons = dialog_mod.activeButtons(a) orelse return null;
+    if (buttons.len == 0 or buttons.len > 8) return null;
+    if (a.window.client_w <= 0 or a.window.client_h <= 0) return null;
+    const scale: f32 = @max(1.0, a.renderer.dpi_scale);
+    const lh: f32 = @max(1.0, a.renderer.line_height);
+    const margin: f32 = @floor(12.0 * scale);
+    const padding: f32 = @floor(4.0 * scale);
+    const wpx: f32 = @floatFromInt(a.window.client_w);
+    const hpx: f32 = @floatFromInt(a.window.client_h);
+    const button_h = lh + 2.0 * padding;
+    const header_h = lh + 2.0 * margin;
+    const entry_h = lh + 2.0 * padding;
+    var box_w = @min(@max(wpx * 0.3, 600.0 * scale), 1500.0 * scale);
+    box_w = @min(box_w, wpx - 2.0 * margin);
+    var box_h = header_h + margin + entry_h + margin + button_h + margin;
+    box_h = @min(box_h, hpx * 0.9);
+    // focus: bottom-anchored, ~100dpi above the window edge
+    const gap = @min(100.0 * scale, (hpx - box_h) / 2.0);
+    var lay: ConfirmLayout = .{
+        .box = .{
+            .x = @floor((wpx - box_w) / 2.0),
+            .y = @floor(hpx - box_h - gap),
+            .w = box_w,
+            .h = box_h,
+        },
+        .header_h = header_h,
+        .entry_y = 0,
+        .entry_h = entry_h,
+        .buttons = undefined,
+        .results = undefined,
+        .count = buttons.len,
+    };
+    lay.entry_y = lay.box.y + header_h + margin;
+    // Buttons fill the row right-to-left, buttons[0] (focus's "Save") ending
+    // at the right edge, siblings to its left (focus draw_button align=.right).
+    var right = lay.box.x + lay.box.w - margin;
+    const row_y = lay.box.y + lay.box.h - margin - button_h;
+    for (buttons, 0..) |b, i| {
+        const bw = a.renderer.measureText(b.label) + 2.0 * margin;
+        lay.buttons[i] = .{ .x = right - bw, .y = row_y, .w = bw, .h = button_h };
+        lay.results[i] = b.result;
+        right -= bw + margin / 2.0;
+    }
+    lay.focused = switch (dialog_mod.activeDialog(a)) {
+        .quit => a.quit_confirm.focused_button_index,
+        .close => a.confirm.focused_button_index,
+        .none => std.math.maxInt(usize),
+    };
+    return lay;
+}
+
+/// focus draw_generic_confirm_dialog: rounded box, header strip + divider,
+/// one message line, and a right-aligned button row; the focused button
+/// carries the outline ring (focus's draw_button outline).
+fn drawConfirmDialog(a: *App) void {
+    const lay = confirmDialogLayout(a) orelse return;
+    const r = &a.renderer;
+    const scale: f32 = @max(1.0, r.dpi_scale);
+    const margin: f32 = @floor(12.0 * scale);
+    const radius = 6.0 * scale;
+    const font_h: f32 = @max(1.0, r.font_px);
+    const header: []const u8 = switch (dialog_mod.activeDialog(a)) {
+        .quit => dialog_mod.QuitDialog.question(),
+        .close => dialog_mod.CloseDialog.question(),
+        .none => return,
+    };
+    const message: []const u8 = switch (dialog_mod.activeDialog(a)) {
+        .quit => dialog_mod.QuitDialog.message(),
+        .close => dialog_mod.CloseDialog.message(),
+        .none => return,
+    };
+
+    r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.box.h, radius, r.dialog_bg_brush);
+    // Header strip (square bottom edge against the divider).
+    r.fillRect(lay.box.x, lay.box.y, lay.box.w, lay.header_h, r.dialog_header_brush);
+    r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - font_h) / 2.0, r.ui_default_brush);
+    r.fillRect(lay.box.x, lay.box.y + lay.header_h - scale, lay.box.w, scale, r.back_brush);
+    r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - font_h) / 2.0, r.ui_default_brush);
+
+    const buttons = dialog_mod.activeButtons(a) orelse return;
+    for (buttons[0..lay.count], 0..) |b, i| {
+        const rect = lay.buttons[i];
+        const tone_brush = switch (b.tone) {
+            .warning => r.ui_warning_brush,
+            .destructive => r.ui_error_brush,
+            .neutral => r.ui_neutral_brush,
+        };
+        const text_brush = if (b.tone == .warning) r.back_brush else r.ui_default_brush;
+        if (i == lay.focused) {
+            // focus: outline rect (expand 4) + inner background, then the fill
+            r.fillRoundRect(rect.x - 4.0 * scale, rect.y - 4.0 * scale, rect.w + 8.0 * scale, rect.h + 8.0 * scale, radius + 4.0 * scale, r.ui_default_brush);
+            r.fillRoundRect(rect.x - 2.0 * scale, rect.y - 2.0 * scale, rect.w + 4.0 * scale, rect.h + 4.0 * scale, radius, r.dialog_bg_brush);
+        }
+        r.fillRoundRect(rect.x, rect.y, rect.w, rect.h, radius, tone_brush);
+        r.drawText(b.label, rect.x + margin, rect.y + (rect.h - font_h) / 2.0, text_brush);
+    }
 }

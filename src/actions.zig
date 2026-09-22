@@ -56,6 +56,7 @@ const runBuildIndex = @import("build_panel.zig").runBuildIndex;
 const killRunningBuild = @import("build_panel.zig").killRunningBuild;
 const invalidate = @import("paint.zig").invalidate;
 const isWordChar = @import("search.zig").isWordChar;
+const newUntitledBuffer = @import("editor_manager.zig").newUntitledBuffer;
 const openBufferList = @import("editor_manager.zig").openBufferList;
 const openFile = @import("editor_manager.zig").openFile;
 const openOverlay = @import("overlay.zig").openOverlay;
@@ -589,7 +590,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .new_line_above_without_breaking => a.workspace.editor.newLineAbove(a.workspace.buffer) catch {},
         .create_new_file, .create_new_file_in_side_pane => {
             if (action == .create_new_file_in_side_pane) splitPane(a, false);
-            openFile(a, "") catch {};
+            // focus create_new_file makes an empty UNTITLED buffer. Passing ""
+            // to openFile asked CreateFileW to open the empty path, which
+            // always fails, so the command silently did nothing.
+            newUntitledBuffer(a) catch {};
         },
         .cursor_go_back => {
             if (a.workspace.cursor_hist_pos > 1) {
@@ -668,16 +672,20 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .save_all => {
             var i: usize = 0;
+            // activateBuffer, not a bare `active = i`: saveFile reads
+            // a.workspace.buffer, which only activateBuffer swaps - the bare
+            // index flip saved the CURRENT buffer's bytes into every dirty
+            // file's path (same-class audit of the quit dialog's Save-All).
+            const saved = a.workspace.active;
             while (i < a.workspace.buffers.items.len) : (i += 1) {
                 if (a.workspace.file_paths.items[i] != null and a.workspace.editors.items[i].dirty) {
-                    const saved = a.workspace.active;
-                    a.workspace.active = i;
+                    activateBuffer(a, i);
                     saveFileNotify(
                         a,
                     );
-                    a.workspace.active = saved;
                 }
             }
+            if (a.workspace.active != saved) activateBuffer(a, saved);
             updateTitle(a, hwnd);
         },
         .open_file_directory => {

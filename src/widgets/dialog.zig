@@ -17,10 +17,15 @@ const App = app_mod.App;
 /// focus's Generic_Confirm_Dialog_Result.
 pub const Result = enum { uninitiated, pending, ok, ok_to_all, no_to_all, cancel };
 
+/// focus's button tones (UI_WARNING / UI_ERROR / UI_NEUTRAL): which theme
+/// brush paints the button. Decouples the widget from renderer brushes.
+pub const Tone = enum { warning, destructive, neutral };
+
 /// focus's Generic_Confirm_Dialog_Button.
 pub const Button = struct {
     label: []const u8,
     result: Result,
+    tone: Tone,
     key_codes: []const input.KeyCode,
 };
 
@@ -37,6 +42,11 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 
         pub fn question() []const u8 {
             return Details.question;
+        }
+
+        /// The body line under the header (focus's `message`).
+        pub fn message() []const u8 {
+            return Details.message;
         }
 
         /// Is the dialog on screen and waiting for an answer?
@@ -118,8 +128,11 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
                     }
                 }
             }
-            // Any other character takes the safe answer (the focused one).
-            return self.selectFocused();
+            // Any other character is just consumed: focus's dialog answers
+            // only through button key codes, and treating a stray letter as
+            // Enter would make a random 'x' trigger the FOCUSED button (now
+            // "Save" - it would save and quit).
+            return true;
         }
     };
 }
@@ -127,71 +140,137 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 // ---- the editor's confirm dialogs ----------------
 
 /// Close a buffer with unsaved changes (Ctrl+W on the dirty active buffer).
+/// focus uses the SAME unsaved-buffers dialog for closing as for quitting
+/// (draw.jai draw_unsaved_buffers_dialog): Save / Don't Save / Cancel.
 pub const CloseDetails = struct {
-    pub const question = "Unsaved changes. Close anyway? (Y/N)";
+    pub const question = "Unsaved file. Continue?";
+    pub const message = "Please decide what to do with this file:";
     pub const buttons = &[_]Button{
-        // FIRST button = the focused one = Enter's answer = the safe choice
-        .{ .label = "Cancel", .result = .cancel, .key_codes = &.{ .escape, input.KeyCode.fromAscii('N') } },
-        .{ .label = "Close", .result = .ok, .key_codes = &.{input.KeyCode.fromAscii('Y')} },
+        .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
+        .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
+        .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
     };
 };
 pub const CloseDialog = GenericConfirmDialog(CloseDetails);
 
 /// Quit with unsaved changes (the X button / Alt+F4, adversarial review r2
-/// P0-6): Y discards and quits, N/Escape withdraws the quit.
+/// P0-6). focus's unsaved-buffers wording and key map: Y/S/A save, D/N
+/// discard, Escape/C cancel - drawn as a self-painted button dialog.
 pub const QuitDetails = struct {
-    pub const question = "Unsaved changes. Quit anyway? (Y/N)";
+    pub const question = "Unsaved files. Continue?";
+    pub const message = "Please decide what to do with the following files:";
     pub const buttons = &[_]Button{
-        // FIRST button = the focused one = Enter's answer = the safe choice
-        .{ .label = "Cancel", .result = .cancel, .key_codes = &.{ .escape, input.KeyCode.fromAscii('N') } },
-        .{ .label = "Quit", .result = .ok, .key_codes = &.{input.KeyCode.fromAscii('Y')} },
+        .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
+        .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
+        .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
     };
 };
 pub const QuitDialog = GenericConfirmDialog(QuitDetails);
 
-/// Host glue: one key event while the close confirm is up.
-pub fn handleEvent(a: *App, ev: input.Event) bool {
-    if (a.quit_confirm.isActive()) return quitHandleEvent(a, ev);
-    if (!a.confirm.isActive()) return false;
-    if (ev.kind == .text_input) {
-        _ = a.confirm.handleText(ev.utf32);
-        answer(a, a.confirm.result);
-        return true;
-    }
-    if (ev.kind != .keyboard) return true; // modal: swallows pointer events too
-    _ = a.confirm.handleKey(ev);
-    answer(a, a.confirm.result);
-    return true;
+/// Which dialog is on screen (for paint + hit-testing).
+pub const ActiveDialog = enum { none, close, quit };
+
+/// The dialog currently waiting for an answer, and its buttons.
+pub fn activeDialog(a: *const App) ActiveDialog {
+    if (a.quit_confirm.isActive()) return .quit;
+    if (a.confirm.isActive()) return .close;
+    return .none;
 }
 
-/// Same glue for the quit variant: the answer either tears the app down or
-/// withdraws the pending quit.
-fn quitHandleEvent(a: *App, ev: input.Event) bool {
+pub fn activeButtons(a: *const App) ?[]const Button {
+    return switch (activeDialog(a)) {
+        .quit => QuitDetails.buttons,
+        .close => CloseDetails.buttons,
+        .none => null,
+    };
+}
+
+/// Host glue: one event while a confirm dialog is up.
+pub fn handleEvent(a: *App, ev: input.Event) bool {
+    const which = activeDialog(a);
+    if (which == .none) return false;
+    // Buttons are clickable (focus draw_button answers on click; a click
+    // OUTSIDE the box cancels - draw_generic_confirm_dialog's outside rule).
+    if (ev.kind == .mouse_button) {
+        if (ev.button == .mouse_left and ev.pressed) {
+            if (@import("../paint.zig").confirmDialogLayout(a)) |lay| {
+                const fx: f32 = @floatFromInt(ev.x);
+                const fy: f32 = @floatFromInt(ev.y);
+                var hit: ?Result = null;
+                for (lay.buttons[0..lay.count], 0..) |r, i| {
+                    if (fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h) {
+                        hit = lay.results[i];
+                        break;
+                    }
+                }
+                const outside = fx < lay.box.x or fx >= lay.box.x + lay.box.w or
+                    fy < lay.box.y or fy >= lay.box.y + lay.box.h;
+                resolve(a, which, hit orelse (if (outside) Result.cancel else Result.pending));
+            } else {
+                resolve(a, which, .cancel); // not laid out (never painted): treat as outside
+            }
+        }
+        return true; // modal: swallows the rest of the pointer stream
+    }
     if (ev.kind == .text_input) {
-        _ = a.quit_confirm.handleText(ev.utf32);
-        quitAnswered(a, a.quit_confirm.result);
+        const r = if (which == .quit) blk: {
+            _ = a.quit_confirm.handleText(ev.utf32);
+            break :blk a.quit_confirm.result;
+        } else blk: {
+            _ = a.confirm.handleText(ev.utf32);
+            break :blk a.confirm.result;
+        };
+        resolve(a, which, r);
         return true;
     }
     if (ev.kind != .keyboard) return true;
-    _ = a.quit_confirm.handleKey(ev);
-    quitAnswered(a, a.quit_confirm.result);
+    const r = if (which == .quit) blk: {
+        _ = a.quit_confirm.handleKey(ev);
+        break :blk a.quit_confirm.result;
+    } else blk: {
+        _ = a.confirm.handleKey(ev);
+        break :blk a.confirm.result;
+    };
+    resolve(a, which, r);
     return true;
 }
 
-/// Apply the quit dialog's answer. ok = discard and quit; anything pending
-/// keeps waiting; cancel withdraws the quit and keeps the session.
+/// Route an answer to the dialog that asked (quit vs close).
+fn resolve(a: *App, which: ActiveDialog, result: ?Result) void {
+    if (which == .quit) quitAnswered(a, result) else answer(a, result);
+}
+
+/// Apply the quit dialog's answer (focus's deferred quit: save-all first,
+/// the discard skips saving, cancel withdraws). Re-entrant: saving runs the
+/// quit gate again, so a cancelled/failed save re-asks instead of quitting.
 fn quitAnswered(a: *App, result: ?Result) void {
     if (result == null or result.? == .pending) return;
-    const quit = result.? == .ok;
-    a.quit_confirm.close(result.?);
+    const r = result.?;
+    a.quit_confirm.close(r);
     a.quit_pending = false;
     a.overlay.kind = .none;
     a.overlay.len = 0;
-    if (!quit) {
-        @import("../paint.zig").invalidate(a, a.window.hwnd);
-        return;
+    switch (r) {
+        .ok, .ok_to_all => saveAllDirtyForQuit(a),
+        .no_to_all => finalQuit(a),
+        else => @import("../paint.zig").invalidate(a, a.window.hwnd),
     }
-    finalQuit(a);
+}
+
+/// Save every dirty buffer (untitled ones prompt for a path, exactly like
+/// Ctrl+S), then run the quit gate again: all clean -> quit; anything still
+/// dirty (a cancelled prompt, a failed save) -> the dialog re-arms.
+fn saveAllDirtyForQuit(a: *App) void {
+    const em = @import("../editor_manager.zig");
+    const saved = a.workspace.active;
+    var i: usize = 0;
+    while (i < a.workspace.editors.items.len) : (i += 1) {
+        if (!a.workspace.editors.items[i].dirty) continue;
+        em.activateBuffer(a, i); // switches buffer/editor too - saveFile must see THIS buffer
+        em.saveFileNotify(a);
+    }
+    if (a.workspace.active != saved) em.activateBuffer(a, saved);
+    requestQuit(a);
 }
 
 /// The ONE place a quit may proceed (adversarial review r2, P0-6): every
@@ -214,32 +293,50 @@ pub fn requestQuit(a: *App) void {
         if (ed.dirty) {
             a.quit_pending = true;
             a.quit_confirm.show();
-            @import("../overlay.zig").openOverlay(a, .confirm);
+            // The dialog is its own surface now: any open command-bar overlay
+            // comes down (focus closes its overlays for a modal dialog).
+            @import("../overlay.zig").closeOverlay(a);
             a.window.last_input_tick = platform.nowTicks();
+            // SYNCHRONOUS paint: the user report (2026-09-22) was that the
+            // confirm never showed on the FIRST quit attempt - a queued
+            // WM_PAINT can sit behind caption-button tracking on the real
+            // X-button path. UpdateWindow bypasses the queue entirely.
+            @import("../paint.zig").invalidateNow(a, a.window.hwnd);
             return;
         }
     }
     finalQuit(a);
 }
 
-/// Apply the answer: only the focused/safe path keeps the buffer.
+/// Apply the close-buffer answer (focus's unsaved dialog on Ctrl+W):
+/// Save saves then closes, Don't Save closes discarding, Cancel withdraws.
+/// A save that was cancelled or failed leaves the buffer open.
 fn answer(a: *App, result: ?Result) void {
     if (result == null or result.? == .pending) return;
-    const close_anyway = result.? != .cancel and result.? != .uninitiated;
+    const r = result.?;
     const hwnd = a.window.hwnd;
-    a.confirm.close(result.?);
+    a.confirm.close(r);
     a.overlay.kind = .none;
     a.overlay.len = 0;
-    if (close_anyway) {
-        @import("../editor_manager.zig").closeBuffer(a, hwnd);
-    } else {
-        @import("../paint.zig").invalidate(a, hwnd);
+    const em = @import("../editor_manager.zig");
+    switch (r) {
+        .ok, .ok_to_all => {
+            em.saveFileNotify(a);
+            if (!a.workspace.editor.dirty) {
+                em.closeBuffer(a, hwnd);
+            } else {
+                @import("../paint.zig").invalidate(a, hwnd);
+            }
+        },
+        .no_to_all => em.closeBuffer(a, hwnd),
+        else => @import("../paint.zig").invalidate(a, hwnd),
     }
 }
 
 /// Open the close confirm (the ONLY way the dialog becomes visible).
 pub fn openClose(a: *App) void {
     a.confirm.show();
-    @import("../overlay.zig").openOverlay(a, .confirm);
+    @import("../overlay.zig").closeOverlay(a);
     a.window.last_input_tick = platform.nowTicks();
+    @import("../paint.zig").invalidateNow(a, a.window.hwnd);
 }
