@@ -593,7 +593,7 @@ pub fn syncImeFont(a: *App) void {
 /// Tokens of `content[s..e]` (a wrap segment), drawn at (tx0, y).
 pub fn drawSegTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y: f32) void {
     var toks: [64]highlight.Token = undefined;
-    const nt = highlight.tokenizeLine(content, &toks);
+    const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
     var t: usize = 0;
     while (t < nt) : (t += 1) {
         const tok = toks[t];
@@ -731,8 +731,9 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
                 );
                 const sw: i32 = @intFromFloat(@max(1.0, seg_span)); // wrap never scrolls horizontally
                 const sh: i32 = @intFromFloat(@max(1.0, lh));
+                const lang_bits = @as(u64, @intFromPtr(a.workspace.buffer.lang) & 0xFFFF);
                 const key = stripHash(content) ^ (@as(u64, seg) *% 0x9E3779B97F4A7C15) ^
-                    (@as(u64, @intFromFloat(text_w)) *% 0xC2B2AE3D27D4EB4F) ^ a.painter.strip_salt;
+                    (@as(u64, @intFromFloat(text_w)) *% 0xC2B2AE3D27D4EB4F) ^ (lang_bits *% 0xD6E8FEB86659FD93) ^ a.painter.strip_salt;
                 if (a.renderer.findStrip(key, sw, sh)) |bmp| {
                     a.renderer.drawStrip(bmp, textOriginX(
                         a,
@@ -762,7 +763,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
 /// GDI+ DrawString call pays full layout cost).
 pub fn drawLineTokens(a: *App, content: []const u8, tx0: f32, y: f32) void {
     var toks: [64]highlight.Token = undefined;
-    const nt = highlight.tokenizeLine(content, &toks);
+    const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
     if (nt == 0) {
         a.renderer.drawText(content, tx0, y, a.renderer.white_brush);
         return;
@@ -961,7 +962,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 const w_f = @max(@min(line_w, max_w), 1.0);
                 const sw: i32 = @intFromFloat(w_f);
                 const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripHash(content) ^ a.painter.strip_salt;
+                const key = stripHash(content) ^ (@as(u64, @intFromPtr(a.workspace.buffer.lang) & 0xFFFF) *% 0xD6E8FEB86659FD93) ^ a.painter.strip_salt;
                 // The strip holds the whole line when it fits under the cap; a
                 // capped (very long) line only works while the visible window is
                 // inside the strip's column range.

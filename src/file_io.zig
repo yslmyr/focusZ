@@ -311,32 +311,17 @@ fn isUtf16BeBom(b: []const u8) bool {
 
 /// Convert UTF-16 (byte-swapped for BE) bytes to a freshly allocated UTF-8 slice.
 fn utf16BytesToUtf8Alloc(allocator: Allocator, bytes: []const u8, comptime big_endian: bool) ![]u8 {
+    // Byte-swap into units and share the ONE surrogate-merging decoder
+    // (architecture review 2026-09-23: the merge formula was hand-copied).
     const n_units = bytes.len / 2;
-    const out = try allocator.alloc(u8, n_units * 3 + 1);
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < n_units) {
+    const units = try allocator.alloc(u16, n_units);
+    defer allocator.free(units);
+    for (units, 0..) |*u, i| {
         const lo = bytes[i * 2];
         const hi = bytes[i * 2 + 1];
-        const unit: u16 = if (big_endian) (@as(u16, lo) << 8) | hi else (@as(u16, hi) << 8) | lo;
-        var cp: u21 = unit;
-        i += 1;
-        if (unit >= 0xD800 and unit <= 0xDBFF and i < n_units) {
-            const lo2 = bytes[i * 2];
-            const hi2 = bytes[i * 2 + 1];
-            const unit2: u16 = if (big_endian) (@as(u16, lo2) << 8) | hi2 else (@as(u16, hi2) << 8) | lo2;
-            if (unit2 >= 0xDC00 and unit2 <= 0xDFFF) {
-                cp = 0x10000 + ((@as(u21, unit - 0xD800) << 10) | (unit2 - 0xDC00));
-                i += 1;
-            }
-        }
-        n += encodeOrFffd(cp, out[n..]);
+        u.* = if (big_endian) (@as(u16, lo) << 8) | hi else (@as(u16, hi) << 8) | lo;
     }
-    if (allocator.realloc(out, n)) |shrunk| {
-        return shrunk[0..n];
-    } else |_| {
-        return out[0..n];
-    }
+    return utf16ToUtf8Alloc(allocator, units);
 }
 
 /// Detect encoding and convert to UTF-8 when needed.

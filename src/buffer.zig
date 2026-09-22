@@ -15,6 +15,10 @@ const line_block = 256;
 
 pub const Buffer = struct {
     allocator: Allocator,
+    /// Per-document language (file-extension detect or manual pick); the
+    /// tokenizer takes it explicitly — a global cannot represent split panes
+    /// with different languages (architecture review 2026-09-23, P2).
+    lang: ?*const @import("langs_data.zig").Lang = null,
     text: []u8 = &.{}, // [0..gap_start) content | [gap_start..gap_start+gap_len) gap | tail
     gap_start: usize = 0,
     gap_len: usize = 0,

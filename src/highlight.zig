@@ -5,7 +5,10 @@
 const std = @import("std");
 const langs_data = @import("langs_data.zig");
 
-/// Active language for the current buffer (set by file extension).
+/// DEPRECATED global kept for the highlight tests' save/restore idiom; the
+/// production path passes the language EXPLICITLY per buffer (see
+/// Buffer.lang) — a global cannot represent split panes with different
+/// languages (architecture review 2026-09-23, P2 语言状态).
 pub var active_lang: ?*const langs_data.Lang = null;
 
 pub const TokenKind = enum {
@@ -77,14 +80,14 @@ fn inList(list: []const []const u8, word: []const u8) bool {
     return false;
 }
 
-fn isKeyword(word: []const u8) bool {
-    if (active_lang) |l| return inList(l.keywords, word);
+fn isKeyword(lang: ?*const langs_data.Lang, word: []const u8) bool {
+    if (lang) |l| return inList(l.keywords, word);
     return inList(&keywords, word);
 }
 
-/// Line-comment prefix for the active language.
-fn lineCommentPrefix() []const u8 {
-    if (active_lang) |l| return l.line_comment;
+/// Line-comment prefix for the given language.
+fn lineCommentPrefix(lang: ?*const langs_data.Lang) []const u8 {
+    if (lang) |l| return l.line_comment;
     return "//";
 }
 
@@ -139,9 +142,15 @@ fn followedByParen(line: []const u8, from: usize) bool {
 /// Tokenize one line. Returns the number of tokens written to out.
 /// Adjacent normal runs are merged into single tokens.
 pub fn tokenizeLine(line: []const u8, out: []Token) usize {
+    return tokenizeLineLang(line, active_lang, out);
+}
+
+/// Tokenize with an EXPLICIT language (the per-document state; the global
+/// above only backs this compatibility wrapper).
+pub fn tokenizeLineLang(line: []const u8, lang: ?*const langs_data.Lang, out: []Token) usize {
     var n: usize = 0;
     var i: usize = 0;
-    const lc = lineCommentPrefix();
+    const lc = lineCommentPrefix(lang);
     const block_comments = std.mem.eql(u8, lc, "//"); // C family only
 
     // Bounded emit : when out is full, merge the token into the
@@ -232,7 +241,7 @@ pub fn tokenizeLine(line: []const u8, out: []Token) usize {
             while (i < line.len and isIdentChar(line[i])) i += 1;
             const word = line[start..i];
             var kind: TokenKind = .identifier;
-            if (isKeyword(word)) {
+            if (isKeyword(lang, word)) {
                 kind = .keyword;
             } else if (inList(&modifier_keywords, word)) {
                 kind = .modifier;
