@@ -539,6 +539,13 @@ pub fn onProjectPick(a: *App, dir: []const u8) void {
     const alloc = a.allocator;
     if (a.layout.project_root) |old| alloc.free(old);
     a.layout.project_root = alloc.dupe(u8, dir) catch null;
+    // RELOAD the config with the new project root: the startup load ran
+    // BEFORE the session restored the root, so project focus-config settings
+    // (keymap/build commands) never applied to a restored/switched project
+    // (architecture review 2026-09-23, P2 项目配置启动顺序). The reload
+    // replaces the keymap/build-command slices; the replaced slices' strings
+    // are known to leak once per switch (documented, low frequency).
+    @import("config.zig").loadConfig(a);
     refreshFileList(
         a,
     ) catch {};
