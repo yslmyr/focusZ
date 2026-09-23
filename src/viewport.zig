@@ -521,14 +521,24 @@ pub fn wrapTextWidth(a: *App) f32 {
 // reinterpreted) is the FIRST VISIBLE ABSOLUTE VISUAL ROW: logical lines
 // span several visual rows and the view scrolls one ROW at a time. The row
 // table (first absolute row of every logical line + the total) backs every
-// row <-> line conversion; the key (edit serial, line count, wrap width,
-// wrap flag) rebuilds it on edits/resizes/toggle.
+// row <-> line conversion; the key (document identity, edit serial, line
+// count, wrap width, wrap flag) rebuilds it on switches/edits/resizes/
+// toggle.
 
 pub fn wrapTableKey(a: *App) u64 {
+    // Document identity (architecture review 2026-09-26, A7b): the buffer
+    // POINTER is mixed in at full width, so two same-shaped documents (same
+    // line count, edit serial 0, same width) can never share a table. The
+    // old key was purely content-shaped, and the App-level single table
+    // stuck to "whatever was drawn last" — pane-painting swaps
+    // workspace.buffer per pane, activatePane and closeBuffer re-point it
+    // directly — all masked only by activateBuffer's wrap_key=0 reset.
+    const doc: u64 = @intFromPtr(a.workspace.buffer);
     const bits: u64 = @as(u32, @bitCast(wrapTextWidth(a)));
     return a.workspace.buffer.edit_serial *% 0x9E3779B97F4A7C15 ^
         (@as(u64, a.workspace.buffer.lineCount()) << 1) ^
-        bits ^ @as(u64, @intFromBool(a.layout.line_wrap));
+        bits ^ @as(u64, @intFromBool(a.layout.line_wrap)) ^
+        (doc *% 0xC2B2AE3D27D4EB4F);
 }
 
 /// Build/reuse the wrap row table; returns the total visual row count.
