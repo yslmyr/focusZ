@@ -10,7 +10,26 @@ const platform = @import("platform/mod.zig");
 pub const FileError = error{ OpenFailed, ReadFailed, WriteFailed, SizeFailed, OutOfMemory };
 
 /// Read an entire file into a freshly allocated UTF-8 buffer.
+/// The source encoding a file was detected as. Loads always convert to
+/// UTF-8 in memory; the tag is recorded per slot so a save can tell the
+/// user the write is a CONVERSION, not a byte-identical save
+/// (rectification re-review #12).
+pub const Encoding = enum { utf8, utf8_bom, utf16le, utf16be, acp };
+
+pub fn sniffEncoding(raw: []const u8) Encoding {
+    if (isUtf8Bom(raw)) return .utf8_bom;
+    if (isUtf16LeBom(raw)) return .utf16le;
+    if (isUtf16BeBom(raw)) return .utf16be;
+    if (std.unicode.utf8ValidateSlice(raw)) return .utf8;
+    return .acp;
+}
+
 pub fn loadFile(allocator: Allocator, path_w: [*:0]const u16) FileError![]u8 {
+    return loadFileEnc(allocator, path_w, null);
+}
+
+/// loadFile with optional encoding detection out-param.
+pub fn loadFileEnc(allocator: Allocator, path_w: [*:0]const u16, enc_out: ?*Encoding) FileError![]u8 {
     const handle = platform.createFileW(
         path_w,
         w.GENERIC_READ,
@@ -41,6 +60,7 @@ pub fn loadFile(allocator: Allocator, path_w: [*:0]const u16) FileError![]u8 {
     }
     buf[read_total] = 0;
     // Encoding detection/conversion (BOM, UTF-8 validation, ACP fallback).
+    if (enc_out) |out| out.* = sniffEncoding(buf[0..read_total]);
     if (try convertToUtf8(allocator, buf[0..read_total])) |converted| {
         allocator.free(buf);
         return converted;

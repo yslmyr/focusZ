@@ -11,6 +11,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
 const build = @import("build_system.zig");
 const commands_mod = @import("commands.zig");
+const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
 const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
@@ -76,6 +77,10 @@ pub const BufferSlot = struct {
     path: ?[]u8 = null,
     had_crlf: bool = false,
     mtime: ?u64 = null,
+    /// The encoding the file was detected as on load. Saves always write
+    /// UTF-8; the save path surfaces this so a conversion is never silent
+    /// (rectification re-review #12).
+    encoding: file_io.Encoding = .utf8,
 };
 
 /// Focus's multi-editor manager: one slot list + the active slot's entries
@@ -376,6 +381,10 @@ pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
 /// paint and the dialog orchestration both carried identical clones,
 /// rectification re-review DRY note on paint.zig).
 pub fn activeDialog(a: *const App) confirm_mod.ActiveDialog {
+    // save_conflict outranks quit: it arms DURING a quit's save-all pass,
+    // and the user must answer the more immediate question first — after it
+    // closes the still-armed quit dialog takes the keyboard back.
+    if (a.save_conflict.isActive()) return .save_conflict;
     if (a.quit_confirm.isActive()) return .quit;
     if (a.confirm.isActive()) return .close;
     return .none;
@@ -384,6 +393,7 @@ pub fn activeDialog(a: *const App) confirm_mod.ActiveDialog {
 /// The armed dialog's button table, or null when none is armed.
 pub fn activeButtons(a: *const App) ?[]const confirm_mod.Button {
     return switch (activeDialog(a)) {
+        .save_conflict => confirm_mod.SaveConflictDetails.buttons,
         .quit => confirm_mod.QuitDetails.buttons,
         .close => confirm_mod.CloseDetails.buttons,
         .none => null,
@@ -404,6 +414,7 @@ pub const AsyncLoader = struct {
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     path: [1024:0]u16 = @splat(0),
     content: ?[]u8 = null, // allocated with page_allocator in the thread
+    encoding: file_io.Encoding = .utf8, // detected by the thread pre-conversion
 };
 
 pub const cursor_history = 256;
@@ -451,6 +462,9 @@ pub const App = struct {
     /// state, shown by dialog.requestQuit when any buffer is dirty
     /// (adversarial review r2, P0-6: neither exit path asked before).
     quit_confirm: confirm_mod.QuitDialog = .{},
+    /// Save-conflict variant: armed when a save would replace a file that
+    /// changed on disk since it was loaded (rectification re-review #11).
+    save_conflict: confirm_mod.SaveConflictDialog = .{},
     /// A quit is waiting on the quit_confirm answer (drawn as the confirm
     /// overlay with the quit wording, withdrawn by Cancel).
     quit_pending: bool = false,

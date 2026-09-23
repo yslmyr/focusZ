@@ -205,7 +205,7 @@ pub fn asyncLoadThread(a: *App) void {
     // page_allocator keeps the big-file load out of the tracked allocator;
     // file_io.loadFile restores BOM/UTF-16/ACP detection the duplicated
     // raw reader skipped (async loads of UTF-16/GBK files used to be mojibake).
-    const content = file_io.loadFile(std.heap.page_allocator, &a.loader.path) catch null;
+    const content = file_io.loadFileEnc(std.heap.page_allocator, &a.loader.path, &a.loader.encoding) catch null;
     a.loader.content = content;
     a.loader.done.store(true, .release);
     _ = platform.postMessage(a.window.hwnd, WM_APP_LOAD_DONE, 0, 0);
@@ -257,10 +257,11 @@ fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
     defer a.allocator.free(path8);
     const path_owned = try a.allocator.dupe(u8, path8);
     errdefer a.allocator.free(path_owned);
-    _ = try appendSlot(a, bp, ep, path_owned, .{
+    const idx = try appendSlot(a, bp, ep, path_owned, .{
         .had_crlf = norm.had_crlf,
         .mtime = fileMtime(@ptrCast(&a.loader.path)),
     });
+    a.workspace.slots.items[idx].encoding = a.loader.encoding;
     activateBuffer(a, a.workspace.slots.items.len - 1);
     afterEdit(a, hwnd);
 }
@@ -300,7 +301,8 @@ pub fn openFile(a: *App, path: []const u8) !void {
     if (fileSize(@ptrCast(&wbuf)) > async_load_threshold) {
         if (startAsyncLoad(a, path)) return;
     }
-    const content = file_io.loadFile(a.allocator, @ptrCast(&wbuf)) catch return error.OpenFailed;
+    var sync_encoding: file_io.Encoding = .utf8;
+    const content = file_io.loadFileEnc(a.allocator, @ptrCast(&wbuf), &sync_encoding) catch return error.OpenFailed;
     const norm = stripCrlf(content);
     const sync_had_crlf = norm.had_crlf;
 
@@ -319,7 +321,8 @@ pub fn openFile(a: *App, path: []const u8) !void {
     // ATOMIC append: on failure the arrays roll back and ownership stays
     // here, so the errdefers above are the single cleanup path (the old
     // destroy-only errdefer also skipped bp.deinit — a leak on OOM).
-    _ = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = fileMtime(@ptrCast(&wbuf)) });
+    const idx = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = fileMtime(@ptrCast(&wbuf)) });
+    a.workspace.slots.items[idx].encoding = sync_encoding;
 
     activateBuffer(a, a.workspace.slots.items.len - 1);
 }
@@ -779,7 +782,21 @@ pub fn promptSaveAs(a: *App) ?[]u8 {
     return file_io.utf16ToUtf8Alloc(a.allocator, file_buf[0..flen]) catch null;
 }
 
+/// Conflict policy for a save: .check arms the save-conflict dialog when
+/// the file changed on disk; .overwrite skips the check (the dialog's
+/// explicit Overwrite answer).
+const SaveConflict = enum { check, overwrite };
+
 pub fn saveFile(a: *App) !void {
+    return saveFileImpl(a, .check);
+}
+
+/// The save-conflict dialog's Overwrite answer.
+pub fn saveFileOverwrite(a: *App) void {
+    saveFileImpl(a, .overwrite) catch |e| notifySaveFailure(a, e);
+}
+
+fn saveFileImpl(a: *App, mode: SaveConflict) !void {
     // Unnamed buffer: prompt for a path instead of silently doing nothing
     // (the old `orelse return` made users believe the file was saved).
     if (a.workspace.slots.items[a.workspace.active].path == null) {
@@ -792,12 +809,38 @@ pub fn saveFile(a: *App) !void {
     const path = a.workspace.slots.items[a.workspace.active].path.?;
     var wbuf: [1024:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(wbuf[0..], path);
+    // External-change guard (rectification re-review #11): a save REPLACES
+    // the whole file — without this check Ctrl+S silently destroyed external
+    // edits and the mtime refresh then hid the warning. Withheld saves arm
+    // the save_conflict dialog; the answer re-enters via saveFileOverwrite.
+    if (mode == .check) {
+        const slot = &a.workspace.slots.items[a.workspace.active];
+        const now = fileMtime(@ptrCast(&wbuf));
+        if (now != null and slot.mtime != null and now.? != slot.mtime.?) {
+            a.save_conflict.show();
+            a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
+            @import("overlay.zig").closeOverlay(a);
+            a.window.last_input_tick = platform.nowTicks();
+            app_mod.invalidateNow(a, a.window.hwnd);
+            return;
+        }
+    }
     const crlf = a.workspace.slots.items.len > a.workspace.active and a.workspace.slots.items[a.workspace.active].had_crlf;
     try file_io.saveBuffer(a.workspace.buffer, @ptrCast(&wbuf), crlf);
     a.workspace.editor.dirty = false;
     a.workspace.slots.items[a.workspace.active].mtime = fileMtime(@ptrCast(&wbuf));
-    var msg: [128]u8 = undefined;
-    const note = std.fmt.bufPrint(&msg, "Saved {s}", .{std.fs.path.basename(path)}) catch "Saved";
+    // Encoding awareness (re-review #12): a save is always UTF-8 — when the
+    // file was NOT loaded as UTF-8 this is a conversion, and it must not be
+    // silent.
+    const enc = if (a.workspace.slots.items.len > a.workspace.active)
+        a.workspace.slots.items[a.workspace.active].encoding
+    else
+        file_io.Encoding.utf8;
+    var msg: [160]u8 = undefined;
+    const note = if (enc != .utf8)
+        std.fmt.bufPrint(&msg, "Saved {s} as UTF-8 (source: {s})", .{ std.fs.path.basename(path), @tagName(enc) }) catch "Saved as UTF-8"
+    else
+        std.fmt.bufPrint(&msg, "Saved {s}", .{std.fs.path.basename(path)}) catch "Saved";
     a.notify.push(note);
 }
 

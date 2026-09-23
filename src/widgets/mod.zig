@@ -91,6 +91,14 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
     // bounce back into the overlay.
     const decision = a.keymap.mapEventToAction(.editors, ev);
     if (decision.build_index) |idx| {
+        // Transparency (rectification re-review #14): project-config build
+        // bindings execute arbitrary commands and appear NOWHERE in the
+        // palette — surface what is about to run and where it came from.
+        if (idx < a.build_commands.len and a.build_commands[idx].name.len > 0) {
+            var msg: [128]u8 = undefined;
+            const note = std.fmt.bufPrint(&msg, "key binding: run '{s}' (focus-config)", .{a.build_commands[idx].name}) catch "key binding: run build command (focus-config)";
+            a.notify.push(note);
+        }
         @import("../build_run.zig").runBuildIndex(a, a.window.hwnd, idx);
         return true;
     }

@@ -643,6 +643,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const norm = editor_manager.stripCrlf(content);
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
+            // Refresh the recorded mtime: without this the next Ctrl+S saw
+            // a stale recorded time and armed a bogus save-conflict dialog
+            // for the file we JUST reloaded (re-review #11).
+            a.workspace.slots.items[a.workspace.active].mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
         },
         .convert_buffer_to_crlf => {
             if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = true;

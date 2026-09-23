@@ -88,6 +88,9 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
         const r = if (which == .quit) blk: {
             _ = a.quit_confirm.handleText(ev.utf32);
             break :blk a.quit_confirm.result;
+        } else if (which == .save_conflict) blk: {
+            _ = a.save_conflict.handleText(ev.utf32);
+            break :blk a.save_conflict.result;
         } else blk: {
             _ = a.confirm.handleText(ev.utf32);
             break :blk a.confirm.result;
@@ -99,6 +102,9 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
     const r = if (which == .quit) blk: {
         _ = a.quit_confirm.handleKey(ev);
         break :blk a.quit_confirm.result;
+    } else if (which == .save_conflict) blk: {
+        _ = a.save_conflict.handleKey(ev);
+        break :blk a.save_conflict.result;
     } else blk: {
         _ = a.confirm.handleKey(ev);
         break :blk a.confirm.result;
@@ -109,7 +115,25 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
 
 /// Route an answer to the dialog that asked (quit vs close).
 fn resolve(a: *App, which: ActiveDialog, result: ?Result) void {
-    if (which == .quit) quitAnswered(a, result) else answer(a, result);
+    switch (which) {
+        .quit => quitAnswered(a, result),
+        .save_conflict => saveConflictAnswered(a, result),
+        else => answer(a, result),
+    }
+}
+
+/// The save-conflict dialog's answer (rectification re-review #11):
+/// Overwrite re-runs the save past the mtime guard; Cancel drops back with
+/// the buffer untouched (still dirty — a pending quit gate simply re-asks).
+fn saveConflictAnswered(a: *App, result: ?Result) void {
+    if (result == null or result.? == .pending) return;
+    const r = result.?;
+    a.save_conflict.close(r);
+    a.confirm_hover = std.math.maxInt(usize);
+    if (r == .ok or r == .ok_to_all) {
+        @import("../editor_manager.zig").saveFileOverwrite(a);
+    }
+    @import("../app.zig").invalidate(a, a.window.hwnd);
 }
 
 /// Apply the quit dialog's answer (focus's deferred quit: save-all first,

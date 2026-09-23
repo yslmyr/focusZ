@@ -614,13 +614,16 @@ pub fn main() !void {
     defer if (initial) |s| allocator.free(s);
     var loaded_path: ?[]u8 = null; // assigned to the first slot's path after it exists
     var loaded_mtime: ?u64 = null;
+    var loaded_encoding: file_io.Encoding = .utf8;
     if (file_arg) |arg_path| {
         var wbuf: [1024:0]u16 = @splat(0);
         _ = try wchar.toUtf16Z(wbuf[0..], arg_path);
-        initial = file_io.loadFile(allocator, @ptrCast(&wbuf)) catch null;
+        var loaded_enc: file_io.Encoding = .utf8;
+        initial = file_io.loadFileEnc(allocator, @ptrCast(&wbuf), &loaded_enc) catch null;
         if (initial != null) {
             loaded_path = try allocator.dupe(u8, arg_path);
             loaded_mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
+            loaded_encoding = loaded_enc;
         }
     }
     var first_had_crlf = false;
@@ -633,6 +636,7 @@ pub fn main() !void {
     try setupFirstSlot(a, allocator, initial, first_had_crlf, loaded_mtime);
     if (loaded_path) |lp| {
         a.workspace.slots.items[0].path = lp;
+        a.workspace.slots.items[0].encoding = loaded_encoding;
         highlight.active_lang = langs_data.detect(lp);
         a.workspace.slots.items[a.workspace.active].buffer.lang = highlight.active_lang;
     }

@@ -165,5 +165,19 @@ pub const QuitDetails = struct {
 };
 pub const QuitDialog = GenericConfirmDialog(QuitDetails);
 
+/// File changed on disk since it was loaded: saving would silently replace
+/// the external modification with the buffer (rectification re-review #11).
+/// Overwrite is the explicit choice; Cancel drops back to the editor with
+/// the buffer untouched (still dirty, so a pending quit re-asks).
+pub const SaveConflictDetails = struct {
+    pub const question = "File changed on disk. Overwrite?";
+    pub const message = "Saving replaces the external changes with this buffer.";
+    pub const buttons = &[_]Button{
+        .{ .label = "Overwrite", .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
+        .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
+    };
+};
+pub const SaveConflictDialog = GenericConfirmDialog(SaveConflictDetails);
+
 /// Which dialog is on screen (for paint + hit-testing).
-pub const ActiveDialog = enum { none, close, quit };
+pub const ActiveDialog = enum { none, close, quit, save_conflict };

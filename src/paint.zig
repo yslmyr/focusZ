@@ -1398,6 +1398,7 @@ pub fn confirmDialogLayout(a: *App) ?ConfirmLayout {
     }
     lay.focused = switch (app_mod.activeDialog(a)) {
         .quit => a.quit_confirm.focused_button_index,
+        .save_conflict => a.save_conflict.focused_button_index,
         .close => a.confirm.focused_button_index,
         .none => std.math.maxInt(usize),
     };
@@ -1415,11 +1416,13 @@ fn drawConfirmDialog(a: *App) void {
     const radius = @floor(r.measureText("0") / 2.0); // focus: rounding_radius = char_size / 2
     const header: []const u8 = switch (app_mod.activeDialog(a)) {
         .quit => confirm_mod.QuitDialog.question(),
+        .save_conflict => confirm_mod.SaveConflictDialog.question(),
         .close => confirm_mod.CloseDialog.question(),
         .none => return,
     };
     const message: []const u8 = switch (app_mod.activeDialog(a)) {
         .quit => confirm_mod.QuitDialog.message(),
+        .save_conflict => confirm_mod.SaveConflictDialog.message(),
         .close => confirm_mod.CloseDialog.message(),
         .none => return,
     };
