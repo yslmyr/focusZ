@@ -10,7 +10,7 @@
 
 1. **迁移收官未清场**——原子化 API 已存在，但两条入口仍绕过/破坏它，其中一处已是实锤 bug。
 2. **同一语义双轨实现**——命令分发、折行/非折行绘制、单行输入框编辑、strip 缓存键，均已出现行为分叉。
-3. **上层 12 模块强连通**——`App` 聚合一切 + 函数别名墙，使任何上层改动都波及整个分量。
+3. **上层 14 模块强连通**——`App` 聚合一切 + 函数别名墙，使任何上层改动都波及整个分量。
 
 ---
 
@@ -27,7 +27,9 @@ try a.workspace.had_crlf.append(a.allocator, false); // 又 append 一次
 
 `appendSlot:471` 已写入 `had_crlf`，`:341` 再写一次。每新建一个 untitled，`had_crlf` 比其他 5 个数组多 1 项，后续 `removeSlot`/`saveFile:816` 按下标读会逐渐错位。
 
-**建议**：删掉 `:341`；在 `appendSlot`/`removeSlot` 尾部加 `std.debug.assert` 校验 6 个数组等长。
+**连带问题**（同函数）：`:333/:336` 的 `errdefer destroy(bp/ep)` 与 `appendSlot` 失败回滚里的 `deinit+destroy`（`:452-462`）在中后段失败时**双重销毁**；若额外的 `:341` append 失败，槽位已提交、errdefer 却把仍被数组引用的指针销毁。`openFile:310-317` 的 errdefer 与 `appendSlot` 回滚同样双重释放，且 `:310` 只 `destroy` 不 `deinit`。
+
+**建议**：删掉 `:341`；`appendSlot` 契约改为「成功=接管所有权，失败=已回收」，调用方不得再保留覆盖同一指针的 errdefer；`appendSlot`/`removeSlot` 尾部加 6 数组等长 assert。
 
 ### A2 [P1] `finishAsyncLoad` 绕过 `appendSlot`，OOM 路径仍会永久失步
 
@@ -43,7 +45,9 @@ try a.workspace.had_crlf.append(a.allocator, false); // 又 append 一次
 
 `buffers / editors / file_paths / scroll_lines / had_crlf / file_mtimes` 按下标锁步。`appendSlot`/`removeSlot` 只是把样板收口，**数据结构本身未变**——任何直接 `items[i]` 的读写（全库约 90 处）仍在赌长度一致。A1 就是这种结构的直接产物。
 
-**建议**：收敛为 `ArrayList(BufferSlot)`，`BufferSlot = struct { buffer, editor, path, scroll_line, had_crlf, mtime }`。迁移面大但机械，且能从类型上消灭 A1/A2 这类问题。
+**连带死状态**：`Workspace.scroll_lines` 全部写入点只 append 0（`:262`、`:470`），无真实写入；但 `closeBuffer:400` 仍把它拷进 `editor.viewport.scroll_line`——**每次关闭 buffer 都把目标视图滚动重置到顶**。`Pane.scroll_line/scroll_x`（`app.zig:33-34`）创建后从未读写。真源是 `Editor.EditorViewport`（`editor.zig:29-37`）。
+
+**建议**：收敛为 `ArrayList(BufferSlot)`，`BufferSlot = struct { buffer, editor, path, scroll_line, had_crlf, mtime }`；同时删除恒 0 的 `scroll_lines` 与死字段 `Pane.scroll_*`，滚动唯一归属 `EditorViewport`。迁移面大但机械，且能从类型上消灭 A1/A2 这类问题。
 
 ### A4 [P1] 命令分发双轨：keymap→execute 与 legacyKeySwitch 并存，已多次分叉
 
@@ -65,15 +69,17 @@ try a.workspace.had_crlf.append(a.allocator, false); // 又 append 一次
 
 **建议**：把 legacy 独有分支（多光标 Ctrl+D/L/U、Ctrl+]/[ /`、分页 tween）迁入 `actions.execute`，逐项删除 switch 分支；上下移动在折行时改调 `moveUpVisual`/`moveDownVisual`。不宜整块删 fallback（默认表仍依赖它兜底）。
 
-### A5 [P1] 上层 12 模块强连通分量（SCC）
+### A5 [P1] 上层 14 模块强连通分量（SCC）
 
 **位置**：`app.zig:14-18`、`palette.zig:19,525`、`notify.zig:12`、`widgets/dialog.zig:12`、`paint.zig:20,29-32`、`overlay.zig:27-30`、`editor_manager.zig:10,34`、`actions.zig:16,46,57,65` 等
 
-两两互相可达：actions、app、build_panel、editor_manager、notify、overlay、paint、palette、search、theme_manager、viewport、widgets/dialog。对照底层：`buffer.zig` 零项目依赖、`editor.zig` 只依赖 buffer、`render.zig` 只依赖 c/theme/highlight——底部层次证明是可行的。
+两两互相可达：actions、app、build_panel、config、editor_manager、notify、overlay、paint、palette、search、theme_manager、viewport、widgets/build_panel、widgets/dialog。对照底层：`buffer.zig` 零项目依赖、`editor.zig` 只依赖 buffer——底部层次证明是可行的。
 
 根因是 `App` 聚合了全部子系统状态，且模块间用文件级 `@import` + 函数别名互相伸手（`palette.zig:525` 甚至在函数体内行内 import `editor_manager`）。
 
-**建议**：palette/notify/dialog 改为持有回调或窄接口（`main.zig:749-759` 的 palette host 回调已是该模式）；overlay 状态机与 paint 绘制分离，让 paint 单向消费 overlay 数据。目标把 SCC 打散成 DAG。
+独立建图复核：SCC 实际为 **14 个文件**（历史报告写 12），新增 `config.zig`（`config→app` 且 `app→palette→paint→search→config`）与 `widgets/build_panel.zig`。另 `render.zig:13-14` 为 `TokenKind` 反向 import `highlight.zig`，刺穿了「render 只依赖 theme/c/platform」的层边界。
+
+**建议**：palette/notify/dialog 的纯状态类型抽到无依赖文件，`app.zig` 只依赖类型；业务函数改回调注入（`main.zig:749-759` 的 palette host 回调已是该模式）；overlay 状态机与 paint 绘制分离；`TokenKind` 移入 `theme.zig` 或独立纯枚举。目标把 SCC 打散成 DAG。
 
 ### A6 [P2] 大文件职责混杂，有天然拆分线
 
@@ -91,7 +97,15 @@ try a.workspace.had_crlf.append(a.allocator, false); // 又 append 一次
 
 启动先 `loadConfig`（此时 `project_root` 为空，跳过项目配置分支 `:325`），之后 `loadSession`/文件枚举才可能确定项目根。切换项目 `onProjectPick` 只换根和刷文件列表，不重新 `loadConfig`。另 `loadConfig` 注释称查 exe-dir，实际用相对路径直接打开，行为取决于 cwd。
 
-**建议**：明确「确定项目身份 → 解析配置 → 应用配置 → 构建依赖资源」的启动/切换流程，会话文件定位也应有明确规则。
+**建议**：启动流程固定为「解析 CLI → 恢复会话得 project_root → loadConfig → 建窗」；`loadSession` 成功后显式再 `loadConfig`；全局配置定位改为 exe 目录绝对路径。
+
+### A7b [P2] wrap 缓存文档身份只修了一半
+
+**位置**：`viewport.zig:527-532`（key）、`editor_manager.zig:418`（唯一重置点）、`editor_manager.zig:35-48`（`activatePane` 不重置）、`paint.zig:332-361`（分屏绘制临时换 buffer 不重置）
+
+`wrap_key = 0` 只在 `activateBuffer` 做。`activatePane` 切换活动文档、`paintFullFrame` 逐 pane 换 `workspace.buffer` 后调 `drawPaneBody`，都会让 App 级单例 wrap 表停留在「最后画的那个文档」。key 又不含 `*Buffer`，两个同形新建文件即相撞。
+
+**建议**：wrap 表归属 Editor/Pane；或所有切换点统一走 `setActiveBuffer` 原语并强制清 key。
 
 ### A8 [P3] 命名撞车（非代码克隆，改名即可）
 
@@ -211,8 +225,8 @@ backspace / paste / insert 三件套两份，核心循环 100% 相同。分叉�
 
 | 批次 | 内容 | 对应 |
 |---|---|---|
-| ① 修 bug（小时级） | 删 `newUntitledBuffer` 多余 `had_crlf.append`；`finishAsyncLoad` 改走 `appendSlot`；补平行长度 assert；退出 defer 补 `had_crlf.deinit` | A1、A2、泄漏 |
-| ② 消分叉（1-2 天） | 分页/上下移动统一走视觉行；单行 Field 收口（顺带修 UTF-8 截断）；strip 键单一出口；`drawRowDecorations` 合并两绘制管线 | A4、B3、B2、B1 |
+| ① 修 bug（小时级） | 删 `newUntitledBuffer` 多余 `had_crlf.append`；errdefer 与 `appendSlot` 回滚双重释放交接；`finishAsyncLoad` 改走 `appendSlot`；补平行长度 assert；删恒 0 的 `scroll_lines`/死 `Pane.scroll_*`；退出 defer 补 `had_crlf.deinit` | A1、A2、A3、泄漏 |
+| ② 消分叉（1-2 天） | 分页/上下移动统一走视觉行；单行 Field 收口（顺带修 UTF-8 截断）；strip 键单一出口；`drawRowDecorations` 合并两绘制管线；wrap 表归属文档/视图 | A4、A7b、B3、B2、B1 |
 | ③ Workspace 结构化（1 天） | 六数组 → `BufferSlot` | A3 |
 | ④ 沉淀样板（1-2 天） | B5 全表；UTF-16 helper；build.zig 库清单提取 | B4、B5、B7 |
 | ⑤ 打散 SCC（逐 PR） | palette/notify/dialog 回调化；paint/overlay 单向化；大文件按 A6 拆分 | A5、A6 |
