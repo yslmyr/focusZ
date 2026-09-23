@@ -430,11 +430,7 @@ pub fn fallbackGlyphAvailable(cp: u21) bool {
 /// (font, format), which are fixed between makeResources calls.
 pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
     const units = buf[0..@min(n, buf.len)];
-    var h: u64 = 0xcbf29ce484222325; // FNV-1a 64
-    for (units) |u| {
-        h ^= u;
-        h *%= 0x100000001b3;
-    }
+    const h = @import("hash.zig").fnv1a(u16, units); // shared FNV-1a (B2)
     const slot = h & (measure_cache_size - 1);
     if (self.measure_cache[slot].hash == h) return self.measure_cache[slot].width;
 

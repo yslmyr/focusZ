@@ -135,14 +135,80 @@ pub fn mulAlpha(argb: u32, opacity: f32) u32 {
     return (argb & 0x00FFFFFF) | (@as(u32, @intFromFloat(scaled)) << 24);
 }
 
-/// FNV-1a 64 over bytes — strip cache key base.
+/// FNV-1a 64 over bytes — strip cache key base. One implementation lives in
+/// render/hash.zig now (the measure cache used to carry a second copy over
+/// u16 units; architecture review 2026-09-26, B2).
 pub fn stripHash(s: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (s) |c| {
-        h ^= c;
-        h *%= 0x100000001b3;
+    return @import("render/hash.zig").fnv1a(u8, s);
+}
+
+// ---- strip cache keys (architecture review 2026-09-26, B2) ----
+// ONE key constructor for content strips. The three users used to hash the
+// painter salt with three different formulas (gutter numbers / wrap
+// segments / whole lines); the whole-line key carried neither width nor
+// segment, and the language only entered as the pointer's low 16 bits (an
+// ASLR collision window between two languages sharing those bits).
+const strip_lang_mix: u64 = 0xD6E8FEB86659FD93;
+const strip_seg_mix: u64 = 0x9E3779B97F4A7C15;
+const strip_width_mix: u64 = 0xC2B2AE3D27D4EB4F;
+
+/// Content-strip key: content hash ^ segment ^ wrap width ^ language ^
+/// painter salt. `seg` is 0 for the whole-line (non-wrap) layout and
+/// `wrap_w` is the pane's text width there — both layouts share the SAME
+/// formula, so a strip cached under one dialect can never be found under
+/// another.
+fn stripKey(a: *App, content: []const u8, seg: usize, wrap_w: f32) u64 {
+    const lang_bits: u64 = @intFromPtr(a.workspace.buffer.lang); // full pointer width (B2)
+    return stripHash(content) ^ (@as(u64, seg) *% strip_seg_mix) ^
+        (@as(u64, @intFromFloat(wrap_w)) *% strip_width_mix) ^ (lang_bits *% strip_lang_mix) ^ a.painter.strip_salt;
+}
+
+/// Get-or-render one cached strip (architecture review 2026-09-26, B2): the
+/// gutter numbers, wrap segments and whole lines each ran this same
+/// find/begin-store-draw three-step with their own render call. `render`
+/// draws the strip content at (0,0) inside the active beginStrip target;
+/// the strip is blitted at (x, y). Returns false when no strip slot was
+/// free — the caller falls back to drawing directly into the pane.
+fn getOrRenderStrip(
+    a: *App,
+    key: u64,
+    sw: i32,
+    sh: i32,
+    x: f32,
+    y: f32,
+    comptime Ctx: type,
+    ctx: Ctx,
+    comptime render_into: fn (a: *App, ctx: Ctx) void,
+) bool {
+    if (a.renderer.findStrip(key, sw, sh)) |bmp| {
+        a.renderer.drawStrip(bmp, x, y, sw, sh);
+    } else if (a.renderer.beginStrip(sw, sh)) {
+        render_into(a, ctx);
+        a.renderer.storeStrip(key, sw, sh);
+        if (a.renderer.findStrip(key, sw, sh)) |bmp| a.renderer.drawStrip(bmp, x, y, sw, sh);
+    } else {
+        return false;
     }
-    return h;
+    return true;
+}
+
+const GutterNumCtx = struct { text: []const u8 };
+
+fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
+    const num_w = a.renderer.measureText(ctx.text);
+    a.renderer.drawText(ctx.text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
+}
+
+const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
+
+fn renderSegTokensIntoStrip(a: *App, ctx: SegTokensCtx) void {
+    drawSegTokens(a, ctx.content, ctx.s, ctx.e, 0.0, 0.0);
+}
+
+const LineTokensCtx = struct { content: []const u8 };
+
+fn renderLineTokensIntoStrip(a: *App, ctx: LineTokensCtx) void {
+    drawLineTokens(a, ctx.content, 0.0, 0.0);
 }
 
 pub fn ensureBackBuffer(a: *App, hdc: w.HDC, bw: i32, bh: i32) bool {
@@ -622,15 +688,7 @@ fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
     const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(a)));
     const sh: i32 = @intFromFloat(@max(1.0, lh));
     const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
-    if (a.renderer.findStrip(key, gw, sh)) |bmp| {
-        a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-    } else if (a.renderer.beginStrip(gw, sh)) {
-        const num_w = a.renderer.measureText(text);
-        a.renderer.drawText(text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
-        a.renderer.storeStrip(key, gw, sh);
-        if (a.renderer.findStrip(key, gw, sh)) |bmp|
-            a.renderer.drawStrip(bmp, a.layout.draw_x0, y, gw, sh);
-    } else {
+    if (!getOrRenderStrip(a, key, gw, sh, a.layout.draw_x0, y, GutterNumCtx, .{ .text = text }, renderGutterNumIntoStrip)) {
         const num_w = a.renderer.measureText(text);
         a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
     }
@@ -731,21 +789,10 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
                 );
                 const sw: i32 = @intFromFloat(@max(1.0, seg_span)); // wrap never scrolls horizontally
                 const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const lang_bits = @as(u64, @intFromPtr(a.workspace.buffer.lang) & 0xFFFF);
-                const key = stripHash(content) ^ (@as(u64, seg) *% 0x9E3779B97F4A7C15) ^
-                    (@as(u64, @intFromFloat(text_w)) *% 0xC2B2AE3D27D4EB4F) ^ (lang_bits *% 0xD6E8FEB86659FD93) ^ a.painter.strip_salt;
-                if (a.renderer.findStrip(key, sw, sh)) |bmp| {
-                    a.renderer.drawStrip(bmp, textOriginX(
-                        a,
-                    ), y, sw, sh);
-                } else if (a.renderer.beginStrip(sw, sh)) {
-                    drawSegTokens(a, content, s, e, 0.0, 0.0);
-                    a.renderer.storeStrip(key, sw, sh);
-                    if (a.renderer.findStrip(key, sw, sh)) |bmp|
-                        a.renderer.drawStrip(bmp, textOriginX(
-                            a,
-                        ), y, sw, sh);
-                } else {
+                const key = stripKey(a, content, seg, text_w);
+                if (!getOrRenderStrip(a, key, sw, sh, textOriginX(
+                    a,
+                ), y, SegTokensCtx, .{ .content = content, .s = s, .e = e }, renderSegTokensIntoStrip)) {
                     drawSegTokens(a, content, s, e, textOriginX(
                         a,
                     ), y);
@@ -962,31 +1009,14 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 const w_f = @max(@min(line_w, max_w), 1.0);
                 const sw: i32 = @intFromFloat(w_f);
                 const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripHash(content) ^ (@as(u64, @intFromPtr(a.workspace.buffer.lang) & 0xFFFF) *% 0xD6E8FEB86659FD93) ^ a.painter.strip_salt;
+                const key = stripKey(a, content, 0, text_w);
                 // The strip holds the whole line when it fits under the cap; a
                 // capped (very long) line only works while the visible window is
                 // inside the strip's column range.
                 const strip_covers = (line_w <= max_w) or (a.workspace.editor.viewport.scroll_x + text_w <= w_f);
-                if (strip_covers) {
-                    if (a.renderer.findStrip(key, sw, sh)) |bmp| {
-                        a.renderer.drawStrip(bmp, textOriginX(
-                            a,
-                        ), y, sw, sh);
-                    } else {
-                        if (a.renderer.beginStrip(sw, sh)) {
-                            drawLineTokens(a, content, 0.0, 0.0);
-                            a.renderer.storeStrip(key, sw, sh);
-                            if (a.renderer.findStrip(key, sw, sh)) |bmp|
-                                a.renderer.drawStrip(bmp, textOriginX(
-                                    a,
-                                ), y, sw, sh);
-                        } else {
-                            drawLineTokens(a, content, textOriginX(
-                                a,
-                            ), y);
-                        }
-                    }
-                } else {
+                if (!(strip_covers and getOrRenderStrip(a, key, sw, sh, textOriginX(
+                    a,
+                ), y, LineTokensCtx, .{ .content = content }, renderLineTokensIntoStrip))) {
                     drawLineTokens(a, content, textOriginX(
                         a,
                     ), y);
