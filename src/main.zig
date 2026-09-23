@@ -690,6 +690,12 @@ pub fn main() !void {
                 for (sess.paths) |pp| allocator.free(pp);
                 allocator.free(sess.paths);
             }
+            // The session restored a project root (its "project:" line):
+            // the early loadConfig ran with an empty root and skipped the
+            // project's focus-config — reload now so the project's keymap,
+            // settings and build commands shape this launch too (and the
+            // first restored paint, not just manual project switches).
+            config.loadConfig(a);
             for (sess.paths) |sp| {
                 editor_manager.openFile(a, sp) catch {};
             }

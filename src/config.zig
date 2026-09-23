@@ -305,6 +305,17 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
 /// `focus-config` (focus: project config overrides global).
 pub fn loadConfig(a: *App) void {
     const alloc = a.allocator;
+    // Idempotent (architecture review 2026-09-26, A7): startup loads once
+    // with no project root, then AGAIN after the session restore names one
+    // (and on project switches) — the previous pass's owned tables must be
+    // freed or every reload leaks them (onProjectPick was already leaking).
+    if (a.keymap.user.len > 0) alloc.free(@constCast(a.keymap.user));
+    a.keymap.user = &.{};
+    if (a.keymap.build.len > 0) alloc.free(@constCast(a.keymap.build));
+    a.keymap.build = &.{};
+    if (a.build_commands.len > 0) alloc.free(a.build_commands);
+    a.build_commands = &.{};
+
     var cfg = ParsedConfig{};
     defer cfg.bindings.deinit(alloc);
     defer cfg.build_commands.deinit(alloc);
@@ -313,10 +324,31 @@ pub fn loadConfig(a: *App) void {
     defer freeDefaultsStrings(alloc, &cfg.build_defaults);
 
     var loaded_any = false;
-    const candidates: []const []const u8 = &.{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" };
-    for (candidates) |rel| {
+    // Global candidates: exe-dir ABSOLUTE paths first — the comment always
+    // said "exe-dir" but these were bare relative names that resolved
+    // against the CWD, so launching from anywhere else silently found
+    // nothing (architecture review 2026-09-26, A7). The CWD-relative
+    // spellings stay as a fallback for repo-root launches.
+    var cand = std.ArrayList([]u8).empty;
+    defer {
+        for (cand.items) |cp| alloc.free(cp);
+        cand.deinit(alloc);
+    }
+    var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fs.selfExeDirPath(&exe_dir_buf)) |dir| {
+        for ([_][]const u8{ "global.focus-config", "focus-config" }) |rel| {
+            if (std.fs.path.join(alloc, &.{ dir, rel })) |p| {
+                cand.append(alloc, p) catch alloc.free(p);
+            } else |_| {}
+        }
+    } else |_| {}
+    for ([_][]const u8{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" }) |rel| {
+        const owned = alloc.dupe(u8, rel) catch continue;
+        cand.append(alloc, owned) catch alloc.free(owned);
+    }
+    for (cand.items) |cpath| {
         var wbuf: [1024:0]u16 = @splat(0);
-        _ = wchar.toUtf16Z(wbuf[0..], rel) catch continue;
+        _ = wchar.toUtf16Z(wbuf[0..], cpath) catch continue;
         const content = file_io.loadFile(alloc, @ptrCast(&wbuf)) catch continue;
         defer alloc.free(content);
         parse(content, &cfg, alloc);
