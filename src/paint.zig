@@ -411,9 +411,9 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
             a.layout.draw_w = r.w;
             a.layout.draw_h = r.h;
             if (a.layout.panes.items.len > 0) {
-                const pe = @min(a.layout.panes.items[i].editor_idx, a.workspace.buffers.items.len -| 1);
-                a.workspace.buffer = a.workspace.buffers.items[pe];
-                a.workspace.editor = a.workspace.editors.items[pe];
+                const pe = @min(a.layout.panes.items[i].editor_idx, a.workspace.slots.items.len -| 1);
+                a.workspace.buffer = a.workspace.slots.items[pe].buffer;
+                a.workspace.editor = a.workspace.slots.items[pe].editor;
                 // Scroll state rides on the swapped-in editor (focus:
                 // viewport belongs to the editor) — nothing to save/restore.
             } else {
@@ -1313,7 +1313,7 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
 
     // right: file name + dirty + total lines (file_paths can be empty in
     // headless test setups; the app itself keeps it parallel to buffers)
-    const path_opt: ?[]u8 = if (a.workspace.file_paths.items.len > a.workspace.active) a.workspace.file_paths.items[a.workspace.active] else null;
+    const path_opt: ?[]u8 = if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].path else null;
     const name = if (path_opt) |fp| std.fs.path.basename(fp) else "untitled";
     const right = std.fmt.bufPrint(buf[64..], "{s}{s}{s}{s}  {d} lines", .{
         name,

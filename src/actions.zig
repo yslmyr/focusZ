@@ -422,7 +422,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .close_editor => closeBuffer(a, hwnd),
         .close_other_editors_in_pane, .keep_editor => {
             // close every other buffer shown in the panes
-            var i: usize = a.workspace.buffers.items.len - 1;
+            var i: usize = a.workspace.slots.items.len - 1;
             while (i > 0) : (i -= 1) {
                 if (i != a.workspace.active) {
                     a.workspace.active = i;
@@ -435,7 +435,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
         .close_all_editors => {
-            while (a.workspace.buffers.items.len > 1) {
+            while (a.workspace.slots.items.len > 1) {
                 a.workspace.active = 1;
                 closeBuffer(a, hwnd);
             }
@@ -641,8 +641,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a.workspace.editor.anchor = a.workspace.editor.cursor;
             }
         },
-        .go_to_previous_buffer => activateBuffer(a, (a.workspace.active + a.workspace.buffers.items.len - 1) % a.workspace.buffers.items.len),
-        .go_to_next_buffer => activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len),
+        .go_to_previous_buffer => activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
+        .go_to_next_buffer => activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len),
         .toggle_line_wrap => {
             a.layout.line_wrap = !a.layout.line_wrap;
             a.painter.strip_salt +%= 0x9E3779B97F4A7C15;
@@ -656,19 +656,19 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
             var buf: [128]u8 = undefined;
             const info = std.fmt.bufPrint(&buf, "{s}:{d}:{d}", .{
-                a.workspace.file_paths.items[a.workspace.active] orelse "untitled", lc.line + 1, lc.col + 1,
+                a.workspace.slots.items[a.workspace.active].path orelse "untitled", lc.line + 1, lc.col + 1,
             }) catch return;
             clipboardCopy(a, info);
         },
         .copy_current_file_path => {
-            if (a.workspace.file_paths.items[a.workspace.active]) |path| clipboardCopy(a, path);
+            if (a.workspace.slots.items[a.workspace.active].path) |path| clipboardCopy(a, path);
         },
         .indentation_detect_from_buffer_contents => {}, // the port always uses 4-space indent
         .indentation_use_defaults_for_buffer => {},
         .indentation_convert_to_tabs_for_buffer => convertIndentation(a, true),
         .indentation_convert_to_spaces_for_buffer => convertIndentation(a, false),
         .reload_from_disk => {
-            const path = a.workspace.file_paths.items[a.workspace.active] orelse return;
+            const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
             const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
             wbuf[n] = 0;
@@ -676,14 +676,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             defer a.allocator.free(content);
             const norm = stripCrlf(content);
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
-            a.workspace.had_crlf.items[a.workspace.active] = norm.had_crlf;
+            a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
         },
         .convert_buffer_to_crlf => {
-            if (a.workspace.had_crlf.items.len > a.workspace.active) a.workspace.had_crlf.items[a.workspace.active] = true;
+            if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = true;
             a.workspace.editor.dirty = true;
         },
         .convert_buffer_to_lf => {
-            if (a.workspace.had_crlf.items.len > a.workspace.active) a.workspace.had_crlf.items[a.workspace.active] = false;
+            if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = false;
             a.workspace.editor.dirty = true;
         },
         .save => saveFileNotify(
@@ -693,8 +693,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const picked = promptSaveAs(
                 a,
             ) orelse return;
-            if (a.workspace.file_paths.items[a.workspace.active]) |old| a.allocator.free(old);
-            a.workspace.file_paths.items[a.workspace.active] = picked;
+            if (a.workspace.slots.items[a.workspace.active].path) |old| a.allocator.free(old);
+            a.workspace.slots.items[a.workspace.active].path = picked;
             updateTitle(a, hwnd);
             saveFileNotify(
                 a,
@@ -707,8 +707,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // index flip saved the CURRENT buffer's bytes into every dirty
             // file's path (same-class audit of the quit dialog's Save-All).
             const saved = a.workspace.active;
-            while (i < a.workspace.buffers.items.len) : (i += 1) {
-                if (a.workspace.file_paths.items[i] != null and a.workspace.editors.items[i].dirty) {
+            while (i < a.workspace.slots.items.len) : (i += 1) {
+                if (a.workspace.slots.items[i].path != null and a.workspace.slots.items[i].editor.dirty) {
                     activateBuffer(a, i);
                     saveFileNotify(
                         a,
@@ -719,7 +719,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             updateTitle(a, hwnd);
         },
         .open_file_directory => {
-            const path = a.workspace.file_paths.items[a.workspace.active] orelse return;
+            const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             const dir = std.fs.path.dirname(path) orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
             const n = std.unicode.utf8ToUtf16Le(wbuf[0..], dir) catch return;
@@ -727,7 +727,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             _ = platform.shellExecute(hwnd, null, @ptrCast(&wbuf), null, null, 1);
         },
         .move_current_file => {
-            const path = a.workspace.file_paths.items[a.workspace.active] orelse return;
+            const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             const picked = promptSaveAs(
                 a,
             ) orelse return;
@@ -737,8 +737,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
             wbuf[n] = 0;
             const saved_active = a.workspace.active;
-            const saved_path = a.workspace.file_paths.items[a.workspace.active];
-            a.workspace.file_paths.items[a.workspace.active] = picked;
+            const saved_path = a.workspace.slots.items[a.workspace.active].path;
+            a.workspace.slots.items[a.workspace.active].path = picked;
             saveFile(
                 a,
             ) catch |e| {
@@ -746,21 +746,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                     a,
                     e,
                 );
-                a.workspace.file_paths.items[a.workspace.active] = saved_path;
+                a.workspace.slots.items[a.workspace.active].path = saved_path;
                 _ = saved_active;
                 return;
             };
             _ = platform.deleteFile(@ptrCast(&wbuf));
-            a.workspace.file_paths.items[a.workspace.active] = a.allocator.dupe(u8, picked) catch saved_path;
+            a.workspace.slots.items[a.workspace.active].path = a.allocator.dupe(u8, picked) catch saved_path;
             updateTitle(a, hwnd);
         },
         .delete_current_file => {
-            const path = a.workspace.file_paths.items[a.workspace.active] orelse return;
+            const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
             const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
             wbuf[n] = 0;
             _ = platform.deleteFile(@ptrCast(&wbuf));
-            a.workspace.file_paths.items[a.workspace.active] = null;
+            a.workspace.slots.items[a.workspace.active].path = null;
             updateTitle(a, hwnd);
         },
 

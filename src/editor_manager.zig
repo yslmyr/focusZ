@@ -39,8 +39,8 @@ pub fn activatePane(a: *App, i: usize) void {
     // pointing the manager at that pane's editor — no scroll save/restore.
     a.layout.active_pane = idx;
     const e = a.layout.panes.items[idx].editor_idx;
-    a.workspace.buffer = a.workspace.buffers.items[e];
-    a.workspace.editor = a.workspace.editors.items[e];
+    a.workspace.buffer = a.workspace.slots.items[e].buffer;
+    a.workspace.editor = a.workspace.slots.items[e].editor;
     a.workspace.active = e;
     clampScroll(
         a,
@@ -55,8 +55,8 @@ pub fn splitPane(a: *App, rows: bool) void {
     // scroll completely independently (no shared scroll state to corrupt).
     const alloc = a.allocator;
     const old_idx = a.layout.panes.items[a.layout.active_pane].editor_idx;
-    const src = a.workspace.editors.items[old_idx];
-    const buf = a.workspace.buffers.items[old_idx];
+    const src = a.workspace.slots.items[old_idx].editor;
+    const buf = a.workspace.slots.items[old_idx].buffer;
     const e = alloc.create(Editor) catch return;
     e.* = Editor.init(alloc, buf);
     e.cursor = src.cursor;
@@ -66,10 +66,10 @@ pub fn splitPane(a: *App, rows: bool) void {
     // ATOMIC slot append: the old tail-array catch {} calls left
     // buffers/editors in place with the tail arrays missing on OOM — a
     // permanent lockstep drift (architecture review 2026-09-23, P1 #1).
-    const path_dupe: ?[]u8 = if (a.workspace.file_paths.items[old_idx]) |p| (alloc.dupe(u8, p) catch null) else null;
+    const path_dupe: ?[]u8 = if (a.workspace.slots.items[old_idx].path) |p| (alloc.dupe(u8, p) catch null) else null;
     const new_idx = appendSlot(a, buf, e, path_dupe, .{
-        .had_crlf = if (old_idx < a.workspace.had_crlf.items.len) a.workspace.had_crlf.items[old_idx] else false,
-        .mtime = if (old_idx < a.workspace.file_mtimes.items.len) a.workspace.file_mtimes.items[old_idx] else null,
+        .had_crlf = if (old_idx < a.workspace.slots.items.len) a.workspace.slots.items[old_idx].had_crlf else false,
+        .mtime = if (old_idx < a.workspace.slots.items.len) a.workspace.slots.items[old_idx].mtime else null,
     }) catch {
         // failure hands ownership back (appendSlot contract): the shared
         // Buffer still belongs to the original slot, but this duplicate
@@ -124,7 +124,7 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
     // focus update_window_title: "file.name • file.path • <project> - Focus".
     var buf: [1024:0]u16 = @splat(0);
     var utf8buf: [512]u8 = undefined;
-    const base = if (a.workspace.file_paths.items[a.workspace.active]) |fp| fp else "untitled";
+    const base = if (a.workspace.slots.items[a.workspace.active].path) |fp| fp else "untitled";
     const name = std.fs.path.basename(base);
     const dir = std.fs.path.dirname(base) orelse "";
     const title = std.fmt.bufPrint(&utf8buf, "{s}{s} • {s} • Focused [build {s}]", .{
@@ -271,7 +271,7 @@ fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
         .had_crlf = norm.had_crlf,
         .mtime = fileMtime(@ptrCast(&a.loader.path)),
     });
-    activateBuffer(a, a.workspace.buffers.items.len - 1);
+    activateBuffer(a, a.workspace.slots.items.len - 1);
     afterEdit(a, hwnd);
 }
 
@@ -294,8 +294,8 @@ pub fn joinAsyncLoad(a: *App) void {
 /// Open a file into a new buffer (or activate the existing one).
 pub fn openFile(a: *App, path: []const u8) !void {
     // already open?
-    for (a.workspace.file_paths.items, 0..) |fp, i| {
-        if (fp) |p| {
+    for (a.workspace.slots.items, 0..) |slot, i| {
+        if (slot.path) |p| {
             if (std.mem.eql(u8, p, path)) {
                 activateBuffer(a, i);
                 return;
@@ -332,7 +332,7 @@ pub fn openFile(a: *App, path: []const u8) !void {
     // destroy-only errdefer also skipped bp.deinit — a leak on OOM).
     _ = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = fileMtime(@ptrCast(&wbuf)) });
 
-    activateBuffer(a, a.workspace.buffers.items.len - 1);
+    activateBuffer(a, a.workspace.slots.items.len - 1);
 }
 
 /// Create a fresh empty untitled buffer and make it active (focus
@@ -351,22 +351,22 @@ pub fn newUntitledBuffer(a: *App) !void {
     // ATOMIC append (see appendSlot): on failure ownership stays here, the
     // errdefers above are the single cleanup path.
     _ = try appendSlot(a, bp, ep, null, .{});
-    activateBuffer(a, a.workspace.buffers.items.len - 1);
+    activateBuffer(a, a.workspace.slots.items.len - 1);
 }
 
 pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
-    if (a.workspace.buffers.items.len == 0) return;
-    const alloc = a.workspace.editors.items[a.workspace.active].allocator;
+    if (a.workspace.slots.items.len == 0) return;
+    const alloc = a.workspace.slots.items[a.workspace.active].editor.allocator;
     // split panes share one *Buffer across two editors (focus opens the
     // same buffer in the duplicated editor): free it only when this is the
     // last editor referencing it.
-    const closing_buf = a.workspace.buffers.items[a.workspace.active];
+    const closing_buf = a.workspace.slots.items[a.workspace.active].buffer;
     var refs: usize = 0;
-    for (a.workspace.buffers.items) |b| {
-        if (b == closing_buf) refs += 1;
+    for (a.workspace.slots.items) |slot| {
+        if (slot.buffer == closing_buf) refs += 1;
     }
-    a.workspace.editors.items[a.workspace.active].deinit();
-    alloc.destroy(a.workspace.editors.items[a.workspace.active]);
+    a.workspace.slots.items[a.workspace.active].editor.deinit();
+    alloc.destroy(a.workspace.slots.items[a.workspace.active].editor);
     if (refs <= 1) {
         closing_buf.deinit();
         alloc.destroy(closing_buf);
@@ -375,12 +375,12 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // ring buffer takes ownership and frees on eviction/overwrite; the old
     // code freed here and rememberClosedEditor never ran, leaving the
     // reopen command permanently empty (architecture review 2026-09-23 #8).
-    rememberClosedEditor(a, a.workspace.file_paths.items[a.workspace.active]);
+    rememberClosedEditor(a, a.workspace.slots.items[a.workspace.active].path);
     removeSlot(a, a.workspace.active);
     // fix panes: the one pointing AT the removed editor moves to the
     // clamped index; higher indices shift down.
     {
-        const new_len = a.workspace.buffers.items.len;
+        const new_len = a.workspace.slots.items.len;
         for (a.layout.panes.items) |*pane| {
             if (pane.editor_idx == a.workspace.active) {
                 pane.editor_idx = @min(a.workspace.active, new_len -| 1);
@@ -390,7 +390,7 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
         }
     }
 
-    if (a.workspace.buffers.items.len == 0) {
+    if (a.workspace.slots.items.len == 0) {
         const b = alloc.create(Buffer) catch return;
         b.* = Buffer.init(alloc, "") catch {
             alloc.destroy(b);
@@ -411,11 +411,11 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
             return;
         };
         a.workspace.active = 0;
-    } else if (a.workspace.active >= a.workspace.buffers.items.len) {
-        a.workspace.active = a.workspace.buffers.items.len - 1;
+    } else if (a.workspace.active >= a.workspace.slots.items.len) {
+        a.workspace.active = a.workspace.slots.items.len - 1;
     }
-    a.workspace.buffer = a.workspace.buffers.items[a.workspace.active];
-    a.workspace.editor = a.workspace.editors.items[a.workspace.active];
+    a.workspace.buffer = a.workspace.slots.items[a.workspace.active].buffer;
+    a.workspace.editor = a.workspace.slots.items[a.workspace.active].editor;
     // The old code copied Workspace.scroll_lines[active] (always 0 — the
     // list only ever received placeholder appends) into the target editor's
     // viewport here, resetting its view to the top on every close. The
@@ -430,10 +430,10 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
 
 pub fn activateBuffer(a: *App, idx: usize) void {
     a.workspace.active = idx;
-    highlight.active_lang = if (a.workspace.file_paths.items[idx]) |fp| langs_data.detect(fp) else null; // DEPRECATED global (tests)
-    a.workspace.buffers.items[idx].lang = highlight.active_lang; // per-document state
-    a.workspace.buffer = a.workspace.buffers.items[idx];
-    a.workspace.editor = a.workspace.editors.items[idx];
+    highlight.active_lang = if (a.workspace.slots.items[idx].path) |fp| langs_data.detect(fp) else null; // DEPRECATED global (tests)
+    a.workspace.slots.items[idx].buffer.lang = highlight.active_lang; // per-document state
+    a.workspace.buffer = a.workspace.slots.items[idx].buffer;
+    a.workspace.editor = a.workspace.slots.items[idx].editor;
     // The wrap row table is content-keyed on the ACTIVE buffer's edit serial:
     // a different document with the same line count and width would hit the
     // stale key and reuse the previous document's visual rows (architecture
@@ -449,30 +449,15 @@ pub fn activateBuffer(a: *App, idx: usize) void {
     );
 }
 
-/// Debug guard for the parallel-list lockstep (architecture review
-/// 2026-09-26, A1/A3): every slot read/write indexes the five lists with
-/// the same i, so a list that outgrows the others misindexes all later
-/// reads. Fires only in Debug/ReleaseSafe (tests run ReleaseSafe).
-fn assertSlotLockstep(a: *App) void {
-    const n = a.workspace.buffers.items.len;
-    std.debug.assert(a.workspace.editors.items.len == n);
-    std.debug.assert(a.workspace.file_paths.items.len == n);
-    std.debug.assert(a.workspace.had_crlf.items.len == n);
-    std.debug.assert(a.workspace.file_mtimes.items.len == n);
-}
-
-/// Append one open-document slot across ALL the parallel lists ATOMICALLY:
-/// any allocation failure rolls back every partial append — the old
-/// per-list catch-continue calls left buffers/editors appended and the tail
-/// arrays missing, a permanent lockstep drift after a single OOM
-/// (architecture review 2026-09-23, P1 #1).
+/// Append one open-document slot ATOMICALLY (architecture review
+/// 2026-09-23, P1 #1): one ArrayList(BufferSlot) record since batch ③
+/// (2026-09-26, A3) — the five parallel lists (and their lockstep drift)
+/// are gone, so a single append either lands whole or not at all.
 ///
 /// Ownership contract (architecture review 2026-09-26, A1): on SUCCESS
-/// b/e/path move into the arrays; on FAILURE the arrays roll back and
+/// b/e/path move into the slot; on FAILURE the append rolls back and
 /// ownership of b/e/path stays with the CALLER — appendSlot destroys and
 /// frees nothing, so a caller-side errdefer is the single cleanup path.
-/// (The previous rollback destroyed mid-append what the callers' errdefers
-/// then destroyed a second time.)
 pub fn appendSlot(
     a: *App,
     b: *Buffer,
@@ -480,41 +465,29 @@ pub fn appendSlot(
     path: ?[]u8,
     opts: struct { had_crlf: bool = false, mtime: ?u64 = null },
 ) !usize {
-    const alloc = a.allocator;
-    const idx = a.workspace.buffers.items.len;
-    assertSlotLockstep(a);
-    errdefer {
-        if (a.workspace.file_mtimes.items.len > idx) _ = a.workspace.file_mtimes.pop();
-        if (a.workspace.had_crlf.items.len > idx) _ = a.workspace.had_crlf.pop();
-        if (a.workspace.file_paths.items.len > idx) _ = a.workspace.file_paths.pop(); // path ownership returns to the caller
-        if (a.workspace.editors.items.len > idx) _ = a.workspace.editors.pop();
-        if (a.workspace.buffers.items.len > idx) _ = a.workspace.buffers.pop();
-    }
-    try a.workspace.buffers.append(alloc, b);
-    try a.workspace.editors.append(alloc, e);
-    try a.workspace.file_paths.append(alloc, path);
-    try a.workspace.had_crlf.append(alloc, opts.had_crlf);
-    try a.workspace.file_mtimes.append(alloc, opts.mtime);
-    assertSlotLockstep(a);
+    const idx = a.workspace.slots.items.len;
+    errdefer _ = a.workspace.slots.pop(); // path ownership returns to the caller
+    try a.workspace.slots.append(a.allocator, .{
+        .buffer = b,
+        .editor = e,
+        .path = path,
+        .had_crlf = opts.had_crlf,
+        .mtime = opts.mtime,
+    });
     return idx;
 }
 
-/// Remove slot idx from every parallel list. The caller must have taken
-/// ownership of the path (closeBuffer hands it to the closed-history ring)
-/// and of the buffer/editor (closeBuffer frees them by reference count).
+/// Remove slot idx. The caller must have taken ownership of the path
+/// (closeBuffer hands it to the closed-history ring) and of the
+/// buffer/editor (closeBuffer frees them by reference count).
 pub fn removeSlot(a: *App, idx: usize) void {
-    _ = a.workspace.buffers.orderedRemove(idx);
-    _ = a.workspace.editors.orderedRemove(idx);
-    _ = a.workspace.file_paths.orderedRemove(idx);
-    _ = a.workspace.had_crlf.orderedRemove(idx);
-    _ = a.workspace.file_mtimes.orderedRemove(idx);
-    assertSlotLockstep(a);
+    _ = a.workspace.slots.orderedRemove(idx);
 }
 
 /// Compare the active file's mtime with the recorded one (1s timer).
 pub fn checkDiskModification(a: *App) void {
-    if (a.workspace.file_paths.items.len == 0) return;
-    const path = a.workspace.file_paths.items[a.workspace.active] orelse {
+    if (a.workspace.slots.items.len == 0) return;
+    const path = a.workspace.slots.items[a.workspace.active].path orelse {
         if (a.workspace.disk_modified) {
             a.workspace.disk_modified = false;
             invalidate(a, a.window.hwnd);
@@ -525,7 +498,7 @@ pub fn checkDiskModification(a: *App) void {
     const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
     wbuf[n] = 0;
     const now_mtime = fileMtime(@ptrCast(&wbuf));
-    const recorded = a.workspace.file_mtimes.items[a.workspace.active];
+    const recorded = a.workspace.slots.items[a.workspace.active].mtime;
     const modified = (now_mtime != null and recorded != null and now_mtime.? != recorded.?);
     if (modified != a.workspace.disk_modified) {
         a.workspace.disk_modified = modified;
@@ -535,7 +508,7 @@ pub fn checkDiskModification(a: *App) void {
 
 pub fn openBufferList(a: *App) void {
     // switch_between_open_files
-    activateBuffer(a, (a.workspace.active + 1) % a.workspace.buffers.items.len);
+    activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len);
 }
 
 /// Convert leading indentation of the whole buffer to tabs or 4-spaces.
@@ -645,14 +618,14 @@ pub fn doPaste(a: *App, hwnd: w.HWND) void {
 /// Message pump used while a build runs (keeps the UI responsive).
 // ---- session (save/restore open buffers) ----
 pub fn saveSession(a: *App) void {
-    if (a.workspace.file_paths.items.len == 0) return;
+    if (a.workspace.slots.items.len == 0) return;
     // Dynamic buffer : the old fixed 64KB stack buffer truncated the
     // session when a project had many/long paths.
     var list = std.ArrayList(u8).empty;
     const alloc = a.allocator;
     defer list.deinit(alloc);
-    for (a.workspace.file_paths.items) |fp| {
-        if (fp) |path| {
+    for (a.workspace.slots.items) |slot| {
+        if (slot.path) |path| {
             list.appendSlice(alloc, path) catch break;
             list.append(alloc, '\n') catch break;
         }
@@ -772,8 +745,8 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
 /// Free the long-lived globals so the debug allocator's exit report stays
 /// clean .
 pub fn cleanupGlobals(a: *App) void {
-    if (a.workspace.buffers.items.len == 0) return;
-    const alloc = a.workspace.editors.items[0].allocator;
+    if (a.workspace.slots.items.len == 0) return;
+    const alloc = a.workspace.slots.items[0].editor.allocator;
     a.build.out.deinit(alloc);
     a.build.text = &.{};
     if (a.build.name_owned) {
@@ -828,21 +801,21 @@ pub fn promptSaveAs(a: *App) ?[]u8 {
 pub fn saveFile(a: *App) !void {
     // Unnamed buffer: prompt for a path instead of silently doing nothing
     // (the old `orelse return` made users believe the file was saved).
-    if (a.workspace.file_paths.items[a.workspace.active] == null) {
+    if (a.workspace.slots.items[a.workspace.active].path == null) {
         const picked = promptSaveAs(
             a,
         ) orelse return;
-        a.workspace.file_paths.items[a.workspace.active] = picked;
+        a.workspace.slots.items[a.workspace.active].path = picked;
         updateTitle(a, a.window.hwnd);
     }
-    const path = a.workspace.file_paths.items[a.workspace.active].?;
+    const path = a.workspace.slots.items[a.workspace.active].path.?;
     var wbuf: [1024:0]u16 = @splat(0);
     const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], path);
     wbuf[n] = 0;
-    const crlf = a.workspace.had_crlf.items.len > a.workspace.active and a.workspace.had_crlf.items[a.workspace.active];
+    const crlf = a.workspace.slots.items.len > a.workspace.active and a.workspace.slots.items[a.workspace.active].had_crlf;
     try file_io.saveBuffer(a.workspace.buffer, @ptrCast(&wbuf), crlf);
     a.workspace.editor.dirty = false;
-    a.workspace.file_mtimes.items[a.workspace.active] = fileMtime(@ptrCast(&wbuf));
+    a.workspace.slots.items[a.workspace.active].mtime = fileMtime(@ptrCast(&wbuf));
     var msg: [128]u8 = undefined;
     const note = std.fmt.bufPrint(&msg, "Saved {s}", .{std.fs.path.basename(path)}) catch "Saved";
     a.notify.push(note);
@@ -853,8 +826,8 @@ pub fn saveFile(a: *App) !void {
 /// disks and overlong paths look like a silent no-op while the success path
 /// pushed "Saved ...".
 pub fn notifySaveFailure(a: *App, e: anyerror) void {
-    const path = if (a.workspace.file_paths.items.len > a.workspace.active)
-        a.workspace.file_paths.items[a.workspace.active]
+    const path = if (a.workspace.slots.items.len > a.workspace.active)
+        a.workspace.slots.items[a.workspace.active].path
     else
         null;
     var msg: [160]u8 = undefined;

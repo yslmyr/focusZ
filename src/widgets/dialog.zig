@@ -285,8 +285,8 @@ fn saveAllDirtyForQuit(a: *App) void {
     const em = @import("../editor_manager.zig");
     const saved = a.workspace.active;
     var i: usize = 0;
-    while (i < a.workspace.editors.items.len) : (i += 1) {
-        if (!a.workspace.editors.items[i].dirty) continue;
+    while (i < a.workspace.slots.items.len) : (i += 1) {
+        if (!a.workspace.slots.items[i].editor.dirty) continue;
         em.activateBuffer(a, i); // switches buffer/editor too - saveFile must see THIS buffer
         em.saveFileNotify(a);
     }
@@ -311,8 +311,8 @@ pub fn finalQuit(a: *App) void {
 /// Entry point for every quit request. Dirty buffers get the confirm first.
 pub fn requestQuit(a: *App) void {
     @import("../render.zig").trace("requestQuit: already_active={}", .{a.quit_confirm.isActive()});
-    for (a.workspace.editors.items) |ed| {
-        if (ed.dirty) {
+    for (a.workspace.slots.items) |slot| {
+        if (slot.editor.dirty) {
             a.quit_pending = true;
             a.quit_confirm.show();
             a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover

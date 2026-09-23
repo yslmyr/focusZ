@@ -618,7 +618,7 @@ pub fn main() !void {
     // Load file from command line, or use sample text.
     var initial: ?[]u8 = null;
     defer if (initial) |s| allocator.free(s);
-    var loaded_path: ?[]u8 = null; // assigned to a.workspace.file_paths[0] after buffers exist
+    var loaded_path: ?[]u8 = null; // assigned to the first slot's path after it exists
     var loaded_mtime: ?u64 = null;
     if (file_arg) |arg_path| {
         var wbuf: [1024:0]u16 = @splat(0);
@@ -656,39 +656,35 @@ pub fn main() !void {
         .mtime = loaded_mtime,
     });
     if (loaded_path) |lp| {
-        a.workspace.file_paths.items[0] = lp;
+        a.workspace.slots.items[0].path = lp;
         highlight.active_lang = langs_data.detect(lp);
-        a.workspace.buffers.items[a.workspace.active].lang = highlight.active_lang;
+        a.workspace.slots.items[a.workspace.active].buffer.lang = highlight.active_lang;
     }
     a.workspace.active = 0;
     try a.layout.panes.append(allocator, .{ .editor_idx = 0 });
     a.layout.active_pane = 0;
 
     defer {
-        for (a.workspace.buffers.items, 0..) |b, i| {
+        for (a.workspace.slots.items, 0..) |slot, i| {
             // split panes append the SAME *Buffer into several slots: free
             // only the first occurrence, or the exit path double-frees
             // (architecture review 2026-09-23, P1 #1).
             var seen = false;
-            for (a.workspace.buffers.items[0..i]) |prev| {
-                if (prev == b) { seen = true; break; }
+            for (a.workspace.slots.items[0..i]) |prev| {
+                if (prev.buffer == slot.buffer) { seen = true; break; }
             }
             if (seen) continue;
-            b.deinit();
-            allocator.destroy(b);
+            slot.buffer.deinit();
+            allocator.destroy(slot.buffer);
         }
-        for (a.workspace.editors.items) |e| {
-            e.deinit();
-            allocator.destroy(e);
+        for (a.workspace.slots.items) |slot| {
+            slot.editor.deinit();
+            allocator.destroy(slot.editor);
         }
-        for (a.workspace.file_paths.items) |fp| {
-            if (fp) |p| allocator.free(p);
+        for (a.workspace.slots.items) |slot| {
+            if (slot.path) |p| allocator.free(p);
         }
-        a.workspace.buffers.deinit(allocator);
-        a.workspace.editors.deinit(allocator);
-        a.workspace.file_paths.deinit(allocator);
-        a.workspace.had_crlf.deinit(allocator);
-        a.workspace.file_mtimes.deinit(allocator);
+        a.workspace.slots.deinit(allocator);
         a.layout.panes.deinit(allocator);
         for (a.search.file_list) |f| allocator.free(f);
         if (a.search.file_list.len > 0) allocator.free(a.search.file_list);
@@ -769,17 +765,17 @@ pub fn main() !void {
             // closeBuffer removes the ACTIVE buffer, and openFile just made
             // the last restored file active — point back at the placeholder.
             var dropped_placeholder = false;
-            if (a.workspace.buffers.items.len > 1 and a.workspace.file_paths.items[0] == null and !a.workspace.editors.items[0].dirty) {
+            if (a.workspace.slots.items.len > 1 and a.workspace.slots.items[0].path == null and !a.workspace.slots.items[0].editor.dirty) {
                 a.workspace.active = 0;
                 closeBuffer(a, win.handle);
                 dropped_placeholder = true;
             }
-            if (a.workspace.buffers.items.len > 0) {
+            if (a.workspace.slots.items.len > 0) {
                 // sess.active was saved against the WITH-placeholder layout
                 // (it is the live a.workspace.active); the drop shifted every buffer
                 // down by one, so shift the restored index too .
                 const active = if (dropped_placeholder and sess.active > 0) sess.active - 1 else sess.active;
-                activateBuffer(a, @min(active, a.workspace.buffers.items.len - 1));
+                activateBuffer(a, @min(active, a.workspace.slots.items.len - 1));
             }
         }
     }
@@ -833,8 +829,8 @@ test "one input frame drives the key table, the overlay and the buffer" {
     app_local.renderer.dpi_scale = 1.0;
     // afterEdit -> updateTitle reads the active path, and the pane helpers
     // read the layout: both exist exactly like they do after main()'s setup.
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -920,8 +916,8 @@ test "plain characters typed in an overlay reach its field" {
     app_local.workspace.editor = &editor;
     app_local.renderer.line_height = 27.5;
     app_local.renderer.dpi_scale = 1.0;
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -1022,8 +1018,8 @@ test "Enter in the editor breaks the line and inherits the auto-indent" {
     app_local.workspace.editor = &editor;
     app_local.renderer.line_height = 27.5;
     app_local.renderer.dpi_scale = 1.0;
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -1061,8 +1057,8 @@ test "converting indentation to tabs emits tabs and keeps the tail honest" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -1109,16 +1105,8 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    defer app_local.workspace.buffers.deinit(alloc);
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    defer app_local.workspace.file_mtimes.deinit(alloc);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer app_local.workspace.had_crlf.deinit(alloc);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer app_local.workspace.editors.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -1189,16 +1177,8 @@ test "confirm dialog buttons track mouse hover" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    defer app_local.workspace.buffers.deinit(alloc);
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    defer app_local.workspace.file_mtimes.deinit(alloc);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer app_local.workspace.had_crlf.deinit(alloc);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer app_local.workspace.editors.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     app_local.window.client_w = 1200;
@@ -1254,20 +1234,16 @@ test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    defer app_local.workspace.buffers.deinit(alloc);
-    try app_local.workspace.file_paths.append(alloc, try alloc.dupe(u8, "._quit_save_test.txt"));
+    try app_local.workspace.slots.append(alloc, .{
+        .buffer = &buffer,
+        .editor = &editor,
+        .path = try alloc.dupe(u8, "._quit_save_test.txt"),
+    });
     defer {
-        alloc.free(app_local.workspace.file_paths.items[0].?);
-        _ = app_local.workspace.file_paths.pop();
-        app_local.workspace.file_paths.deinit(alloc);
+        alloc.free(app_local.workspace.slots.items[0].path.?);
+        _ = app_local.workspace.slots.pop();
+        app_local.workspace.slots.deinit(alloc);
     }
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    defer app_local.workspace.file_mtimes.deinit(alloc);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer app_local.workspace.had_crlf.deinit(alloc);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer app_local.workspace.editors.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     var wide: [24:0]u16 = @splat(0);
@@ -1312,8 +1288,8 @@ test "a consumed chord does not eat the next typed character" {
     app_local.workspace.editor = &editor;
     app_local.renderer.line_height = 27.5;
     app_local.renderer.dpi_scale = 1.0;
-    try app_local.workspace.file_paths.append(alloc, null);
-    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -1378,8 +1354,8 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     app_local.renderer.dpi_scale = 2.0;
     app_local.window.client_w = 700;
     app_local.window.client_h = 1529;
-    try app_local.workspace.file_paths.append(alloc, null); // updateTitle reads it
-    defer app_local.workspace.file_paths.deinit(alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor }); // updateTitle reads the path
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     defer app_local.workspace.editor.viewport.scroll_anim_active = false;

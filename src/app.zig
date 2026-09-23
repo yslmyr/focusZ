@@ -54,21 +54,28 @@ pub const SearchFile = struct {
     content: []const u8, // owned
 };
 
-/// Focus's multi-editor manager: parallel lists keyed by buffer index. The
-/// active slot's entries are mirrored into `buffer`/`editor` so hot paths
-/// avoid double indirection; switch via activate() keeps them in sync.
+/// One open-document slot (architecture review 2026-09-26, A3): the former
+/// five parallel ArrayLists keyed by index are one record now — a list that
+/// outgrows the others is structurally impossible. `path` is an owned UTF-8
+/// string (null = untitled); `had_crlf` restores the on-disk line-ending
+/// style on save; `mtime` is the last-known file time.
+pub const BufferSlot = struct {
+    buffer: *Buffer,
+    editor: *Editor,
+    path: ?[]u8 = null,
+    had_crlf: bool = false,
+    mtime: ?u64 = null,
+};
+
+/// Focus's multi-editor manager: one slot list + the active slot's entries
+/// mirrored into `buffer`/`editor` so hot paths avoid double indirection;
+/// switch via activate() keeps them in sync.
 pub const Workspace = struct {
-    buffers: std.ArrayList(*Buffer) = .empty, // heap-pinned: `buffer` stays valid across realloc/remove
-    editors: std.ArrayList(*Editor) = .empty,
-    file_paths: std.ArrayList(?[]u8) = .empty, // owned UTF-8 paths, null = untitled
-    // Per-buffer: the file on disk used CRLF endings. Buffers are always
-    // normalized to LF internally ; the flag restores the style on save.
-    had_crlf: std.ArrayList(bool) = .empty,
-    file_mtimes: std.ArrayList(?u64) = .empty, // last-known mtime per buffer
+    slots: std.ArrayList(BufferSlot) = .empty,
     disk_modified: bool = false, // active file changed on disk
     active: usize = 0,
-    buffer: *Buffer = undefined, // points at active buffer
-    editor: *Editor = undefined, // points at active editor
+    buffer: *Buffer = undefined, // points at active slot's buffer
+    editor: *Editor = undefined, // points at active slot's editor
 
     // cursor position history (cursor_go_back / cursor_go_forward)
     cursor_hist: [cursor_history]usize = @splat(0),

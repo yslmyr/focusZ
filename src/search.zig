@@ -54,10 +54,10 @@ pub fn buildSearchCache(a: *App) void {
     var total: usize = 0;
 
     // 1) open buffers: live in-memory content wins
-    for (a.workspace.file_paths.items, 0..) |fp, i| {
-        const path = fp orelse continue; // untitled has no jump target
+    for (a.workspace.slots.items) |slot| {
+        const path = slot.path orelse continue; // untitled has no jump target
         if (isBinaryExt(path)) continue;
-        const buf = a.workspace.buffers.items[i];
+        const buf = slot.buffer;
         if (buf.len == 0) continue;
         const content = alloc.alloc(u8, buf.len) catch continue;
         _ = buf.copyRange(0, buf.len, content);
@@ -72,8 +72,8 @@ pub fn buildSearchCache(a: *App) void {
     outer: for (a.search.file_list) |path| {
         // skip files already covered by an open buffer above
         var already = false;
-        for (a.workspace.file_paths.items) |fp| {
-            if (fp) |op| {
+        for (a.workspace.slots.items) |slot| {
+            if (slot.path) |op| {
                 if (std.mem.eql(u8, op, path)) {
                     already = true;
                     break;
@@ -326,8 +326,8 @@ pub fn refreshFileList(a: *App) !void {
     }
     if (root_len == 0) {
         // 1) current file's directory when available
-        if (a.workspace.file_paths.items.len > 0) {
-            if (a.workspace.file_paths.items[a.workspace.active]) |fp| {
+        if (a.workspace.slots.items.len > 0) {
+            if (a.workspace.slots.items[a.workspace.active].path) |fp| {
                 root_len = dirOfPath(fp, &root_w);
             }
         }
@@ -464,8 +464,8 @@ pub fn openProjectPalette(a: *App) void {
         root_len = std.unicode.utf8ToUtf16Le(root_w[0..], pr) catch 0;
     }
     if (root_len == 0) {
-        if (a.workspace.file_paths.items.len > 0) {
-            if (a.workspace.file_paths.items[a.workspace.active]) |fp| root_len = dirOfPath(fp, &root_w);
+        if (a.workspace.slots.items.len > 0) {
+            if (a.workspace.slots.items[a.workspace.active].path) |fp| root_len = dirOfPath(fp, &root_w);
         }
     }
     if (root_len == 0) {

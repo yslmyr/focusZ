@@ -19,6 +19,7 @@ const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
 const w = @import("c.zig").w;
 const app_mod = @import("app.zig");
+const BufferSlot = app_mod.BufferSlot;
 const App = app_mod.App;
 const Pane = app_mod.Pane;
 const activatePane = @import("editor_manager.zig").activatePane;
@@ -518,25 +519,8 @@ test "confirm dialog hover lifts the hovered button" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(alloc);
-    }
-    try app_local.workspace.file_paths.append(alloc, null);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer {
-        app_local.workspace.file_paths.clearRetainingCapacity();
-        app_local.workspace.file_paths.deinit(alloc);
-        app_local.workspace.file_mtimes.clearRetainingCapacity();
-        app_local.workspace.file_mtimes.deinit(alloc);
-        app_local.workspace.had_crlf.clearRetainingCapacity();
-        app_local.workspace.had_crlf.deinit(alloc);
-    }
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
@@ -644,25 +628,8 @@ test "confirm dialog colors follow the loaded theme" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(alloc);
-    }
-    try app_local.workspace.file_paths.append(alloc, null);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer {
-        app_local.workspace.file_paths.clearRetainingCapacity();
-        app_local.workspace.file_paths.deinit(alloc);
-        app_local.workspace.file_mtimes.clearRetainingCapacity();
-        app_local.workspace.file_mtimes.deinit(alloc);
-        app_local.workspace.had_crlf.clearRetainingCapacity();
-        app_local.workspace.had_crlf.deinit(alloc);
-    }
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
@@ -767,25 +734,8 @@ test "confirm dialog button text is vertically centered" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(alloc);
-    }
-    try app_local.workspace.file_paths.append(alloc, null);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer {
-        app_local.workspace.file_paths.clearRetainingCapacity();
-        app_local.workspace.file_paths.deinit(alloc);
-        app_local.workspace.file_mtimes.clearRetainingCapacity();
-        app_local.workspace.file_mtimes.deinit(alloc);
-        app_local.workspace.had_crlf.clearRetainingCapacity();
-        app_local.workspace.had_crlf.deinit(alloc);
-    }
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
@@ -878,25 +828,8 @@ test "confirm dialog button fill blends with the box like focus" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(alloc);
-    }
-    try app_local.workspace.file_paths.append(alloc, null);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer {
-        app_local.workspace.file_paths.clearRetainingCapacity();
-        app_local.workspace.file_paths.deinit(alloc);
-        app_local.workspace.file_mtimes.clearRetainingCapacity();
-        app_local.workspace.file_mtimes.deinit(alloc);
-        app_local.workspace.had_crlf.clearRetainingCapacity();
-        app_local.workspace.had_crlf.deinit(alloc);
-    }
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
@@ -1000,25 +933,8 @@ test "horizontal scroll never draws text over the line numbers" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    try app_local.workspace.buffers.append(alloc, &buffer);
-    try app_local.workspace.editors.append(alloc, &editor);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(alloc);
-    }
-    try app_local.workspace.file_paths.append(alloc, null);
-    try app_local.workspace.file_mtimes.append(alloc, null);
-    try app_local.workspace.had_crlf.append(alloc, false);
-    defer {
-        app_local.workspace.file_paths.clearRetainingCapacity();
-        app_local.workspace.file_paths.deinit(alloc);
-        app_local.workspace.file_mtimes.clearRetainingCapacity();
-        app_local.workspace.file_mtimes.deinit(alloc);
-        app_local.workspace.had_crlf.clearRetainingCapacity();
-        app_local.workspace.had_crlf.deinit(alloc);
-    }
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
@@ -1479,13 +1395,13 @@ test "arrow-key cursor follow starts a tween that survives afterEdit" {
     try app_local.renderer.createMeasureContext(dc);
     try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
-    // Borrow a stack slot for app_local.workspace.file_paths.items (updateTitle reads
-    // items[app_local.workspace.active]): growing the global list with the testing allocator
-    // would flag its backing store as a test leak.
-    var paths = [_]?[]u8{null};
-    const saved_paths = app_local.workspace.file_paths.items;
-    defer app_local.workspace.file_paths.items = saved_paths;
-    app_local.workspace.file_paths.items = paths[0..];
+    // Borrow a stack slot RECORD (updateTitle reads
+    // slots.items[app_local.workspace.active].path): growing the list with the
+    // testing allocator would flag its backing store as a test leak.
+    var slot_borrow = [_]BufferSlot{.{ .buffer = &buffer, .editor = &editor }};
+    const saved_slots = app_local.workspace.slots.items;
+    defer app_local.workspace.slots.items = saved_slots;
+    app_local.workspace.slots.items = slot_borrow[0..];
 
     app_local.workspace.editor.viewport.scroll_line = 0;
     syncScrollPx(
@@ -1712,23 +1628,8 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     // manager arrays grow via a.allocator (splitPane), so seed/free them with
     // the same allocator (page); the buffer/editor live on this stack frame.
     const m_alloc = app_local.allocator;
-    try app_local.workspace.buffers.append(m_alloc, &buffer);
-    try app_local.workspace.editors.append(m_alloc, &editor);
-    try app_local.workspace.file_paths.append(m_alloc, null); // parallel-array invariant
-    try app_local.workspace.had_crlf.append(m_alloc, false);
-    try app_local.workspace.file_mtimes.append(m_alloc, null);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(m_alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(m_alloc);
-        app_local.workspace.file_paths.clearRetainingCapacity();
-        app_local.workspace.file_paths.deinit(m_alloc);
-        app_local.workspace.had_crlf.clearRetainingCapacity();
-        app_local.workspace.had_crlf.deinit(m_alloc);
-        app_local.workspace.file_mtimes.clearRetainingCapacity();
-        app_local.workspace.file_mtimes.deinit(m_alloc);
-    }
+    try app_local.workspace.slots.append(m_alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(m_alloc);
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
     const dc = platform.getDC(null);
@@ -1853,16 +1754,9 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
     defer editor_r.deinit();
     app_local.workspace.buffer = &buffer_r;
     app_local.workspace.editor = &editor_r;
-    try app_local.workspace.buffers.append(alloc, &buffer_l);
-    try app_local.workspace.buffers.append(alloc, &buffer_r);
-    try app_local.workspace.editors.append(alloc, &editor_l);
-    try app_local.workspace.editors.append(alloc, &editor_r);
-    defer {
-        app_local.workspace.buffers.clearRetainingCapacity();
-        app_local.workspace.buffers.deinit(alloc);
-        app_local.workspace.editors.clearRetainingCapacity();
-        app_local.workspace.editors.deinit(alloc);
-    }
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer_l, .editor = &editor_l });
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer_r, .editor = &editor_r });
+    defer app_local.workspace.slots.deinit(alloc);
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
     const dc = platform.getDC(null);
@@ -2617,12 +2511,12 @@ test "a full repaint after a focus loss keeps the last line's pixels on screen" 
     a.window.client_h = 1529;
     a.renderer.line_height = 55.138466;
     a.renderer.dpi_scale = 2.0;
-    // Borrow a stack slot for app.workspace.file_paths.items (afterEdit ->
-    // updateTitle reads items[active]).
-    var paths = [_]?[]u8{null};
-    const saved_paths = a.workspace.file_paths.items;
-    defer a.workspace.file_paths.items = saved_paths;
-    a.workspace.file_paths.items = paths[0..];
+    // Borrow a stack slot RECORD (afterEdit -> updateTitle reads
+    // slots.items[active].path).
+    var slot_borrow = [_]BufferSlot{.{ .buffer = &fx.buffer, .editor = &fx.editor }};
+    const saved_slots = a.workspace.slots.items;
+    defer a.workspace.slots.items = saved_slots;
+    a.workspace.slots.items = slot_borrow[0..];
     defer a.workspace.editor.viewport.scroll_anim_active = false;
 
     const rows = visibleRows(a);
