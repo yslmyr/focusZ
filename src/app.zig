@@ -372,6 +372,24 @@ pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
     platform.invalidate(.{ .handle = hwnd });
 }
 
+/// Which confirm dialog is armed (pure state read — the one shared copy;
+/// paint and the dialog orchestration both carried identical clones,
+/// rectification re-review DRY note on paint.zig).
+pub fn activeDialog(a: *const App) confirm_mod.ActiveDialog {
+    if (a.quit_confirm.isActive()) return .quit;
+    if (a.confirm.isActive()) return .close;
+    return .none;
+}
+
+/// The armed dialog's button table, or null when none is armed.
+pub fn activeButtons(a: *const App) ?[]const confirm_mod.Button {
+    return switch (activeDialog(a)) {
+        .quit => confirm_mod.QuitDetails.buttons,
+        .close => confirm_mod.CloseDetails.buttons,
+        .none => null,
+    };
+}
+
 /// Theme list + live-preview bookkeeping (choose_theme palette).
 pub const Themes = struct {
     list: [][]u8 = &.{}, // full .focus-theme paths

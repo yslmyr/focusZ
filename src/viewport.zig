@@ -486,7 +486,12 @@ pub fn visibleRows(a: *App) usize {
 /// ASCII digits) wrapped CJK text at ~half the editor width — a CJK glyph is
 /// 3 bytes but ~1.7 ASCII columns wide (user report: 折行在编辑器中央、撑不满).
 pub fn wrapSegments(a: *App, content: []const u8, text_w: f32, starts: []usize) usize {
-    if (text_w <= 1.0) return 1;
+    if (text_w <= 1.0) {
+        // Callers read starts[0] unconditionally out of undefined arrays —
+        // the early return used to hand them garbage (re-review #17).
+        if (starts.len > 0) starts[0] = 0;
+        return 1;
+    }
     starts[0] = 0;
     var n: usize = 1;
     var pos: usize = 0;
@@ -509,7 +514,14 @@ pub fn wrapSegments(a: *App, content: []const u8, text_w: f32, starts: []usize) 
 /// Usable text width for wrap segmentation (the pane span right of the
 /// gutter, padding on both sides).
 pub fn wrapTextWidth(a: *App) f32 {
-    return a.layout.draw_w - gutterWidth(
+    // draw_w is transient paint state (save->set->restore), so OUTSIDE paint
+    // it is 0 and this used to return a negative width — every non-paint
+    // wrap computation (arrow keys, paging, hitTest, IME caret, the wrap
+    // table itself) degraded to one segment per line (rectification
+    // re-review #15). During paint keep the per-pane exact value; otherwise
+    // fall back to the active pane's geometry.
+    const width = if (a.layout.draw_w > 0.0) a.layout.draw_w else paneRect(a, a.layout.active_pane).w;
+    return width - gutterWidth(
         a,
     ) - padLeft(
         a,
@@ -535,10 +547,16 @@ pub fn wrapTableKey(a: *App) u64 {
     // directly — all masked only by activateBuffer's wrap_key=0 reset.
     const doc: u64 = @intFromPtr(a.workspace.buffer);
     const bits: u64 = @as(u32, @bitCast(wrapTextWidth(a)));
+    // Font dimension (rectification re-review #16): wrapSegments measures
+    // with renderer.measureText, which Ctrl+Plus/Minus/0 changes, but the
+    // geometric width did not — the table then stayed stale until an
+    // edit/resize. char_advance is exactly measureText("0") and is
+    // refreshed on every font/DPI resource rebuild (theme_manager).
+    const font: u64 = @as(u32, @bitCast(a.viewport.char_advance));
     return a.workspace.buffer.edit_serial *% 0x9E3779B97F4A7C15 ^
         (@as(u64, a.workspace.buffer.lineCount()) << 1) ^
         bits ^ @as(u64, @intFromBool(a.layout.line_wrap)) ^
-        (doc *% 0xC2B2AE3D27D4EB4F);
+        (doc *% 0xC2B2AE3D27D4EB4F) ^ (font *% 0xD6E8FEB86659FD93);
 }
 
 /// Build/reuse the wrap row table; returns the total visual row count.

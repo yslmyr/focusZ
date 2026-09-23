@@ -342,7 +342,7 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
         paintOverlay(a, wpx, hpx);
     }
     // The self-drawn confirm dialog (quit / close) sits above everything.
-    if (activeDialog(a) != .none) {
+    if (app_mod.activeDialog(a) != .none) {
         drawConfirmDialog(a);
     }
     // No self-drawn window border: the native frame supplies the edge line.
@@ -755,14 +755,17 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
             // line start and dropped its selections (architecture review
             // 2026-09-23, P1 折行选区裁剪; now one implementation for both
             // layouts, 2026-09-26 B1).
+            // indent guides on the line's first segment row (B1: shared with
+            // the unwrapped loop; the ladder belongs to the line's head).
+            // Guides go UNDER the tint layer, matching the unwrapped
+            // pipeline's focus layering — the B1 merge left the two
+            // pipelines in opposite orders (rectification re-review).
+            if (seg == 0) drawIndentGuides(a, content, y, lh);
+
             drawRowDecorations(a, content, s, e, line, start, cursor_lc, all_cursors, cursor_n, y, lh);
 
             // line number on the first segment only (cached strip)
             if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
-
-            // indent guides on the line's first segment row (B1: shared with
-            // the unwrapped loop; the ladder belongs to the line's head)
-            if (seg == 0) drawIndentGuides(a, content, y, lh);
 
             // tokens clipped to the segment (cached strip keyed by content +
             // segment index + wrap width, so resizing re-wraps to new keys)
@@ -1347,24 +1350,8 @@ pub const ConfirmLayout = struct {
     count: usize,
 };
 
-/// Which confirm dialog is armed (pure state read; the orchestration
-/// counterpart lives in widgets/dialog.zig).
-fn activeDialog(a: *const App) confirm_mod.ActiveDialog {
-    if (a.quit_confirm.isActive()) return .quit;
-    if (a.confirm.isActive()) return .close;
-    return .none;
-}
-
-fn activeButtons(a: *const App) ?[]const confirm_mod.Button {
-    return switch (activeDialog(a)) {
-        .quit => confirm_mod.QuitDetails.buttons,
-        .close => confirm_mod.CloseDetails.buttons,
-        .none => null,
-    };
-}
-
 pub fn confirmDialogLayout(a: *App) ?ConfirmLayout {
-    const buttons = activeButtons(a) orelse return null;
+    const buttons = app_mod.activeButtons(a) orelse return null;
     if (buttons.len == 0 or buttons.len > 8) return null;
     if (a.window.client_w <= 0 or a.window.client_h <= 0) return null;
     const scale: f32 = @max(1.0, a.renderer.dpi_scale);
@@ -1409,7 +1396,7 @@ pub fn confirmDialogLayout(a: *App) ?ConfirmLayout {
         lay.results[i] = b.result;
         right -= bw + margin / 2.0;
     }
-    lay.focused = switch (activeDialog(a)) {
+    lay.focused = switch (app_mod.activeDialog(a)) {
         .quit => a.quit_confirm.focused_button_index,
         .close => a.confirm.focused_button_index,
         .none => std.math.maxInt(usize),
@@ -1426,12 +1413,12 @@ fn drawConfirmDialog(a: *App) void {
     const scale: f32 = @max(1.0, r.dpi_scale);
     const margin: f32 = @floor(12.0 * scale);
     const radius = @floor(r.measureText("0") / 2.0); // focus: rounding_radius = char_size / 2
-    const header: []const u8 = switch (activeDialog(a)) {
+    const header: []const u8 = switch (app_mod.activeDialog(a)) {
         .quit => confirm_mod.QuitDialog.question(),
         .close => confirm_mod.CloseDialog.question(),
         .none => return,
     };
-    const message: []const u8 = switch (activeDialog(a)) {
+    const message: []const u8 = switch (app_mod.activeDialog(a)) {
         .quit => confirm_mod.QuitDialog.message(),
         .close => confirm_mod.CloseDialog.message(),
         .none => return,
@@ -1464,7 +1451,7 @@ fn drawConfirmDialog(a: *App) void {
     r.fillRect(lay.box.x, lay.box.y + lay.header_h - scale, lay.box.w, scale, r.back_brush);
     r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - r.line_height) / 2.0, r.ui_default_brush);
 
-    const buttons = activeButtons(a) orelse return;
+    const buttons = app_mod.activeButtons(a) orelse return;
     for (buttons[0..lay.count], 0..) |b, i| {
         const rect = lay.buttons[i];
         // focus draw_button: the fill is SEMI-TRANSPARENT over the dialog box

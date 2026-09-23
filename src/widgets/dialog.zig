@@ -32,19 +32,10 @@ pub const QuitDialog = confirm.QuitDialog;
 pub const ActiveDialog = confirm.ActiveDialog;
 
 /// The dialog currently waiting for an answer, and its buttons.
-pub fn activeDialog(a: *const App) ActiveDialog {
-    if (a.quit_confirm.isActive()) return .quit;
-    if (a.confirm.isActive()) return .close;
-    return .none;
-}
-
-pub fn activeButtons(a: *const App) ?[]const Button {
-    return switch (activeDialog(a)) {
-        .quit => QuitDetails.buttons,
-        .close => CloseDetails.buttons,
-        .none => null,
-    };
-}
+/// Moved to app.zig beside the confirm state (single shared copy — paint
+/// carried a verbatim clone, rectification re-review); re-exported here.
+pub const activeDialog = @import("../app.zig").activeDialog;
+pub const activeButtons = @import("../app.zig").activeButtons;
 
 /// Host glue: one event while a confirm dialog is up.
 pub fn handleEvent(a: *App, ev: input.Event) bool {
