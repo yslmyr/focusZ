@@ -638,13 +638,19 @@ pub fn main() !void {
     }
 
     const first_buf = try allocator.create(Buffer);
+    errdefer allocator.destroy(first_buf); // covers create→init failure
     first_buf.* = try Buffer.init(allocator, if (initial) |s| s else sample_text);
+    errdefer first_buf.deinit();
     a.workspace.buffer = first_buf;
     const first_ed = try allocator.create(Editor);
+    errdefer allocator.destroy(first_ed);
     first_ed.* = Editor.init(allocator, a.workspace.buffer);
+    errdefer first_ed.deinit();
     a.workspace.editor = first_ed;
     // ATOMIC first slot append (see editor_manager.appendSlot): the old
-    // try-chain could leave a partial lockstep state on OOM.
+    // try-chain could leave a partial lockstep state on OOM. On failure the
+    // arrays roll back and ownership stays here — the errdefers above are
+    // the single cleanup path.
     _ = try appendSlot(a, first_buf, first_ed, null, .{
         .had_crlf = first_had_crlf,
         .mtime = loaded_mtime,
@@ -655,7 +661,7 @@ pub fn main() !void {
         a.workspace.buffers.items[a.workspace.active].lang = highlight.active_lang;
     }
     a.workspace.active = 0;
-    try a.layout.panes.append(allocator, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try a.layout.panes.append(allocator, .{ .editor_idx = 0 });
     a.layout.active_pane = 0;
 
     defer {
@@ -681,7 +687,7 @@ pub fn main() !void {
         a.workspace.buffers.deinit(allocator);
         a.workspace.editors.deinit(allocator);
         a.workspace.file_paths.deinit(allocator);
-        a.workspace.scroll_lines.deinit(allocator);
+        a.workspace.had_crlf.deinit(allocator);
         a.workspace.file_mtimes.deinit(allocator);
         a.layout.panes.deinit(allocator);
         for (a.search.file_list) |f| allocator.free(f);
@@ -829,7 +835,7 @@ test "one input frame drives the key table, the overlay and the buffer" {
     // read the layout: both exist exactly like they do after main()'s setup.
     try app_local.workspace.file_paths.append(alloc, null);
     defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     // Frame 1: Ctrl+F through the key table, then the messages Windows really
@@ -916,7 +922,7 @@ test "plain characters typed in an overlay reach its field" {
     app_local.renderer.dpi_scale = 1.0;
     try app_local.workspace.file_paths.append(alloc, null);
     defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     // Frame 1: Ctrl+F opens the find overlay; its 0x06 echo spends the budget
@@ -1018,7 +1024,7 @@ test "Enter in the editor breaks the line and inherits the auto-indent" {
     app_local.renderer.dpi_scale = 1.0;
     try app_local.workspace.file_paths.append(alloc, null);
     defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     // Cursor at the end of "    aaa"; Enter arrives as the Windows pair
@@ -1057,7 +1063,7 @@ test "converting indentation to tabs emits tabs and keeps the tail honest" {
     app_local.workspace.editor = &editor;
     try app_local.workspace.file_paths.append(alloc, null);
     defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     @import("editor_manager.zig").convertIndentation(a, true);
@@ -1113,7 +1119,7 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     defer app_local.workspace.had_crlf.deinit(alloc);
     try app_local.workspace.editors.append(alloc, &editor);
     defer app_local.workspace.editors.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     // Dirty buffer: the quit turns into the dialog (no prompt bar anymore).
@@ -1193,7 +1199,7 @@ test "confirm dialog buttons track mouse hover" {
     defer app_local.workspace.had_crlf.deinit(alloc);
     try app_local.workspace.editors.append(alloc, &editor);
     defer app_local.workspace.editors.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     app_local.window.client_w = 1200;
     app_local.window.client_h = 800;
@@ -1262,7 +1268,7 @@ test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean
     defer app_local.workspace.had_crlf.deinit(alloc);
     try app_local.workspace.editors.append(alloc, &editor);
     defer app_local.workspace.editors.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     var wide: [24:0]u16 = @splat(0);
     const wn = std.unicode.utf8ToUtf16Le(wide[0..], "._quit_save_test.txt") catch unreachable;
@@ -1308,7 +1314,7 @@ test "a consumed chord does not eat the next typed character" {
     app_local.renderer.dpi_scale = 1.0;
     try app_local.workspace.file_paths.append(alloc, null);
     defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     // Frame 1: the split chord, consumed by the key table (no WM_CHAR follows
@@ -1374,7 +1380,7 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     app_local.window.client_h = 1529;
     try app_local.workspace.file_paths.append(alloc, null); // updateTitle reads it
     defer app_local.workspace.file_paths.deinit(alloc);
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     defer app_local.workspace.editor.viewport.scroll_anim_active = false;
 

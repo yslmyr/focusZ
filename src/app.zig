@@ -26,12 +26,12 @@ pub const build_stamp = "c9-render-abstraction";
 /// Posted by the async file loader when its content is ready.
 pub const WM_APP_LOAD_DONE = w.WM_APP + 1;
 
-/// One layout slot: which editor it shows plus its own scroll, so panes
-/// restore their view when re-activated (focus's Window/Pane split).
+/// One layout slot: which editor it shows. The scroll lives on that slot's
+/// Editor (EditorViewport) — focus keeps the viewport on the editor, so pane
+/// switches transfer nothing (the former Pane.scroll_* fields were written
+/// once at creation and never read; architecture review 2026-09-26, A3).
 pub const Pane = struct {
     editor_idx: usize,
-    scroll_line: usize,
-    scroll_x: f32,
 };
 
 /// Overlay kinds (command bar / go-to-line / find / file list / confirm).
@@ -61,7 +61,6 @@ pub const Workspace = struct {
     buffers: std.ArrayList(*Buffer) = .empty, // heap-pinned: `buffer` stays valid across realloc/remove
     editors: std.ArrayList(*Editor) = .empty,
     file_paths: std.ArrayList(?[]u8) = .empty, // owned UTF-8 paths, null = untitled
-    scroll_lines: std.ArrayList(usize) = .empty, // per-buffer scroll restore
     // Per-buffer: the file on disk used CRLF endings. Buffers are always
     // normalized to LF internally ; the flag restores the style on save.
     had_crlf: std.ArrayList(bool) = .empty,
@@ -80,8 +79,6 @@ pub const Workspace = struct {
     closed_paths: [closed_max][]u8 = @splat(&.{}),
     closed_len: usize = 0,
     closed_next: usize = 0,
-
-    async_had_crlf: bool = false, // CRLF detected by the async loader
 };
 
 /// The active pane's viewport + scrollbar state machines. focus scrolls a

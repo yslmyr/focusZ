@@ -818,8 +818,8 @@ test "pane splitter geometry exposes an adjustable split ratio" {
     a.window.show_status_bar = false;
     const alloc = t.allocator;
     a.allocator = alloc;
-    try a.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
-    try a.layout.panes.append(alloc, .{ .editor_idx = 1, .scroll_line = 0, .scroll_x = 0 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 1 });
     defer a.layout.panes.deinit(alloc);
 
     // The divider position must remain part of layout state so mouse dragging

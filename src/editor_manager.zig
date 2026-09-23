@@ -68,14 +68,18 @@ pub fn splitPane(a: *App, rows: bool) void {
     // permanent lockstep drift (architecture review 2026-09-23, P1 #1).
     const path_dupe: ?[]u8 = if (a.workspace.file_paths.items[old_idx]) |p| (alloc.dupe(u8, p) catch null) else null;
     const new_idx = appendSlot(a, buf, e, path_dupe, .{
-        .shared_buffer = true, // the original slot owns the Buffer
         .had_crlf = if (old_idx < a.workspace.had_crlf.items.len) a.workspace.had_crlf.items[old_idx] else false,
         .mtime = if (old_idx < a.workspace.file_mtimes.items.len) a.workspace.file_mtimes.items[old_idx] else null,
     }) catch {
+        // failure hands ownership back (appendSlot contract): the shared
+        // Buffer still belongs to the original slot, but this duplicate
+        // editor and the path copy are ours to free.
+        e.deinit();
+        alloc.destroy(e);
         if (path_dupe) |pd| alloc.free(pd);
         return;
     };
-    a.layout.panes.append(alloc, .{ .editor_idx = new_idx, .scroll_line = 0, .scroll_x = 0 }) catch {
+    a.layout.panes.append(alloc, .{ .editor_idx = new_idx }) catch {
         // pane append failed: roll the slot back (the shared Buffer is not
         // destroyed — the original slot still references it)
         removeSlot(a, new_idx);
@@ -230,6 +234,15 @@ pub fn startAsyncLoad(a: *App, path: []const u8) bool {
 }
 
 pub fn finishAsyncLoad(a: *App, hwnd: w.HWND) void {
+    finishAsyncLoadInner(a, hwnd) catch {};
+}
+
+/// The fallible body of finishAsyncLoad. The errdefers below are the single
+/// cleanup path for the slot objects: appendSlot hands ownership back on
+/// failure and its rollback touches only the arrays. This replaces the six
+/// manual catch-return appends — exactly the lockstep-drift scenario
+/// appendSlot exists to prevent (architecture review 2026-09-26, A2).
+fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
     if (!a.loader.done.load(.acquire)) return;
     if (a.loader.thread) |t| t.join();
     a.loader.thread = null;
@@ -238,30 +251,26 @@ pub fn finishAsyncLoad(a: *App, hwnd: w.HWND) void {
     defer std.heap.page_allocator.free(content);
 
     const norm = stripCrlf(content);
-    a.workspace.async_had_crlf = norm.had_crlf;
-    const bp = a.allocator.create(Buffer) catch return;
-    bp.* = Buffer.init(a.allocator, content[0..norm.len]) catch {
-        a.allocator.destroy(bp);
-        return;
-    };
-    a.workspace.buffers.append(a.allocator, bp) catch {
-        bp.deinit();
-        a.allocator.destroy(bp);
-        return;
-    };
-    const ep = a.allocator.create(Editor) catch return;
+    const bp = try a.allocator.create(Buffer);
+    errdefer a.allocator.destroy(bp); // covers create→init failure (bp uninitialized)
+    bp.* = try Buffer.init(a.allocator, content[0..norm.len]);
+    errdefer bp.deinit();
+    const ep = try a.allocator.create(Editor);
+    errdefer a.allocator.destroy(ep);
     ep.* = Editor.init(a.allocator, bp);
-    a.workspace.editors.append(a.allocator, ep) catch return;
+    errdefer ep.deinit();
     // path from the async path buffer, via the bounded converter (the
     // old manual loop could slice path_buf past its end for long non-ASCII
     // paths — each CJK unit writes up to 3 bytes into a 1024-byte buffer).
     const path_units = std.mem.len(@as([*:0]const u16, &a.loader.path));
-    const path8 = file_io.utf16ToUtf8Alloc(a.allocator, a.loader.path[0..path_units]) catch return;
+    const path8 = try file_io.utf16ToUtf8Alloc(a.allocator, a.loader.path[0..path_units]);
     defer a.allocator.free(path8);
-    a.workspace.file_paths.append(a.allocator, a.allocator.dupe(u8, path8) catch return) catch return;
-    a.workspace.scroll_lines.append(a.allocator, 0) catch return;
-    a.workspace.file_mtimes.append(a.allocator, fileMtime(@ptrCast(&a.loader.path))) catch return;
-    a.workspace.had_crlf.append(a.allocator, a.workspace.async_had_crlf) catch return;
+    const path_owned = try a.allocator.dupe(u8, path8);
+    errdefer a.allocator.free(path_owned);
+    _ = try appendSlot(a, bp, ep, path_owned, .{
+        .had_crlf = norm.had_crlf,
+        .mtime = fileMtime(@ptrCast(&a.loader.path)),
+    });
     activateBuffer(a, a.workspace.buffers.items.len - 1);
     afterEdit(a, hwnd);
 }
@@ -307,8 +316,9 @@ pub fn openFile(a: *App, path: []const u8) !void {
     const sync_had_crlf = norm.had_crlf;
 
     const bp = try a.allocator.create(Buffer);
-    errdefer a.allocator.destroy(bp);
+    errdefer a.allocator.destroy(bp); // covers create→init failure (bp uninitialized)
     bp.* = try Buffer.init(a.allocator, content[0..norm.len]);
+    errdefer bp.deinit();
     a.allocator.free(content);
 
     const path_owned = try a.allocator.dupe(u8, path);
@@ -316,9 +326,10 @@ pub fn openFile(a: *App, path: []const u8) !void {
     const ep = try a.allocator.create(Editor);
     errdefer a.allocator.destroy(ep);
     ep.* = Editor.init(a.allocator, bp);
-    // ATOMIC append: any failure rolls back the arrays AND destroys the
-    // owned buffer/editor (the old try-chain left buffers appended with the
-    // tail arrays missing — permanent drift).
+    errdefer ep.deinit();
+    // ATOMIC append: on failure the arrays roll back and ownership stays
+    // here, so the errdefers above are the single cleanup path (the old
+    // destroy-only errdefer also skipped bp.deinit — a leak on OOM).
     _ = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = fileMtime(@ptrCast(&wbuf)) });
 
     activateBuffer(a, a.workspace.buffers.items.len - 1);
@@ -330,15 +341,16 @@ pub fn openFile(a: *App, path: []const u8) !void {
 /// null file_paths entry, which a later save routes through Save As.
 pub fn newUntitledBuffer(a: *App) !void {
     const bp = try a.allocator.create(Buffer);
-    errdefer a.allocator.destroy(bp);
+    errdefer a.allocator.destroy(bp); // covers create→init failure (bp uninitialized)
     bp.* = try Buffer.init(a.allocator, "");
+    errdefer bp.deinit();
     const ep = try a.allocator.create(Editor);
     errdefer a.allocator.destroy(ep);
     ep.* = Editor.init(a.allocator, bp);
-    // ATOMIC append (see appendSlot): failures roll back arrays + destroy
-    // the owned buffer/editor instead of leaving a drifted lockstep state.
+    errdefer ep.deinit();
+    // ATOMIC append (see appendSlot): on failure ownership stays here, the
+    // errdefers above are the single cleanup path.
     _ = try appendSlot(a, bp, ep, null, .{});
-    try a.workspace.had_crlf.append(a.allocator, false);
     activateBuffer(a, a.workspace.buffers.items.len - 1);
 }
 
@@ -390,14 +402,25 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
             return;
         };
         e0.* = Editor.init(alloc, b);
-        _ = appendSlot(a, b, e0, null, .{}) catch return;
+        _ = appendSlot(a, b, e0, null, .{}) catch {
+            // failure hands ownership back (appendSlot contract): clean up here
+            e0.deinit();
+            alloc.destroy(e0);
+            b.deinit();
+            alloc.destroy(b);
+            return;
+        };
         a.workspace.active = 0;
     } else if (a.workspace.active >= a.workspace.buffers.items.len) {
         a.workspace.active = a.workspace.buffers.items.len - 1;
     }
     a.workspace.buffer = a.workspace.buffers.items[a.workspace.active];
     a.workspace.editor = a.workspace.editors.items[a.workspace.active];
-    a.workspace.editor.viewport.scroll_line = a.workspace.scroll_lines.items[a.workspace.active];
+    // The old code copied Workspace.scroll_lines[active] (always 0 — the
+    // list only ever received placeholder appends) into the target editor's
+    // viewport here, resetting its view to the top on every close. The
+    // scroll's one true home is the editor's own EditorViewport
+    // (architecture review 2026-09-26, A3).
     clampScroll(
         a,
     );
@@ -426,50 +449,53 @@ pub fn activateBuffer(a: *App, idx: usize) void {
     );
 }
 
+/// Debug guard for the parallel-list lockstep (architecture review
+/// 2026-09-26, A1/A3): every slot read/write indexes the five lists with
+/// the same i, so a list that outgrows the others misindexes all later
+/// reads. Fires only in Debug/ReleaseSafe (tests run ReleaseSafe).
+fn assertSlotLockstep(a: *App) void {
+    const n = a.workspace.buffers.items.len;
+    std.debug.assert(a.workspace.editors.items.len == n);
+    std.debug.assert(a.workspace.file_paths.items.len == n);
+    std.debug.assert(a.workspace.had_crlf.items.len == n);
+    std.debug.assert(a.workspace.file_mtimes.items.len == n);
+}
+
 /// Append one open-document slot across ALL the parallel lists ATOMICALLY:
-/// any allocation failure rolls back every partial append (owned buffers/
-/// editors are destroyed, the path is left with the caller to free) — the
-/// old per-list catch-continue calls left buffers/editors appended and the
-/// tail arrays missing, a permanent lockstep drift after a single OOM
+/// any allocation failure rolls back every partial append — the old
+/// per-list catch-continue calls left buffers/editors appended and the tail
+/// arrays missing, a permanent lockstep drift after a single OOM
 /// (architecture review 2026-09-23, P1 #1).
+///
+/// Ownership contract (architecture review 2026-09-26, A1): on SUCCESS
+/// b/e/path move into the arrays; on FAILURE the arrays roll back and
+/// ownership of b/e/path stays with the CALLER — appendSlot destroys and
+/// frees nothing, so a caller-side errdefer is the single cleanup path.
+/// (The previous rollback destroyed mid-append what the callers' errdefers
+/// then destroyed a second time.)
 pub fn appendSlot(
     a: *App,
     b: *Buffer,
     e: *Editor,
     path: ?[]u8,
-    opts: struct { shared_buffer: bool = false, had_crlf: bool = false, mtime: ?u64 = null },
+    opts: struct { had_crlf: bool = false, mtime: ?u64 = null },
 ) !usize {
     const alloc = a.allocator;
     const idx = a.workspace.buffers.items.len;
+    assertSlotLockstep(a);
     errdefer {
         if (a.workspace.file_mtimes.items.len > idx) _ = a.workspace.file_mtimes.pop();
         if (a.workspace.had_crlf.items.len > idx) _ = a.workspace.had_crlf.pop();
-        if (a.workspace.scroll_lines.items.len > idx) _ = a.workspace.scroll_lines.pop();
-        if (a.workspace.file_paths.items.len > idx) {
-            if (a.workspace.file_paths.items[idx]) |pp| alloc.free(pp);
-            _ = a.workspace.file_paths.pop();
-        }
-        if (a.workspace.editors.items.len > idx) {
-            if (a.workspace.editors.pop()) |ee| {
-                ee.deinit();
-                alloc.destroy(ee);
-            }
-        }
-        if (a.workspace.buffers.items.len > idx and !opts.shared_buffer) {
-            if (a.workspace.buffers.pop()) |bb| {
-                bb.deinit();
-                alloc.destroy(bb);
-            }
-        } else if (a.workspace.buffers.items.len > idx) {
-            _ = a.workspace.buffers.pop(); // shared: the original slot keeps ownership
-        }
+        if (a.workspace.file_paths.items.len > idx) _ = a.workspace.file_paths.pop(); // path ownership returns to the caller
+        if (a.workspace.editors.items.len > idx) _ = a.workspace.editors.pop();
+        if (a.workspace.buffers.items.len > idx) _ = a.workspace.buffers.pop();
     }
     try a.workspace.buffers.append(alloc, b);
     try a.workspace.editors.append(alloc, e);
     try a.workspace.file_paths.append(alloc, path);
-    try a.workspace.scroll_lines.append(alloc, 0);
     try a.workspace.had_crlf.append(alloc, opts.had_crlf);
     try a.workspace.file_mtimes.append(alloc, opts.mtime);
+    assertSlotLockstep(a);
     return idx;
 }
 
@@ -480,9 +506,9 @@ pub fn removeSlot(a: *App, idx: usize) void {
     _ = a.workspace.buffers.orderedRemove(idx);
     _ = a.workspace.editors.orderedRemove(idx);
     _ = a.workspace.file_paths.orderedRemove(idx);
-    _ = a.workspace.scroll_lines.orderedRemove(idx);
     _ = a.workspace.had_crlf.orderedRemove(idx);
     _ = a.workspace.file_mtimes.orderedRemove(idx);
+    assertSlotLockstep(a);
 }
 
 /// Compare the active file's mtime with the recorded one (1s timer).

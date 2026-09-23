@@ -135,8 +135,8 @@ test "scroll frames match a clean repaint at fractional positions in both direct
 
     const positions = [_]f32{ 0.4, 0.8, 1.2, 8.7, 20.3, 41.8, 60.2, 40.6, 19.1, 2.7, 0.0 };
     var panes = [_]Pane{
-        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
-        .{ .editor_idx = 1, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 0 },
+        .{ .editor_idx = 1 },
     };
     defer {
         app_local.layout.panes = .empty;
@@ -537,7 +537,7 @@ test "confirm dialog hover lifts the hovered button" {
         app_local.workspace.had_crlf.clearRetainingCapacity();
         app_local.workspace.had_crlf.deinit(alloc);
     }
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
     const dc = platform.getDC(null);
@@ -663,7 +663,7 @@ test "confirm dialog colors follow the loaded theme" {
         app_local.workspace.had_crlf.clearRetainingCapacity();
         app_local.workspace.had_crlf.deinit(alloc);
     }
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
     const dc = platform.getDC(null);
@@ -786,7 +786,7 @@ test "confirm dialog button text is vertically centered" {
         app_local.workspace.had_crlf.clearRetainingCapacity();
         app_local.workspace.had_crlf.deinit(alloc);
     }
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
     const dc = platform.getDC(null);
@@ -897,7 +897,7 @@ test "confirm dialog button fill blends with the box like focus" {
         app_local.workspace.had_crlf.clearRetainingCapacity();
         app_local.workspace.had_crlf.deinit(alloc);
     }
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
     const dc = platform.getDC(null);
@@ -1019,7 +1019,7 @@ test "horizontal scroll never draws text over the line numbers" {
         app_local.workspace.had_crlf.clearRetainingCapacity();
         app_local.workspace.had_crlf.deinit(alloc);
     }
-    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 });
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     app_local.window.client_w = 640;
     app_local.window.client_h = 480;
     app_local.layout.line_wrap = false;
@@ -1658,8 +1658,8 @@ test "click column mapping accounts for the pane origin" {
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     var panes = [_]Pane{
-        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
-        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 0 },
+        .{ .editor_idx = 0 },
     };
     app_local.layout.panes.items = &panes;
     app_local.layout.active_pane = 1; // right pane (r.x = client_w/2)
@@ -1715,6 +1715,8 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     try app_local.workspace.buffers.append(m_alloc, &buffer);
     try app_local.workspace.editors.append(m_alloc, &editor);
     try app_local.workspace.file_paths.append(m_alloc, null); // parallel-array invariant
+    try app_local.workspace.had_crlf.append(m_alloc, false);
+    try app_local.workspace.file_mtimes.append(m_alloc, null);
     defer {
         app_local.workspace.buffers.clearRetainingCapacity();
         app_local.workspace.buffers.deinit(m_alloc);
@@ -1722,8 +1724,6 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
         app_local.workspace.editors.deinit(m_alloc);
         app_local.workspace.file_paths.clearRetainingCapacity();
         app_local.workspace.file_paths.deinit(m_alloc);
-        app_local.workspace.scroll_lines.clearRetainingCapacity();
-        app_local.workspace.scroll_lines.deinit(m_alloc);
         app_local.workspace.had_crlf.clearRetainingCapacity();
         app_local.workspace.had_crlf.deinit(m_alloc);
         app_local.workspace.file_mtimes.clearRetainingCapacity();
@@ -1746,7 +1746,7 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     defer platform.deleteDC(mem_dc);
 
     var panes_storage: [4]Pane = undefined;
-    panes_storage[0] = .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 };
+    panes_storage[0] = .{ .editor_idx = 0 };
     app_local.layout.panes.items = panes_storage[0..1];
     defer app_local.layout.panes = .empty;
 
@@ -1879,8 +1879,8 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
 
     // two side-by-side panes over the same buffer; the right one is active
     var panes = [_]Pane{
-        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
-        .{ .editor_idx = 1, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 0 },
+        .{ .editor_idx = 1 },
     };
     app_local.layout.panes.items = &panes;
     app_local.layout.active_pane = 1;
@@ -2101,8 +2101,8 @@ const CaretFx = struct {
     buffer: Buffer = undefined,
     editor: Editor = undefined,
     panes: [2]Pane = .{
-        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
-        .{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 },
+        .{ .editor_idx = 0 },
+        .{ .editor_idx = 0 },
     },
     dc: w.HDC = null,
     up: bool = false,
@@ -2719,7 +2719,7 @@ test "hit test columns never land inside a UTF-8 sequence" {
     try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
-    var panes = [_]Pane{.{ .editor_idx = 0, .scroll_line = 0, .scroll_x = 0 }};
+    var panes = [_]Pane{.{ .editor_idx = 0 }};
     app_local.layout.panes.items = &panes;
     app_local.layout.active_pane = 0;
 
