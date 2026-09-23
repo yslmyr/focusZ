@@ -15,7 +15,7 @@ const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
-const dialog_mod = @import("widgets/dialog.zig");
+const confirm_mod = @import("widgets/confirm.zig");
 
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
@@ -367,11 +367,11 @@ pub const App = struct {
     keymap: keymap_mod.Keymap = .{},
     /// Close-unsaved-changes confirm dialog (P4: the generic confirm widget
     /// owns the answer state; OverlayKind.confirm is its painted form).
-    confirm: dialog_mod.CloseDialog = .{},
+    confirm: confirm_mod.CloseDialog = .{},
     /// Quit-unsaved-changes variant: same generic widget, its own answer
     /// state, shown by dialog.requestQuit when any buffer is dirty
     /// (adversarial review r2, P0-6: neither exit path asked before).
-    quit_confirm: dialog_mod.QuitDialog = .{},
+    quit_confirm: confirm_mod.QuitDialog = .{},
     /// A quit is waiting on the quit_confirm answer (drawn as the confirm
     /// overlay with the quit wording, withdrawn by Cancel).
     quit_pending: bool = false,
