@@ -365,10 +365,14 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
     defer _ = platform.closeHandle(spawned.out_read);
 
     var result: PhaseResult = .exited;
+    // OVERLAPPED + read buffer live at FUNCTION scope: a pending read whose
+    // cancellation completes after our 2s grace would otherwise write into a
+    // dead stack frame (rectification re-review #10).
+    var ovl = std.mem.zeroes(w.OVERLAPPED);
+    var buf: [8192]u8 = undefined;
     read_loop: while (true) {
-        var ovl = std.mem.zeroes(w.OVERLAPPED);
+        ovl = std.mem.zeroes(w.OVERLAPPED);
         ovl.hEvent = ev;
-        var buf: [8192]u8 = undefined;
         var got: u32 = 0;
         var completed = false;
 
@@ -397,7 +401,11 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                         // tree). Cancel the pending read so the kernel is
                         // not referencing our stack OVERLAPPED after return.
                         _ = w.CancelIoEx(spawned.out_read, null);
-                        _ = w.WaitForSingleObject(ev, 2000);
+                        // wait WITHOUT a deadline: cancellation of a
+                        // not-yet-completed I/O always completes promptly,
+                        // and leaving before it does corrupts the (now
+                        // function-scoped) OVERLAPPED
+                        _ = w.WaitForSingleObject(ev, 0xFFFFFFFF);
                         break :read_loop;
                     }
                     continue; // wait for the EOF this kill produces
@@ -408,7 +416,11 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                     if (kill_deadline == 0) kill_deadline = platform.nowTicks() + 5000;
                     if (platform.nowTicks() >= kill_deadline) {
                         _ = w.CancelIoEx(spawned.out_read, null);
-                        _ = w.WaitForSingleObject(ev, 2000);
+                        // wait WITHOUT a deadline: cancellation of a
+                        // not-yet-completed I/O always completes promptly,
+                        // and leaving before it does corrupts the (now
+                        // function-scoped) OVERLAPPED
+                        _ = w.WaitForSingleObject(ev, 0xFFFFFFFF);
                         break :read_loop;
                     }
                     continue; // EOF will arrive once the tree is dead

@@ -147,11 +147,12 @@ pub const Regex = struct {
 
 const Parser = struct {
     alloc: Allocator,
+        arena: std.heap.ArenaAllocator,
     pat: []const u8,
     i: usize = 0,
 
     fn node(self: *Parser, n: Node) !*Node {
-        const p = try self.alloc.create(Node);
+        const p = try self.arena.allocator().create(Node);
         p.* = n;
         return p;
     }
@@ -311,29 +312,16 @@ const Parser = struct {
     }
 };
 
-fn freeTree(allocator: Allocator, n: *const Node) void {
-    switch (n.*) {
-        .concat => |cr| {
-            freeTree(allocator, cr.l);
-            freeTree(allocator, cr.r);
-        },
-        .alt => |ar| {
-            freeTree(allocator, ar.l);
-            freeTree(allocator, ar.r);
-        },
-        .star, .plus, .opt => |inner| freeTree(allocator, inner),
-        .class => {}, // owned by the emitted instructions (freed in deinit)
-        else => {},
-    }
-    allocator.destroy(n);
-}
 
 pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Regex {
-    var parser = Parser{ .alloc = allocator, .pat = pattern };
+    // Arena-backed parse (rectification re-review §六 regex): every
+    // syntactically-broken pattern used to leak the PARTIAL tree — the
+    // freeTree defer sat after `try parseAlt()` and never ran on parse
+    // errors. Arena memory dies wholesale on every path; the generated
+    // program copies what it needs into its own allocations.
+    var parser = Parser{ .alloc = allocator, .arena = std.heap.ArenaAllocator.init(allocator), .pat = pattern };
+    defer parser.arena.deinit();
     const tree = try parser.parseAlt();
-    // defer must be registered BEFORE the TrailingGarbage return, otherwise
-    // every syntactically-broken pattern leaked the whole tree .
-    defer freeTree(allocator, tree);
     if (parser.i != pattern.len) return error.TrailingGarbage;
 
     var prog = std.ArrayList(Inst).empty;

@@ -249,7 +249,10 @@ pub fn activePaneYOff(a: *App) f32 {
 /// draw_scrollbar: h = floor(area.h * area.h/content_h), floor position over
 /// the leftover zone, then shrink 1px each side, min 5px).
 pub fn sbThumbGeom(a: *App, track_y: f32, track_h: f32, scroll_px: f32) struct { ty: f32, th: f32 } {
-    const content_h = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(a);
+    // VISUAL rows: the logical-line count made the thumb ~4x too short in
+    // wrap mode and mis-mapped every drag (rectification re-review §六
+    // scrollbar geometry).
+    const content_h = @as(f32, @floatFromInt(totalVisualRows(a))) * lineHeight(a);
     const h0 = @max(5.0, @floor(track_h * (track_h / content_h)));
     const max_px = content_h - track_h;
     const ty = if (max_px <= 0)
@@ -266,7 +269,7 @@ pub fn sbThumbGeom(a: *App, track_y: f32, track_h: f32, scroll_px: f32) struct {
 pub fn scrollFromTrackY(a: *App, y: i32) void {
     const r = paneRect(a, a.layout.active_pane);
     const fy = @as(f32, @floatFromInt(y));
-    const content_h = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(
+    const content_h = @as(f32, @floatFromInt(totalVisualRows(a))) * lineHeight(
         a,
     );
     if (content_h <= r.h or r.h <= 0) {
@@ -603,12 +606,21 @@ pub fn totalVisualRows(a: *App) usize {
 
 /// Absolute visual row -> (logical line, segment index) via the row table.
 pub fn rowToLineSeg(a: *App, row: usize) struct { line: usize, seg: usize } {
+    if (!a.layout.line_wrap) {
+        // wrap off: a visual row IS a logical row — never build the table
+        // for this (one PgDn used to allocate the whole-document row table,
+        // rectification re-review §六 rowToLineSeg).
+        const lines0 = a.workspace.buffer.lineCount();
+        return .{ .line = @min(row, lines0 -| 1), .seg = 0 };
+    }
     _ = ensureWrapTable(a);
-    const lines = a.workspace.buffer.lineCount();
+    // Bound by the TABLE's length, not lineCount: after a wrap-table realloc
+    // failure the stale (shorter) table stays installed and an unguarded
+    // lineCount index panicked on it (rectification re-review #9).
     const first = a.layout.wrap_first_row;
-    // binary search: the greatest line whose first row <= row
+    if (first.len == 0) return .{ .line = 0, .seg = 0 };
     var lo: usize = 0;
-    var hi: usize = lines;
+    var hi: usize = first.len;
     while (lo + 1 < hi) {
         const mid = lo + (hi - lo) / 2;
         if (first[mid] <= row) lo = mid else hi = mid;
@@ -621,7 +633,11 @@ pub fn lineStartRow(a: *App, line: usize) usize {
     if (!a.layout.line_wrap) return line;
     _ = ensureWrapTable(a);
     if (line >= a.workspace.buffer.lineCount()) return if (a.layout.wrap_total > 0) a.layout.wrap_total - 1 else 0;
-    return a.layout.wrap_first_row[line];
+    // Same stale-table guard as rowToLineSeg (re-review #9): a shorter table
+    // than lineCount clamps to its last known row instead of indexing OOB.
+    const first = a.layout.wrap_first_row;
+    if (first.len == 0) return 0;
+    return first[@min(line, first.len - 1)];
 }
 
 /// Rectangle containment shared by the overlay/build-panel/dialog hit

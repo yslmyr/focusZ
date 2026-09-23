@@ -80,8 +80,12 @@ pub fn splitPane(a: *App, rows: bool) void {
     };
     a.layout.panes.append(alloc, .{ .editor_idx = new_idx }) catch {
         // pane append failed: roll the slot back (the shared Buffer is not
-        // destroyed — the original slot still references it)
+        // destroyed — the original slot still references it). The duplicate
+        // Editor became caller-owned again via removeSlot and must be
+        // freed here — it used to leak on this path (re-review §六).
         removeSlot(a, new_idx);
+        e.deinit();
+        alloc.destroy(e);
         if (path_dupe) |pd| alloc.free(pd);
         return;
     };
@@ -303,6 +307,9 @@ pub fn openFile(a: *App, path: []const u8) !void {
     }
     var sync_encoding: file_io.Encoding = .utf8;
     const content = file_io.loadFileEnc(a.allocator, @ptrCast(&wbuf), &sync_encoding) catch return error.OpenFailed;
+    // content is NOT owned by the slot — free it on every path (the manual
+    // success-path free leaked it whenever Buffer.init failed, re-review §六).
+    defer a.allocator.free(content);
     const norm = stripCrlf(content);
     const sync_had_crlf = norm.had_crlf;
 
@@ -310,7 +317,6 @@ pub fn openFile(a: *App, path: []const u8) !void {
     errdefer a.allocator.destroy(bp); // covers create→init failure (bp uninitialized)
     bp.* = try Buffer.init(a.allocator, content[0..norm.len]);
     errdefer bp.deinit();
-    a.allocator.free(content);
 
     const path_owned = try a.allocator.dupe(u8, path);
     errdefer a.allocator.free(path_owned);

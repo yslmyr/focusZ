@@ -719,7 +719,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 return;
             };
             _ = platform.deleteFile(@ptrCast(&wbuf));
-            a.workspace.slots.items[a.workspace.active].path = a.allocator.dupe(u8, picked) catch saved_path;
+            // swap ownership: free the OLD path instead of orphaning it
+            // (re-review §六 move_current_file)
+            if (a.allocator.dupe(u8, picked)) |fresh| {
+                if (saved_path) |old_path| a.allocator.free(old_path);
+                a.workspace.slots.items[a.workspace.active].path = fresh;
+            } else |_| {
+                a.workspace.slots.items[a.workspace.active].path = saved_path; // dupe failed: keep the old
+            }
             editor_manager.updateTitle(a, hwnd);
         },
         .delete_current_file => {
@@ -727,6 +734,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             var wbuf: [1024:0]u16 = @splat(0);
             _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             _ = platform.deleteFile(@ptrCast(&wbuf));
+            // the owned path string must be freed, not just detached
+            // (re-review §六 delete_current_file)
+            a.allocator.free(path);
             a.workspace.slots.items[a.workspace.active].path = null;
             editor_manager.updateTitle(a, hwnd);
         },

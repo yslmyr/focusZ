@@ -204,11 +204,14 @@ pub const Editor = struct {
         if (self.extra_cursors.items.len > 0) return self.insertTextMulti(text);
         if (self.hasSelection()) try self.deleteSelection();
         const pos = self.cursor;
+        // Record BEFORE the mutation (same OOM hole as deleteRangeRecorded):
+        // dupe + push first, so a failed allocation cannot leave inserted
+        // text without an undo entry.
+        try self.pushUndo(.{ .kind = .insert, .pos = pos, .text = try self.allocator.dupe(u8, text) });
+        self.clearRedo();
         try self.buffer.insert(pos, text);
         self.cursor = pos + text.len;
         self.anchor = self.cursor;
-        try self.pushUndo(.{ .kind = .insert, .pos = pos, .text = try self.allocator.dupe(u8, text) });
-        self.clearRedo();
         self.dirty = true;
     }
 
@@ -781,11 +784,15 @@ pub const Editor = struct {
             shrunk
         else |_|
             text[0..copied.len]; // realloc failed: keep full alloc, free matches
+        // Record BEFORE the mutation: a failed pushUndo after deleteRange
+        // used to leave the text deleted with NO undo entry and dirty false
+        // (rectification re-review §六 OOM hole). The record is data — the
+        // undo replay does not depend on ordering with the mutation.
+        try self.pushUndo(.{ .kind = .delete, .pos = start, .text = exact });
+        self.clearRedo();
         self.buffer.deleteRange(start, end);
         self.cursor = start;
         self.anchor = start;
-        try self.pushUndo(.{ .kind = .delete, .pos = start, .text = exact });
-        self.clearRedo();
         self.dirty = true;
     }
 
