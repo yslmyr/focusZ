@@ -10,10 +10,8 @@ const wchar = @import("wchar.zig");
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
-const paint_mod = @import("paint.zig");
-const app_mod = @import("app.zig");
+const paint_mod = @import("paint/primitives.zig");
 
-const App = app_mod.App;
 
 pub const max_msgs = 3;
 pub const msg_cap = 96;
