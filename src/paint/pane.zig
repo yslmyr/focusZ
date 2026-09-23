@@ -1,0 +1,560 @@
+//! Pane text painting (A6 split of paint.zig): strip cache keys, the
+//! shared row decorations, wrap/unwrap body loops, gutter numbers and the
+//! per-pane scrollbar. Plain fns on App, re-exported by paint.zig.
+
+const std = @import("std");
+const app_mod = @import("../app.zig");
+const App = app_mod.App;
+const Editor = @import("../editor.zig").Editor;
+const viewport = @import("../viewport.zig");
+const render = @import("../render.zig");
+const highlight = @import("../highlight.zig");
+const caret = @import("caret.zig");
+const prim = @import("primitives.zig");
+const statusBarHeight = viewport.statusBarHeight;
+const gutterWidth = viewport.gutterWidth;
+const lineHeight = viewport.lineHeight;
+const padLeft = viewport.padLeft;
+const padTop = viewport.padTop;
+const textOriginX = viewport.textOriginX;
+const measurePrefix = viewport.measurePrefix;
+const displayPath = app_mod.displayPath;
+const paneCount = viewport.paneCount;
+const sbThumbGeom = viewport.sbThumbGeom;
+
+const cursorWidth = viewport.cursorWidth;
+const sbOpacity = viewport.sbOpacity;
+const platform = @import("../platform/mod.zig");
+const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
+const strip_lang_mix: u64 = 0xD6E8FEB86659FD93;
+const strip_seg_mix: u64 = 0x9E3779B97F4A7C15;
+const strip_width_mix: u64 = 0xC2B2AE3D27D4EB4F;
+pub const replace_prompt = "Replace: ";
+
+/// FNV-1a 64 over bytes — strip cache key base. One implementation lives in
+/// render/hash.zig now (the measure cache used to carry a second copy over
+/// u16 units; architecture review 2026-09-26, B2).
+pub fn stripHash(s: []const u8) u64 {
+    return @import("../render/hash.zig").fnv1a(u8, s);
+}
+
+/// Content-strip key: content hash ^ segment ^ wrap width ^ language ^
+/// painter salt. `seg` is 0 for the whole-line (non-wrap) layout and
+/// `wrap_w` is the pane's text width there — both layouts share the SAME
+/// formula, so a strip cached under one dialect can never be found under
+/// another.
+fn stripKey(a: *App, content: []const u8, seg: usize, wrap_w: f32) u64 {
+    const lang_bits: u64 = @intFromPtr(a.workspace.buffer.lang); // full pointer width (B2)
+    return stripHash(content) ^ (@as(u64, seg) *% strip_seg_mix) ^
+        (@as(u64, @intFromFloat(wrap_w)) *% strip_width_mix) ^ (lang_bits *% strip_lang_mix) ^ a.painter.strip_salt;
+}
+
+/// Get-or-render one cached strip (architecture review 2026-09-26, B2): the
+/// gutter numbers, wrap segments and whole lines each ran this same
+/// find/begin-store-draw three-step with their own render call. `render`
+/// draws the strip content at (0,0) inside the active beginStrip target;
+/// the strip is blitted at (x, y). Returns false when no strip slot was
+/// free — the caller falls back to drawing directly into the pane.
+fn getOrRenderStrip(
+    a: *App,
+    key: u64,
+    sw: i32,
+    sh: i32,
+    x: f32,
+    y: f32,
+    comptime Ctx: type,
+    ctx: Ctx,
+    comptime render_into: fn (a: *App, ctx: Ctx) void,
+) bool {
+    if (a.renderer.findStrip(key, sw, sh)) |bmp| {
+        a.renderer.drawStrip(bmp, x, y, sw, sh);
+    } else if (a.renderer.beginStrip(sw, sh)) {
+        render_into(a, ctx);
+        a.renderer.storeStrip(key, sw, sh);
+        if (a.renderer.findStrip(key, sw, sh)) |bmp| a.renderer.drawStrip(bmp, x, y, sw, sh);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+const GutterNumCtx = struct { text: []const u8 };
+
+fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
+    const num_w = a.renderer.measureText(ctx.text);
+    a.renderer.drawText(ctx.text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
+}
+
+const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
+
+fn renderSegTokensIntoStrip(a: *App, ctx: SegTokensCtx) void {
+    drawTokens(a, ctx.content, ctx.s, ctx.e, 0.0, 0.0, false);
+}
+
+const LineTokensCtx = struct { content: []const u8 };
+
+fn renderLineTokensIntoStrip(a: *App, ctx: LineTokensCtx) void {
+    drawTokens(a, ctx.content, 0, ctx.content.len, 0.0, 0.0, true);
+}
+
+/// Wrapped-mode line rendering: walks logical lines, splits into segments,
+/// draws each on its own visual row (number/current-line/selection/find/
+/// tokens clipped per segment).
+/// Tokens of content[s..e] drawn at (tx0, y) — ONE implementation for both
+/// layouts (architecture review 2026-09-26, B1). merge=true (unwrapped
+/// rows) folds adjacent same-brush tokens into a single DrawString (each
+/// DrawString pays full layout cost, and most bytes of a code line are one
+/// color); merge=false (wrapped segments) clips each token to the window
+/// and re-measures the prefix inside it.
+pub fn drawTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y: f32, comptime merge: bool) void {
+    var toks: [64]highlight.Token = undefined;
+    const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
+    if (nt == 0) {
+        a.renderer.drawText(content[s..e], tx0, y, a.renderer.white_brush);
+        return;
+    }
+    if (merge) {
+        var tx = tx0;
+        var i: usize = 0;
+        while (i < nt) {
+            const brush = a.renderer.tokenBrush(toks[i].kind);
+            var j = i;
+            while (j + 1 < nt and a.renderer.tokenBrush(toks[j + 1].kind) == brush) : (j += 1) {}
+            const seg = content[toks[i].start .. toks[j].start + toks[j].len];
+            a.renderer.drawText(seg, tx, y, brush);
+            tx += a.renderer.measureText(seg);
+            i = j + 1;
+        }
+    } else {
+        var t: usize = 0;
+        while (t < nt) : (t += 1) {
+            const tok = toks[t];
+            if (tok.start >= e) break;
+            if (tok.start + tok.len <= s) continue;
+            const vis_s = @max(tok.start, s);
+            const vis_e = @min(tok.start + tok.len, e);
+            const prefix = a.renderer.measureText(content[s..vis_s]);
+            const brush = a.renderer.tokenBrush(tok.kind);
+            a.renderer.drawText(content[vis_s..vis_e], tx0 + prefix, y, brush);
+        }
+    }
+}
+
+/// Row decorations shared by both layouts (architecture review 2026-09-26,
+/// B1): current-line highlight, selection rectangles and find matches, all
+/// measured against one row's visible byte window [s, e) WITHIN the line —
+/// the wrapped pipeline passes the segment's window, the unwrapped pipeline
+/// the whole line (s=0, e=content.len). Cursor anchors are absolute buffer
+/// bytes, offset by `line_start` here. The two copies had already drifted
+/// once (the wrapped selection byte base, 2026-09-23 P1).
+fn drawRowDecorations(
+    a: *App,
+    content: []const u8,
+    s: usize,
+    e: usize,
+    line: usize,
+    line_start: usize,
+    cursor_lc: anytype,
+    all_cursors: []Editor.CursorPos,
+    cursor_n: usize,
+    y: f32,
+    lh: f32,
+) void {
+    // current line highlight (every segment row in wrap mode)
+    if (line == cursor_lc.line) {
+        a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
+            a,
+        ), y, a.layout.draw_w - gutterWidth(
+            a,
+        ), lh, a.renderer.current_line_brush);
+    }
+
+    // selections, clipped to the window (measurements start at the window's
+    // first byte, so every row's prefix is its own)
+    for (all_cursors[0..cursor_n]) |cp| {
+        if (cp.anchor == cp.cursor) continue;
+        const cs = @min(cp.anchor, cp.cursor);
+        const ce = @max(cp.anchor, cp.cursor);
+        const rs = @max(cs, line_start + s);
+        const re = @min(ce, line_start + e);
+        if (re <= rs) continue;
+        const col0 = rs - (line_start + s);
+        const col1 = re - (line_start + s);
+        const x0 = textOriginX(
+            a,
+        ) + measurePrefix(a, content[s .. s + col0], col0);
+        const x1 = textOriginX(
+            a,
+        ) + measurePrefix(a, content[s .. s + col1], col1);
+        a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.selection_brush);
+    }
+
+    // find highlights within the window
+    if (a.overlay.find_len > 0) {
+        const needle = a.overlay.find_text[0..a.overlay.find_len];
+        var from: usize = s;
+        while (from < e) {
+            if (e - from < needle.len) break;
+            if (std.mem.indexOf(u8, content[from..e], needle)) |idx| {
+                const abs = from + idx;
+                const x0 = textOriginX(
+                    a,
+                ) + measurePrefix(a, content[s..abs], abs - s);
+                const x1 = textOriginX(
+                    a,
+                ) + measurePrefix(a, content[s .. abs + needle.len], abs + needle.len - s);
+                a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.search_brush);
+                from = abs + needle.len;
+            } else break;
+        }
+    }
+}
+
+/// Indent guides (focus draw.jai): level = (visual_indent-1)/tab_size,
+/// blank lines inherit the previous line's level; a 1px guide per level.
+/// Shared by both layouts (B1) — it used to exist only in the unwrapped
+/// loop; the wrapped pipeline now draws it on the line's FIRST segment row.
+fn drawIndentGuides(a: *App, content: []const u8, y: f32, lh: f32) void {
+    if (!a.window.show_indent_guides) return;
+    // local clamp: config already clamps, this guards a painter
+    // default of 0 (division by zero, adversarial review r2 P1-2).
+    const tab = @max(1, a.painter.tab_size);
+    var indent: usize = 0;
+    var only_ws = true;
+    for (content) |ch| {
+        if (ch == ' ') {
+            indent += 1;
+        } else if (ch == '\t') {
+            indent += tab;
+        } else {
+            only_ws = false;
+            break;
+        }
+    }
+    if (!only_ws) a.window.indent_current = if (indent > 0) (indent - 1) / tab else null;
+    if (a.window.indent_current) |n| {
+        var gi: usize = 0;
+        while (gi <= n) : (gi += 1) {
+            const gx = textOriginX(
+                a,
+            ) + @as(f32, @floatFromInt(gi * a.painter.tab_size)) * a.viewport.char_advance;
+            a.renderer.fillRect(gx, y, 1.0, lh, a.renderer.indent_guide_brush);
+        }
+    }
+}
+
+/// The line-number strip for one row, right-aligned inside a gutter-wide
+/// strip and cached by content. The shared form of the wrapped and
+/// unwrapped row loops (was duplicated verbatim in both; architecture
+/// review 2026-09-23).
+fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
+    var num: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&num, "{d}", .{line + 1}) catch return;
+    const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(a)));
+    const sh: i32 = @intFromFloat(@max(1.0, lh));
+    const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
+    if (!getOrRenderStrip(a, key, gw, sh, a.layout.draw_x0, y, GutterNumCtx, .{ .text = text }, renderGutterNumIntoStrip)) {
+        const num_w = a.renderer.measureText(text);
+        a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
+    }
+}
+
+pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []Editor.CursorPos, cursor_n: usize) void {
+    const lh = lineHeight(
+        a,
+    );
+    const text_w = viewport.wrapTextWidth(a);
+    const y0 = a.layout.draw_y0 + padTop(
+        a,
+    );
+    var seg_starts: [256]usize = undefined;
+    var line_buf: [8192]u8 = undefined;
+
+    var row: usize = 0;
+    // The scroll position IS an absolute visual row: start at its (line,
+    // segment) — the rows before it belong to earlier lines/segments.
+    const first = viewport.rowToLineSeg(a, a.workspace.editor.viewport.scroll_line);
+    var line = first.line;
+    var seg_start_index: usize = first.seg;
+    outer: while (line < a.workspace.buffer.lineCount()) : (line += 1) {
+        const start = a.workspace.buffer.lineColToByte(line, 0);
+        var content_heap: ?[]u8 = null;
+        defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
+        const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
+        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
+
+        var seg: usize = seg_start_index;
+        seg_start_index = 0; // only the FIRST line starts mid-line
+        while (seg < nsegs) : (seg += 1) {
+            if (row >= rows) break :outer;
+            const y = y0 + @as(f32, @floatFromInt(row)) * lh + a.workspace.editor.viewport.scroll_yoff;
+            const s = seg_starts[seg];
+            const e = if (seg + 1 < nsegs) seg_starts[seg + 1] else content.len;
+
+            // shared row decorations (B1): current line / selections / find
+            // highlights, clipped to this segment's byte window within the
+            // line. s/e are offsets WITHIN the line, so the segment's byte
+            // span is [start+s, start+e) — the old clip to [start,
+            // start+(e-s)) measured every segment after the first from the
+            // line start and dropped its selections (architecture review
+            // 2026-09-23, P1 折行选区裁剪; now one implementation for both
+            // layouts, 2026-09-26 B1).
+            // indent guides on the line's first segment row (B1: shared with
+            // the unwrapped loop; the ladder belongs to the line's head).
+            // Guides go UNDER the tint layer, matching the unwrapped
+            // pipeline's focus layering — the B1 merge left the two
+            // pipelines in opposite orders (rectification re-review).
+            if (seg == 0) drawIndentGuides(a, content, y, lh);
+
+            drawRowDecorations(a, content, s, e, line, start, cursor_lc, all_cursors, cursor_n, y, lh);
+
+            // line number on the first segment only (cached strip)
+            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
+
+            // tokens clipped to the segment (cached strip keyed by content +
+            // segment index + wrap width, so resizing re-wraps to new keys)
+            {
+                const seg_span = a.layout.draw_w - gutterWidth(
+                    a,
+                );
+                const sw: i32 = @intFromFloat(@max(1.0, seg_span)); // wrap never scrolls horizontally
+                const sh: i32 = @intFromFloat(@max(1.0, lh));
+                const key = stripKey(a, content, seg, text_w);
+                if (!getOrRenderStrip(a, key, sw, sh, textOriginX(
+                    a,
+                ), y, SegTokensCtx, .{ .content = content, .s = s, .e = e }, renderSegTokensIntoStrip)) {
+                    drawTokens(a, content, s, e, textOriginX(
+                        a,
+                    ), y, false);
+                }
+            }
+
+            row += 1;
+        }
+    }
+}
+
+pub fn drawPaneBody(a: *App, active: bool) void {
+    // Recompose the pane from its background at the exact viewport position.
+    // Transparent text, selections and the scrollbar must never accumulate
+    // over pixels from a previous animation frame.
+    const clip: app_mod.Band = a.painter.band_clip orelse .{ .x = a.layout.draw_x0, .y = a.layout.draw_y0, .w = a.layout.draw_w, .h = a.layout.draw_h };
+    a.renderer.pushClip(clip.x, clip.y, clip.w, clip.h);
+    defer a.renderer.popClip();
+    // Background replacement must cover edge pixels completely. An
+    // antialiased rectangle blends its boundary with the previous frame.
+    a.renderer.setShapeSmoothing(false);
+    a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, a.layout.draw_w, a.layout.draw_h, a.renderer.back_brush);
+    // The gutter fill is also a background overlay: antialiased edges blend
+    // with the text background per frame, which the scroll shift fast path
+    // cannot reproduce (its position is static while content moves under
+    // it) — keep it hard-edged like the pane background.
+    a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, gutterWidth(
+        a,
+    ), a.layout.draw_h, a.renderer.gutter_brush);
+    a.renderer.setShapeSmoothing(true);
+    const lh = lineHeight(
+        a,
+    );
+    const rows: usize = @intFromFloat(@max(1.0, a.layout.draw_h / lh));
+    const extra: usize = if (a.workspace.editor.viewport.scroll_yoff < 0) 1 else 0; // partial row peeking in at the bottom
+    var all_cursors: [64]Editor.CursorPos = undefined;
+    const cursor_n = a.workspace.editor.getAllCursors(&all_cursors);
+    const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+
+    var line_buf: [8192]u8 = undefined;
+    a.window.indent_current = null; // scan restarts at the top visible line
+
+    // FOCUSZ_TRACE witness for "which lines this paint actually puts on the
+    // pane": first/last are the row indices the loop below covers. The blur
+    // regression scenario asserts that a full repaint after a focus loss still
+    // covers the LAST line of the file (last == lines-1) — the state assertion
+    // a pixel comparison alone cannot make (FINDINGS #2b).
+    {
+        const lines = a.workspace.buffer.lineCount();
+        const first = @min(a.workspace.editor.viewport.scroll_line, lines -| 1);
+        const want_last = a.workspace.editor.viewport.scroll_line + rows + extra;
+        const last = if (want_last == 0) 0 else @min(want_last - 1, lines -| 1);
+        render.trace("pane draw first={d} last={d} lines={d} rows={d} extra={d} scroll_line={d} yoff={d:.3} band={s} pane_h={d:.2} lh={d:.3}", .{
+            first,
+            last,
+            lines,
+            rows,
+            extra,
+            a.workspace.editor.viewport.scroll_line,
+            a.workspace.editor.viewport.scroll_yoff,
+            if (a.painter.band_clip != null) "clip" else "full",
+            a.layout.draw_h,
+            lh,
+        });
+    }
+    if (a.layout.line_wrap) {
+        drawWrappedLines(a, rows + extra, cursor_lc, &all_cursors, cursor_n);
+    } else {
+        var line = a.workspace.editor.viewport.scroll_line;
+        while (line < a.workspace.buffer.lineCount() and line < a.workspace.editor.viewport.scroll_line + rows + extra) : (line += 1) {
+            const y = a.layout.draw_y0 + padTop(
+                a,
+            ) + @as(f32, @floatFromInt(line - a.workspace.editor.viewport.scroll_line)) * lh + a.workspace.editor.viewport.scroll_yoff;
+            const start = a.workspace.buffer.lineColToByte(line, 0);
+            var content_heap: ?[]u8 = null;
+            defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
+            const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
+
+            // Line number FIRST, in its own gutter zone (focus scopes the two
+            // zones with separate scissors: push_scissor(rect) for the editor
+            // and push_scissor(line_number_panel) for the numbers). The text
+            // below is then clipped to the area RIGHT of the gutter, so at
+            // scroll_x > 0 no content bleeds over the numbers (user report:
+            // 编辑器文字和行号栏重叠显示).
+            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
+
+            // Everything below belongs to the TEXT area: clip it to the span
+            // right of the gutter for this row.
+            const text_clip_x = a.layout.draw_x0 + gutterWidth(
+                a,
+            );
+            a.renderer.pushClip(text_clip_x, a.layout.draw_y0, a.layout.draw_w - gutterWidth(
+                a,
+            ), a.layout.draw_h);
+            defer a.renderer.popClip();
+
+            // indent guides (under the selection/find tints, as focus
+            // layers them); drawRowDecorations holds the shared
+            // current-line/selection/find pass (B1: one implementation for
+            // both layouts — the window here is the whole line).
+            drawIndentGuides(a, content, y, lh);
+            drawRowDecorations(a, content, 0, content.len, line, start, cursor_lc, &all_cursors, cursor_n, y, lh);
+
+            // line content with syntax highlighting (cached strip: scrolling
+            // blits pre-rendered lines, only newly exposed lines rasterize;
+            // strip width tracks the line's own width — cheap to allocate and
+            // deterministic for cache hits)
+            {
+                const text_w = a.layout.draw_w - gutterWidth(
+                    a,
+                );
+                const max_w = text_w + 600.0;
+                const line_w = a.renderer.measureText(content) + 40.0;
+                const w_f = @max(@min(line_w, max_w), 1.0);
+                const sw: i32 = @intFromFloat(w_f);
+                const sh: i32 = @intFromFloat(@max(1.0, lh));
+                const key = stripKey(a, content, 0, text_w);
+                // The strip holds the whole line when it fits under the cap; a
+                // capped (very long) line only works while the visible window is
+                // inside the strip's column range.
+                const strip_covers = (line_w <= max_w) or (a.workspace.editor.viewport.scroll_x + text_w <= w_f);
+                if (!(strip_covers and getOrRenderStrip(a, key, sw, sh, textOriginX(
+                    a,
+                ), y, LineTokensCtx, .{ .content = content }, renderLineTokensIntoStrip))) {
+                    drawTokens(a, content, 0, content.len, textOriginX(
+                        a,
+                    ), y, true);
+                }
+            }
+        }
+    } // else (no wrap)
+
+    // carets: one block cursor per cursor (skip selecting ones). Clipped to
+    // the text area like the row content: at scroll_x > 0 a caret on a
+    // scrolled-off column must not draw over the line numbers.
+    {
+        const tick = platform.nowTicks();
+        const since_input = tick -| a.window.last_input_tick;
+        const blink_on = (tick % 5000) < 2500; // focus: 5s blink period
+        const show = since_input < 1000 or blink_on;
+        a.renderer.pushClip(a.layout.draw_x0 + gutterWidth(
+            a,
+        ), a.layout.draw_y0, a.layout.draw_w - gutterWidth(
+            a,
+        ), a.layout.draw_h);
+        defer a.renderer.popClip();
+        if (show) {
+            for (all_cursors[0..cursor_n]) |cp| {
+                if (cp.anchor != cp.cursor) continue; // has selection: no caret
+                const lc = a.workspace.buffer.byteToLineCol(cp.cursor);
+                // Visibility guards (unchanged): a no-wrap caret outside the
+                // visible rows, or a wrap caret below the last row, is skipped.
+                if (!a.layout.line_wrap and
+                    (lc.line < a.workspace.editor.viewport.scroll_line or lc.line > a.workspace.editor.viewport.scroll_line + rows)) continue;
+                const row_off = caret.caretRowOffset(a, lc);
+                if (a.layout.line_wrap and row_off > rows) continue;
+                // Position comes from the shared caret geometry (caretOrigin /
+                // caretRowOffset above) — the same values caret.caretClientPos() hands
+                // to the IME, so the anchor cannot drift from the drawn block.
+                const caret_pt = caret.caretOrigin(a, a.layout.draw_x0, a.layout.draw_y0, a.workspace.editor.viewport.scroll_yoff, lc, row_off);
+                const x = caret_pt.x;
+                const y = caret_pt.y;
+                const line_end_byte = a.workspace.buffer.lineColToByte(lc.line, std.math.maxInt(usize));
+                var cw: f32 = 9.0 * a.renderer.dpi_scale;
+                var char_len: usize = 0;
+                if (cp.cursor < line_end_byte) {
+                    const nxt = a.workspace.buffer.nextChar(cp.cursor);
+                    char_len = nxt - cp.cursor;
+                    const w_full = caret.caretPrefixWidth(a, lc, lc.col + char_len);
+                    cw = w_full - (x - textOriginX(
+                        a,
+                    ));
+                    if (cw < 2.0) cw = 2.0;
+                }
+                a.renderer.fillRect(x, y, cw, lineHeight(
+                    a,
+                ), a.renderer.cursor_brush);
+                if (char_len > 0) {
+                    var cbuf2: [8]u8 = undefined;
+                    const ch_text = a.workspace.buffer.copyRange(cp.cursor, cp.cursor + char_len, &cbuf2);
+                    a.renderer.drawText(ch_text, x, y, a.renderer.back_brush);
+                }
+            }
+        }
+    }
+
+    drawPaneScrollbar(a, active);
+
+    // active pane border (focus active_pane_border)
+    if (active and paneCount(
+        a,
+    ) > 1) {
+        const bw = 1.5 * a.renderer.dpi_scale;
+        a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, a.layout.draw_w, bw, a.renderer.cursor_brush);
+        a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0 + a.layout.draw_h - bw, a.layout.draw_w, bw, a.renderer.cursor_brush);
+        a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, bw, a.layout.draw_h, a.renderer.cursor_brush);
+        a.renderer.fillRect(a.layout.draw_x0 + a.layout.draw_w - bw, a.layout.draw_y0, bw, a.layout.draw_h, a.renderer.cursor_brush);
+    }
+}
+
+/// focus draw_scrollbar: rounded translucent track + thumb; thumb =
+/// area.h*(area.h/content_h), 5px floor, 1px shrink, drawn with the HOVER
+/// color; opacity = max(proximity fade-in, post-scroll fade-out after 1s) —
+/// focus scrollbar_min/max_opacity + fade delay. Uses the layout draw_* fields.
+pub fn drawPaneScrollbar(a: *App, active: bool) void {
+    const sbw = viewport.scrollbarWidth(
+        a,
+    );
+    const tx = a.layout.draw_x0 + a.layout.draw_w - sbw;
+    // wrap: the content height counts VISUAL rows (a wrapped line occupies
+    // several), so the thumb length and range match what scrolling covers.
+    const rows_total: f32 = @floatFromInt(viewport.totalVisualRows(a));
+    const content_h = rows_total * lineHeight(
+        a,
+    );
+    if (content_h > a.layout.draw_h and a.layout.draw_h > 0) {
+        const op = if (active) sbOpacity(
+            a,
+        ) else 1.0;
+        if (op > 0.01) {
+            const radius = @max(a.viewport.char_advance / 3.0, 1.0); // focus rounding_radius_small
+            prim.drawScrollbar(&a.renderer, tx, a.layout.draw_y0, sbw, a.layout.draw_h, radius, prim.mulAlpha(a.theme.scrollbar_track, op));
+            const px = if (active) a.workspace.editor.viewport.scroll_px else @as(f32, @floatFromInt(a.workspace.editor.viewport.scroll_line)) * lineHeight(
+                a,
+            );
+            const sc = sbThumbGeom(a, a.layout.draw_y0, a.layout.draw_h, px);
+            prim.drawScrollbar(&a.renderer, tx + 1.0, sc.ty + 1.0, sbw - 2.0, sc.th, radius, prim.mulAlpha(a.theme.scrollbar_hover, op));
+        }
+    } else {
+        _ = sbOpacity(
+            a,
+        ); // keep the fade state machine ticking
+    }
+}
+

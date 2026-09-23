@@ -14,6 +14,12 @@ const highlight = @import("highlight.zig");
 const App = app_mod.App;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
+
+// A6 split: pane text / caret+IME / chrome painting live in paint/*.zig;
+// re-exported below for the established call sites.
+const caret = @import("paint/caret.zig");
+const pane = @import("paint/pane.zig");
+const chrome = @import("paint/chrome.zig");
 // Pure confirm-dialog state (A5): paint reads the dialog TYPES without
 // importing the App-coupled orchestration in widgets/dialog.zig.
 const confirm_mod = @import("widgets/confirm.zig");
@@ -64,12 +70,6 @@ pub const drawTextInput = @import("paint/primitives.zig").drawTextInput;
 pub const drawScrollbar = @import("paint/primitives.zig").drawScrollbar;
 pub const mulAlpha = @import("paint/primitives.zig").mulAlpha;
 
-/// FNV-1a 64 over bytes — strip cache key base. One implementation lives in
-/// render/hash.zig now (the measure cache used to carry a second copy over
-/// u16 units; architecture review 2026-09-26, B2).
-pub fn stripHash(s: []const u8) u64 {
-    return @import("render/hash.zig").fnv1a(u8, s);
-}
 
 // ---- strip cache keys (architecture review 2026-09-26, B2) ----
 // ONE key constructor for content strips. The three users used to hash the
@@ -81,64 +81,13 @@ const strip_lang_mix: u64 = 0xD6E8FEB86659FD93;
 const strip_seg_mix: u64 = 0x9E3779B97F4A7C15;
 const strip_width_mix: u64 = 0xC2B2AE3D27D4EB4F;
 
-/// Content-strip key: content hash ^ segment ^ wrap width ^ language ^
-/// painter salt. `seg` is 0 for the whole-line (non-wrap) layout and
-/// `wrap_w` is the pane's text width there — both layouts share the SAME
-/// formula, so a strip cached under one dialect can never be found under
-/// another.
-fn stripKey(a: *App, content: []const u8, seg: usize, wrap_w: f32) u64 {
-    const lang_bits: u64 = @intFromPtr(a.workspace.buffer.lang); // full pointer width (B2)
-    return stripHash(content) ^ (@as(u64, seg) *% strip_seg_mix) ^
-        (@as(u64, @intFromFloat(wrap_w)) *% strip_width_mix) ^ (lang_bits *% strip_lang_mix) ^ a.painter.strip_salt;
-}
 
-/// Get-or-render one cached strip (architecture review 2026-09-26, B2): the
-/// gutter numbers, wrap segments and whole lines each ran this same
-/// find/begin-store-draw three-step with their own render call. `render`
-/// draws the strip content at (0,0) inside the active beginStrip target;
-/// the strip is blitted at (x, y). Returns false when no strip slot was
-/// free — the caller falls back to drawing directly into the pane.
-fn getOrRenderStrip(
-    a: *App,
-    key: u64,
-    sw: i32,
-    sh: i32,
-    x: f32,
-    y: f32,
-    comptime Ctx: type,
-    ctx: Ctx,
-    comptime render_into: fn (a: *App, ctx: Ctx) void,
-) bool {
-    if (a.renderer.findStrip(key, sw, sh)) |bmp| {
-        a.renderer.drawStrip(bmp, x, y, sw, sh);
-    } else if (a.renderer.beginStrip(sw, sh)) {
-        render_into(a, ctx);
-        a.renderer.storeStrip(key, sw, sh);
-        if (a.renderer.findStrip(key, sw, sh)) |bmp| a.renderer.drawStrip(bmp, x, y, sw, sh);
-    } else {
-        return false;
-    }
-    return true;
-}
 
-const GutterNumCtx = struct { text: []const u8 };
 
-fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
-    const num_w = a.renderer.measureText(ctx.text);
-    a.renderer.drawText(ctx.text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
-}
 
-const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
 
-fn renderSegTokensIntoStrip(a: *App, ctx: SegTokensCtx) void {
-    drawTokens(a, ctx.content, ctx.s, ctx.e, 0.0, 0.0, false);
-}
 
-const LineTokensCtx = struct { content: []const u8 };
 
-fn renderLineTokensIntoStrip(a: *App, ctx: LineTokensCtx) void {
-    drawTokens(a, ctx.content, 0, ctx.content.len, 0.0, 0.0, true);
-}
 
 pub fn ensureBackBuffer(a: *App, hdc: w.HDC, bw: i32, bh: i32) bool {
     const s = a.renderer.backSize();
@@ -199,6 +148,29 @@ fn dumpFrame(a: *App, wpx: i32, hpx: i32) void {
     const text = std.fmt.bufPrint(&nbuf, "{d}x{d}\n", .{ wpx, hpx }) catch return;
     _ = platform.writeFile(@ptrCast(&sbuf), text);
 }
+
+
+// --- A6 re-exports (bodies in paint/{pane,caret,chrome}.zig) ---
+pub const stripHash = pane.stripHash;
+pub const drawTokens = pane.drawTokens;
+pub const drawPaneBody = pane.drawPaneBody;
+pub const drawWrappedLines = pane.drawWrappedLines;
+pub const drawPaneScrollbar = pane.drawPaneScrollbar;
+pub const wrapRowOfCursor = caret.wrapRowOfCursor;
+pub const caretRowOffset = caret.caretRowOffset;
+pub const caretPrefixWidth = caret.caretPrefixWidth;
+pub const caretOrigin = caret.caretOrigin;
+pub const overlayPrompt = caret.overlayPrompt;
+pub const overlayInputCaretPos = caret.overlayInputCaretPos;
+pub const caretClientPos = caret.caretClientPos;
+pub const syncImePos = caret.syncImePos;
+pub const syncImeFont = caret.syncImeFont;
+pub const CaretPos = caret.CaretPos;
+pub const paintBuildPanel = chrome.paintBuildPanel;
+pub const paintStatusBar = chrome.paintStatusBar;
+pub const paintOverlay = chrome.paintOverlay;
+pub const ConfirmLayout = chrome.ConfirmLayout;
+pub const confirmDialogLayout = chrome.confirmDialogLayout;
 
 pub fn paint(a: *App, hdc: w.HDC) void {
     // P0b: 帧耗时样本（FOCUSZ_FRAME_STATS 未设置时 record 是空操作）
@@ -316,7 +288,7 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
             }
             // Only the active pane carries the wheel tween's sub-row offset.
             a.workspace.editor.viewport.scroll_yoff = if (i == a.layout.active_pane) anim_yoff else 0.0;
-            drawPaneBody(a, i == a.layout.active_pane);
+            pane.drawPaneBody(a, i == a.layout.active_pane);
         }
         a.workspace.buffer = saved_buf;
         a.workspace.editor = saved_ed;
@@ -330,17 +302,17 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
 
     // Build panel + status bar.
     {
-        if (a.build.visible) paintBuildPanel(a, wpx, hpx);
-        paintStatusBar(a, wpx, hpx);
+        if (a.build.visible) chrome.paintBuildPanel(a, wpx, hpx);
+        chrome.paintStatusBar(a, wpx, hpx);
     }
 
     // Command palette / go-to-line overlay on top.
     if (a.overlay.kind != .none) {
-        paintOverlay(a, wpx, hpx);
+        chrome.paintOverlay(a, wpx, hpx);
     }
     // The self-drawn confirm dialog (quit / close) sits above everything.
     if (app_mod.activeDialog(a) != .none) {
-        drawConfirmDialog(a);
+        chrome.drawConfirmDialog(a);
     }
     // No self-drawn window border: the native frame supplies the edge line.
 }
@@ -370,13 +342,6 @@ fn drawPaneSplitters(a: *App) void {
 /// lines [scroll_line, lc.line) plus the segment containing the column.
 pub const wrapSegments = viewport.wrapSegments;
 
-pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
-    // The row table (viewport) holds every line's absolute first visual row;
-    // the caret's row is its line's base + the segment containing the column,
-    // minus the first visible row (the scroll position IS an absolute row in
-    // wrap mode).
-    return viewport.cursorAbsRow(a, lc) -| a.workspace.editor.viewport.scroll_line;
-}
 
 // ---- caret geometry: the ONE place the caret's client position is computed --
 // The pane body paints the caret block with these coordinates, and the IME
@@ -384,630 +349,27 @@ pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
 // floored to integers, so the composition window and the candidate list cannot
 // drift away from the caret by construction.
 
-/// The caret's visual row inside its pane: the wrap segment row when soft wrap
-/// is on (wrapRowOfCursor), otherwise how many rows the caret line sits below
-/// the first visible one. The drawing path still applies its own visibility
-/// guards on top (a caret outside the visible rows is skipped, not drawn).
-pub fn caretRowOffset(a: *App, lc: anytype) usize {
-    if (a.layout.line_wrap) return wrapRowOfCursor(a, lc);
-    return lc.line -| a.workspace.editor.viewport.scroll_line;
-}
 
-/// Horizontal width of the prefix UP TO `col` measured WITHIN the caret's
-/// wrap segment: with wrap on, the segment start (not the line start) is the
-/// origin — measuring from the line start made a caret that crossed a wrap
-/// boundary land at its pre-wrap horizontal position (user report). Without
-/// wrap this is the plain line prefix.
-pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
-    const line_start = a.workspace.buffer.lineColToByte(lc.line, 0);
-    var from_col: usize = 0;
-    if (a.layout.line_wrap) {
-        const text_w = viewport.wrapTextWidth(a);
-        var lb: [8192]u8 = undefined;
-        var lb_heap: ?[]u8 = null;
-        defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(lc.line, &lb, &lb_heap);
-        var seg_starts: [256]usize = undefined;
-        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
-        var k: usize = 0;
-        while (k + 1 < nsegs and seg_starts[k + 1] <= col) k += 1;
-        from_col = seg_starts[k];
-    }
-    return measurePrefixBytes(a, line_start + from_col, col - from_col);
-}
 
-/// Caret block top-left in CLIENT pixels (floating point) for the pane drawn
-/// at (origin_x, origin_y) with the sub-row vertical offset `yoff`.
-/// `row_off` comes from caretRowOffset. Was inline in drawPaneBody:
-/// x = textOriginX + measurePrefixBytes(line_start, col),
-/// y = draw_y0 + padTop + row_off * lineHeight + scroll_yoff.
-pub fn caretOrigin(a: *App, origin_x: f32, origin_y: f32, yoff: f32, lc: anytype, row_off: usize) struct { x: f32, y: f32 } {
-    return .{
-        .x = origin_x + gutterWidth(a) + padLeft(a) - a.workspace.editor.viewport.scroll_x +
-            caretPrefixWidth(a, lc, lc.col),
-        .y = origin_y + padTop(a) + @as(f32, @floatFromInt(row_off)) * lineHeight(a) + yoff,
-    };
-}
 
 /// Integer client pixel position (what IMM takes; see caretOrigin).
-pub const CaretPos = struct { x: i32, y: i32 };
 
-/// Prompt of an overlay input row (paintOverlay draws it, the IME anchor
-/// measures it): shared so the two can never disagree about where the typed
-/// text starts.
-pub fn overlayPrompt(kind: app_mod.OverlayKind) []const u8 {
-    return switch (kind) {
-        .go_to_line => "Go to line: ",
-        .find, .replace => "Find: ", // the replace row has its own prompt below
-        .confirm => "Unsaved changes. Close anyway? (Y/N)",
-        .none => "",
-    };
-}
 
 /// Prompt of the REPLACE row (the second, stacked bar of the replace overlay).
-pub const replace_prompt = "Replace: ";
+pub const replace_prompt = pane.replace_prompt;
 
-/// Client-pixel caret of the overlay's input row, or null when no input
-/// overlay is open. Same coordinates paintOverlay uses: the input bar sits
-/// above the status bar (the replace overlay stacks its second row on top),
-/// the text starts after padLeft*2 + the prompt width.
-/// The confirm prompt has no input field (focus's Y/N dialog), and
-/// .commands/.files never open in this window (they use the palette window,
-/// FINDINGS #13) - both return null.
-pub fn overlayInputCaretPos(a: *App) ?CaretPos {
-    const kind = a.overlay.kind;
-    if (kind != .find and kind != .replace and kind != .go_to_line) return null;
-    const lh = lineHeight(a);
-    const bar_h = lh + 4.0 * padTop(a);
-    const base_y = @as(f32, @floatFromInt(a.window.client_h)) - statusBarHeight(a);
-    const px = padLeft(a) * 2.0;
-    var prompt: []const u8 = overlayPrompt(kind);
-    var text: []const u8 = a.overlay.text[0..a.overlay.len];
-    var row_y = base_y - bar_h + 2.0 * padTop(a);
-    if (kind == .replace and a.overlay.field == 1) {
-        prompt = replace_prompt;
-        text = a.overlay.replace_text[0..a.overlay.replace_len];
-        row_y = base_y - bar_h * 2.0 + 2.0 * padTop(a);
-    }
-    const x = px + a.renderer.measureText(prompt) +
-        (if (text.len > 0) a.renderer.measureText(text) else 0.0);
-    return .{ .x = @intFromFloat(@floor(x)), .y = @intFromFloat(@floor(row_y)) };
-}
 
-/// The ACTIVE pane's caret block top-left in client pixels — the anchor for
-/// the IME composition window and the candidate list. Reads paneRect (not the
-/// transient layout.draw_* clone) so it is valid outside paint, and the pane's
-/// own sub-row offset (activePaneYOff) so a running scroll tween cannot leave
-/// the candidate list a row behind the caret.
-///
-/// Known parity quirk (kept deliberately: this function mirrors the DRAWN
-/// caret, it does not fix it): in soft-wrap mode the draw code measures the
-/// caret column over the WHOLE logical line, not from the start of the visual
-/// segment, so the drawn caret (and therefore the IME anchor) sits at the
-/// full-line prefix width. Fixing that is a separate, pixel-pinned change.
-pub fn caretClientPos(a: *App) CaretPos {
-    // An open input overlay owns the caret: composed text lands in ITS row, not
-    // in the editor pane behind it (Ctrl+F / Ctrl+H / Ctrl+G typing).
-    if (overlayInputCaretPos(a)) |p| return p;
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-    const r = paneRect(a, a.layout.active_pane);
-    const p = caretOrigin(a, r.x, r.y, activePaneYOff(a), lc, caretRowOffset(a, lc));
-    // IMM takes integers, and the anchor must be the block's FIRST PIXEL:
-    // Renderer.fillRect floors both edges on both backends (render.zig), so
-    // the drawn caret starts at (floor(x), floor(y)); the same rule here lands
-    // the composition/candidate window exactly on it (@round would sit one
-    // pixel right whenever a font advance leaves a fractional x).
-    return .{ .x = @intFromFloat(@floor(p.x)), .y = @intFromFloat(@floor(p.y)) };
-}
 
-/// Keep a running IME composition on the caret: compute the caret's client
-/// position, push it to the IME (composition window + candidate list) and
-/// remember it - but only when it actually moved, so the steady state costs
-/// nothing. 'force' re-asserts an unchanged position (used when the IME starts
-/// or advances a composition, where the context may be brand new). Returns true
-/// when a position was pushed, which is what the tests pin the "only on move"
-/// rule to.
-///
-/// Call sites (never per painted frame, but otherwise as wide as possible):
-/// after every input frame (typing, backspace, arrows, Home/End, PgUp/PgDn,
-/// Ctrl+G, mouse click, wheel, pane switch, wrap toggle), from the frame pump
-/// while a scroll tween runs, on window resize, and forced on
-/// WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION.
-pub fn syncImePos(a: *App, force: bool) bool {
-    // No composition in flight: the IME has nothing to follow, so skip BOTH the
-    // caret measurement and the IMM calls. These syncs run on every input frame
-    // and on every frame-pump tick, i.e. up to 100x/s while scrolling - poking
-    // IMM that often is measurable (wheel paint p50 20.0ms -> 24.7ms) and is
-    // pure waste when no composition exists.
-    if (!force and !a.window.ime_composing) return false;
-    const pos = caretClientPos(a);
-    if (!force and a.window.ime_anchor_valid and
-        a.window.ime_anchor_x == pos.x and a.window.ime_anchor_y == pos.y) return false;
-    a.window.ime_anchor_x = pos.x;
-    a.window.ime_anchor_y = pos.y;
-    a.window.ime_anchor_valid = true;
-    // No window (unit tests, headless app): the cache is still maintained, so
-    // the callers' behaviour is testable without an HWND.
-    if (a.window.hwnd != null) platform.setImeCompositionPos(.{ .handle = a.window.hwnd }, pos.x, pos.y);
-    return true;
-}
 
-/// Match the IME composition font to the editor text (see
-/// platform.setImeCompositionFont). Called when a composition starts: that is
-/// the documented moment for it, and it also picks up a font-size change
-/// (Ctrl+Plus/Minus) for the next composition. Cheap enough for every start
-/// (one IMM call) and never called per frame.
-pub fn syncImeFont(a: *App) void {
-    if (a.window.hwnd == null) return;
-    platform.setImeCompositionFont(
-        .{ .handle = a.window.hwnd },
-        a.renderer.imeFamily(),
-        a.renderer.imeFontHeight(),
-    );
-}
 
-/// Wrapped-mode line rendering: walks logical lines, splits into segments,
-/// draws each on its own visual row (number/current-line/selection/find/
-/// tokens clipped per segment).
-/// Tokens of content[s..e] drawn at (tx0, y) — ONE implementation for both
-/// layouts (architecture review 2026-09-26, B1). merge=true (unwrapped
-/// rows) folds adjacent same-brush tokens into a single DrawString (each
-/// DrawString pays full layout cost, and most bytes of a code line are one
-/// color); merge=false (wrapped segments) clips each token to the window
-/// and re-measures the prefix inside it.
-pub fn drawTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y: f32, comptime merge: bool) void {
-    var toks: [64]highlight.Token = undefined;
-    const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
-    if (nt == 0) {
-        a.renderer.drawText(content[s..e], tx0, y, a.renderer.white_brush);
-        return;
-    }
-    if (merge) {
-        var tx = tx0;
-        var i: usize = 0;
-        while (i < nt) {
-            const brush = a.renderer.tokenBrush(toks[i].kind);
-            var j = i;
-            while (j + 1 < nt and a.renderer.tokenBrush(toks[j + 1].kind) == brush) : (j += 1) {}
-            const seg = content[toks[i].start .. toks[j].start + toks[j].len];
-            a.renderer.drawText(seg, tx, y, brush);
-            tx += a.renderer.measureText(seg);
-            i = j + 1;
-        }
-    } else {
-        var t: usize = 0;
-        while (t < nt) : (t += 1) {
-            const tok = toks[t];
-            if (tok.start >= e) break;
-            if (tok.start + tok.len <= s) continue;
-            const vis_s = @max(tok.start, s);
-            const vis_e = @min(tok.start + tok.len, e);
-            const prefix = a.renderer.measureText(content[s..vis_s]);
-            const brush = a.renderer.tokenBrush(tok.kind);
-            a.renderer.drawText(content[vis_s..vis_e], tx0 + prefix, y, brush);
-        }
-    }
-}
 
-/// Row decorations shared by both layouts (architecture review 2026-09-26,
-/// B1): current-line highlight, selection rectangles and find matches, all
-/// measured against one row's visible byte window [s, e) WITHIN the line —
-/// the wrapped pipeline passes the segment's window, the unwrapped pipeline
-/// the whole line (s=0, e=content.len). Cursor anchors are absolute buffer
-/// bytes, offset by `line_start` here. The two copies had already drifted
-/// once (the wrapped selection byte base, 2026-09-23 P1).
-fn drawRowDecorations(
-    a: *App,
-    content: []const u8,
-    s: usize,
-    e: usize,
-    line: usize,
-    line_start: usize,
-    cursor_lc: anytype,
-    all_cursors: []Editor.CursorPos,
-    cursor_n: usize,
-    y: f32,
-    lh: f32,
-) void {
-    // current line highlight (every segment row in wrap mode)
-    if (line == cursor_lc.line) {
-        a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
-            a,
-        ), y, a.layout.draw_w - gutterWidth(
-            a,
-        ), lh, a.renderer.current_line_brush);
-    }
 
-    // selections, clipped to the window (measurements start at the window's
-    // first byte, so every row's prefix is its own)
-    for (all_cursors[0..cursor_n]) |cp| {
-        if (cp.anchor == cp.cursor) continue;
-        const cs = @min(cp.anchor, cp.cursor);
-        const ce = @max(cp.anchor, cp.cursor);
-        const rs = @max(cs, line_start + s);
-        const re = @min(ce, line_start + e);
-        if (re <= rs) continue;
-        const col0 = rs - (line_start + s);
-        const col1 = re - (line_start + s);
-        const x0 = textOriginX(
-            a,
-        ) + measurePrefix(a, content[s .. s + col0], col0);
-        const x1 = textOriginX(
-            a,
-        ) + measurePrefix(a, content[s .. s + col1], col1);
-        a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.selection_brush);
-    }
-
-    // find highlights within the window
-    if (a.overlay.find_len > 0) {
-        const needle = a.overlay.find_text[0..a.overlay.find_len];
-        var from: usize = s;
-        while (from < e) {
-            if (e - from < needle.len) break;
-            if (std.mem.indexOf(u8, content[from..e], needle)) |idx| {
-                const abs = from + idx;
-                const x0 = textOriginX(
-                    a,
-                ) + measurePrefix(a, content[s..abs], abs - s);
-                const x1 = textOriginX(
-                    a,
-                ) + measurePrefix(a, content[s .. abs + needle.len], abs + needle.len - s);
-                a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.search_brush);
-                from = abs + needle.len;
-            } else break;
-        }
-    }
-}
-
-/// Indent guides (focus draw.jai): level = (visual_indent-1)/tab_size,
-/// blank lines inherit the previous line's level; a 1px guide per level.
-/// Shared by both layouts (B1) — it used to exist only in the unwrapped
-/// loop; the wrapped pipeline now draws it on the line's FIRST segment row.
-fn drawIndentGuides(a: *App, content: []const u8, y: f32, lh: f32) void {
-    if (!a.window.show_indent_guides) return;
-    // local clamp: config already clamps, this guards a painter
-    // default of 0 (division by zero, adversarial review r2 P1-2).
-    const tab = @max(1, a.painter.tab_size);
-    var indent: usize = 0;
-    var only_ws = true;
-    for (content) |ch| {
-        if (ch == ' ') {
-            indent += 1;
-        } else if (ch == '\t') {
-            indent += tab;
-        } else {
-            only_ws = false;
-            break;
-        }
-    }
-    if (!only_ws) a.window.indent_current = if (indent > 0) (indent - 1) / tab else null;
-    if (a.window.indent_current) |n| {
-        var gi: usize = 0;
-        while (gi <= n) : (gi += 1) {
-            const gx = textOriginX(
-                a,
-            ) + @as(f32, @floatFromInt(gi * a.painter.tab_size)) * a.viewport.char_advance;
-            a.renderer.fillRect(gx, y, 1.0, lh, a.renderer.indent_guide_brush);
-        }
-    }
-}
 
 const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
 
-/// The line-number strip for one row, right-aligned inside a gutter-wide
-/// strip and cached by content. The shared form of the wrapped and
-/// unwrapped row loops (was duplicated verbatim in both; architecture
-/// review 2026-09-23).
-fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
-    var num: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&num, "{d}", .{line + 1}) catch return;
-    const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(a)));
-    const sh: i32 = @intFromFloat(@max(1.0, lh));
-    const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
-    if (!getOrRenderStrip(a, key, gw, sh, a.layout.draw_x0, y, GutterNumCtx, .{ .text = text }, renderGutterNumIntoStrip)) {
-        const num_w = a.renderer.measureText(text);
-        a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
-    }
-}
 
-pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []Editor.CursorPos, cursor_n: usize) void {
-    const lh = lineHeight(
-        a,
-    );
-    const text_w = viewport.wrapTextWidth(a);
-    const y0 = a.layout.draw_y0 + padTop(
-        a,
-    );
-    var seg_starts: [256]usize = undefined;
-    var line_buf: [8192]u8 = undefined;
 
-    var row: usize = 0;
-    // The scroll position IS an absolute visual row: start at its (line,
-    // segment) — the rows before it belong to earlier lines/segments.
-    const first = viewport.rowToLineSeg(a, a.workspace.editor.viewport.scroll_line);
-    var line = first.line;
-    var seg_start_index: usize = first.seg;
-    outer: while (line < a.workspace.buffer.lineCount()) : (line += 1) {
-        const start = a.workspace.buffer.lineColToByte(line, 0);
-        var content_heap: ?[]u8 = null;
-        defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
-        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
 
-        var seg: usize = seg_start_index;
-        seg_start_index = 0; // only the FIRST line starts mid-line
-        while (seg < nsegs) : (seg += 1) {
-            if (row >= rows) break :outer;
-            const y = y0 + @as(f32, @floatFromInt(row)) * lh + a.workspace.editor.viewport.scroll_yoff;
-            const s = seg_starts[seg];
-            const e = if (seg + 1 < nsegs) seg_starts[seg + 1] else content.len;
-
-            // shared row decorations (B1): current line / selections / find
-            // highlights, clipped to this segment's byte window within the
-            // line. s/e are offsets WITHIN the line, so the segment's byte
-            // span is [start+s, start+e) — the old clip to [start,
-            // start+(e-s)) measured every segment after the first from the
-            // line start and dropped its selections (architecture review
-            // 2026-09-23, P1 折行选区裁剪; now one implementation for both
-            // layouts, 2026-09-26 B1).
-            // indent guides on the line's first segment row (B1: shared with
-            // the unwrapped loop; the ladder belongs to the line's head).
-            // Guides go UNDER the tint layer, matching the unwrapped
-            // pipeline's focus layering — the B1 merge left the two
-            // pipelines in opposite orders (rectification re-review).
-            if (seg == 0) drawIndentGuides(a, content, y, lh);
-
-            drawRowDecorations(a, content, s, e, line, start, cursor_lc, all_cursors, cursor_n, y, lh);
-
-            // line number on the first segment only (cached strip)
-            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
-
-            // tokens clipped to the segment (cached strip keyed by content +
-            // segment index + wrap width, so resizing re-wraps to new keys)
-            {
-                const seg_span = a.layout.draw_w - gutterWidth(
-                    a,
-                );
-                const sw: i32 = @intFromFloat(@max(1.0, seg_span)); // wrap never scrolls horizontally
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripKey(a, content, seg, text_w);
-                if (!getOrRenderStrip(a, key, sw, sh, textOriginX(
-                    a,
-                ), y, SegTokensCtx, .{ .content = content, .s = s, .e = e }, renderSegTokensIntoStrip)) {
-                    drawTokens(a, content, s, e, textOriginX(
-                        a,
-                    ), y, false);
-                }
-            }
-
-            row += 1;
-        }
-    }
-}
-
-pub fn drawPaneBody(a: *App, active: bool) void {
-    // Recompose the pane from its background at the exact viewport position.
-    // Transparent text, selections and the scrollbar must never accumulate
-    // over pixels from a previous animation frame.
-    const clip: app_mod.Band = a.painter.band_clip orelse .{ .x = a.layout.draw_x0, .y = a.layout.draw_y0, .w = a.layout.draw_w, .h = a.layout.draw_h };
-    a.renderer.pushClip(clip.x, clip.y, clip.w, clip.h);
-    defer a.renderer.popClip();
-    // Background replacement must cover edge pixels completely. An
-    // antialiased rectangle blends its boundary with the previous frame.
-    a.renderer.setShapeSmoothing(false);
-    a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, a.layout.draw_w, a.layout.draw_h, a.renderer.back_brush);
-    // The gutter fill is also a background overlay: antialiased edges blend
-    // with the text background per frame, which the scroll shift fast path
-    // cannot reproduce (its position is static while content moves under
-    // it) — keep it hard-edged like the pane background.
-    a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, gutterWidth(
-        a,
-    ), a.layout.draw_h, a.renderer.gutter_brush);
-    a.renderer.setShapeSmoothing(true);
-    const lh = lineHeight(
-        a,
-    );
-    const rows: usize = @intFromFloat(@max(1.0, a.layout.draw_h / lh));
-    const extra: usize = if (a.workspace.editor.viewport.scroll_yoff < 0) 1 else 0; // partial row peeking in at the bottom
-    var all_cursors: [64]Editor.CursorPos = undefined;
-    const cursor_n = a.workspace.editor.getAllCursors(&all_cursors);
-    const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-
-    var line_buf: [8192]u8 = undefined;
-    a.window.indent_current = null; // scan restarts at the top visible line
-
-    // FOCUSZ_TRACE witness for "which lines this paint actually puts on the
-    // pane": first/last are the row indices the loop below covers. The blur
-    // regression scenario asserts that a full repaint after a focus loss still
-    // covers the LAST line of the file (last == lines-1) — the state assertion
-    // a pixel comparison alone cannot make (FINDINGS #2b).
-    {
-        const lines = a.workspace.buffer.lineCount();
-        const first = @min(a.workspace.editor.viewport.scroll_line, lines -| 1);
-        const want_last = a.workspace.editor.viewport.scroll_line + rows + extra;
-        const last = if (want_last == 0) 0 else @min(want_last - 1, lines -| 1);
-        render.trace("pane draw first={d} last={d} lines={d} rows={d} extra={d} scroll_line={d} yoff={d:.3} band={s} pane_h={d:.2} lh={d:.3}", .{
-            first,
-            last,
-            lines,
-            rows,
-            extra,
-            a.workspace.editor.viewport.scroll_line,
-            a.workspace.editor.viewport.scroll_yoff,
-            if (a.painter.band_clip != null) "clip" else "full",
-            a.layout.draw_h,
-            lh,
-        });
-    }
-    if (a.layout.line_wrap) {
-        drawWrappedLines(a, rows + extra, cursor_lc, &all_cursors, cursor_n);
-    } else {
-        var line = a.workspace.editor.viewport.scroll_line;
-        while (line < a.workspace.buffer.lineCount() and line < a.workspace.editor.viewport.scroll_line + rows + extra) : (line += 1) {
-            const y = a.layout.draw_y0 + padTop(
-                a,
-            ) + @as(f32, @floatFromInt(line - a.workspace.editor.viewport.scroll_line)) * lh + a.workspace.editor.viewport.scroll_yoff;
-            const start = a.workspace.buffer.lineColToByte(line, 0);
-            var content_heap: ?[]u8 = null;
-            defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
-            const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
-
-            // Line number FIRST, in its own gutter zone (focus scopes the two
-            // zones with separate scissors: push_scissor(rect) for the editor
-            // and push_scissor(line_number_panel) for the numbers). The text
-            // below is then clipped to the area RIGHT of the gutter, so at
-            // scroll_x > 0 no content bleeds over the numbers (user report:
-            // 编辑器文字和行号栏重叠显示).
-            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
-
-            // Everything below belongs to the TEXT area: clip it to the span
-            // right of the gutter for this row.
-            const text_clip_x = a.layout.draw_x0 + gutterWidth(
-                a,
-            );
-            a.renderer.pushClip(text_clip_x, a.layout.draw_y0, a.layout.draw_w - gutterWidth(
-                a,
-            ), a.layout.draw_h);
-            defer a.renderer.popClip();
-
-            // indent guides (under the selection/find tints, as focus
-            // layers them); drawRowDecorations holds the shared
-            // current-line/selection/find pass (B1: one implementation for
-            // both layouts — the window here is the whole line).
-            drawIndentGuides(a, content, y, lh);
-            drawRowDecorations(a, content, 0, content.len, line, start, cursor_lc, &all_cursors, cursor_n, y, lh);
-
-            // line content with syntax highlighting (cached strip: scrolling
-            // blits pre-rendered lines, only newly exposed lines rasterize;
-            // strip width tracks the line's own width — cheap to allocate and
-            // deterministic for cache hits)
-            {
-                const text_w = a.layout.draw_w - gutterWidth(
-                    a,
-                );
-                const max_w = text_w + 600.0;
-                const line_w = a.renderer.measureText(content) + 40.0;
-                const w_f = @max(@min(line_w, max_w), 1.0);
-                const sw: i32 = @intFromFloat(w_f);
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
-                const key = stripKey(a, content, 0, text_w);
-                // The strip holds the whole line when it fits under the cap; a
-                // capped (very long) line only works while the visible window is
-                // inside the strip's column range.
-                const strip_covers = (line_w <= max_w) or (a.workspace.editor.viewport.scroll_x + text_w <= w_f);
-                if (!(strip_covers and getOrRenderStrip(a, key, sw, sh, textOriginX(
-                    a,
-                ), y, LineTokensCtx, .{ .content = content }, renderLineTokensIntoStrip))) {
-                    drawTokens(a, content, 0, content.len, textOriginX(
-                        a,
-                    ), y, true);
-                }
-            }
-        }
-    } // else (no wrap)
-
-    // carets: one block cursor per cursor (skip selecting ones). Clipped to
-    // the text area like the row content: at scroll_x > 0 a caret on a
-    // scrolled-off column must not draw over the line numbers.
-    {
-        const tick = platform.nowTicks();
-        const since_input = tick -| a.window.last_input_tick;
-        const blink_on = (tick % 5000) < 2500; // focus: 5s blink period
-        const show = since_input < 1000 or blink_on;
-        a.renderer.pushClip(a.layout.draw_x0 + gutterWidth(
-            a,
-        ), a.layout.draw_y0, a.layout.draw_w - gutterWidth(
-            a,
-        ), a.layout.draw_h);
-        defer a.renderer.popClip();
-        if (show) {
-            for (all_cursors[0..cursor_n]) |cp| {
-                if (cp.anchor != cp.cursor) continue; // has selection: no caret
-                const lc = a.workspace.buffer.byteToLineCol(cp.cursor);
-                // Visibility guards (unchanged): a no-wrap caret outside the
-                // visible rows, or a wrap caret below the last row, is skipped.
-                if (!a.layout.line_wrap and
-                    (lc.line < a.workspace.editor.viewport.scroll_line or lc.line > a.workspace.editor.viewport.scroll_line + rows)) continue;
-                const row_off = caretRowOffset(a, lc);
-                if (a.layout.line_wrap and row_off > rows) continue;
-                // Position comes from the shared caret geometry (caretOrigin /
-                // caretRowOffset above) — the same values caretClientPos() hands
-                // to the IME, so the anchor cannot drift from the drawn block.
-                const caret = caretOrigin(a, a.layout.draw_x0, a.layout.draw_y0, a.workspace.editor.viewport.scroll_yoff, lc, row_off);
-                const x = caret.x;
-                const y = caret.y;
-                const line_end_byte = a.workspace.buffer.lineColToByte(lc.line, std.math.maxInt(usize));
-                var cw: f32 = 9.0 * a.renderer.dpi_scale;
-                var char_len: usize = 0;
-                if (cp.cursor < line_end_byte) {
-                    const nxt = a.workspace.buffer.nextChar(cp.cursor);
-                    char_len = nxt - cp.cursor;
-                    const w_full = caretPrefixWidth(a, lc, lc.col + char_len);
-                    cw = w_full - (x - textOriginX(
-                        a,
-                    ));
-                    if (cw < 2.0) cw = 2.0;
-                }
-                a.renderer.fillRect(x, y, cw, lineHeight(
-                    a,
-                ), a.renderer.cursor_brush);
-                if (char_len > 0) {
-                    var cbuf2: [8]u8 = undefined;
-                    const ch_text = a.workspace.buffer.copyRange(cp.cursor, cp.cursor + char_len, &cbuf2);
-                    a.renderer.drawText(ch_text, x, y, a.renderer.back_brush);
-                }
-            }
-        }
-    }
-
-    drawPaneScrollbar(a, active);
-
-    // active pane border (focus active_pane_border)
-    if (active and paneCount(
-        a,
-    ) > 1) {
-        const bw = 1.5 * a.renderer.dpi_scale;
-        a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, a.layout.draw_w, bw, a.renderer.cursor_brush);
-        a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0 + a.layout.draw_h - bw, a.layout.draw_w, bw, a.renderer.cursor_brush);
-        a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, bw, a.layout.draw_h, a.renderer.cursor_brush);
-        a.renderer.fillRect(a.layout.draw_x0 + a.layout.draw_w - bw, a.layout.draw_y0, bw, a.layout.draw_h, a.renderer.cursor_brush);
-    }
-}
-
-/// focus draw_scrollbar: rounded translucent track + thumb; thumb =
-/// area.h*(area.h/content_h), 5px floor, 1px shrink, drawn with the HOVER
-/// color; opacity = max(proximity fade-in, post-scroll fade-out after 1s) —
-/// focus scrollbar_min/max_opacity + fade delay. Uses the layout draw_* fields.
-pub fn drawPaneScrollbar(a: *App, active: bool) void {
-    const sbw = scrollbarWidth(
-        a,
-    );
-    const tx = a.layout.draw_x0 + a.layout.draw_w - sbw;
-    // wrap: the content height counts VISUAL rows (a wrapped line occupies
-    // several), so the thumb length and range match what scrolling covers.
-    const rows_total: f32 = @floatFromInt(viewport.totalVisualRows(a));
-    const content_h = rows_total * lineHeight(
-        a,
-    );
-    if (content_h > a.layout.draw_h and a.layout.draw_h > 0) {
-        const op = if (active) sbOpacity(
-            a,
-        ) else 1.0;
-        if (op > 0.01) {
-            const radius = @max(a.viewport.char_advance / 3.0, 1.0); // focus rounding_radius_small
-            drawScrollbar(&a.renderer, tx, a.layout.draw_y0, sbw, a.layout.draw_h, radius, mulAlpha(a.theme.scrollbar_track, op));
-            const px = if (active) a.workspace.editor.viewport.scroll_px else @as(f32, @floatFromInt(a.workspace.editor.viewport.scroll_line)) * lineHeight(
-                a,
-            );
-            const sc = sbThumbGeom(a, a.layout.draw_y0, a.layout.draw_h, px);
-            drawScrollbar(&a.renderer, tx + 1.0, sc.ty + 1.0, sbw - 2.0, sc.th, radius, mulAlpha(a.theme.scrollbar_hover, op));
-        }
-    } else {
-        _ = sbOpacity(
-            a,
-        ); // keep the fade state machine ticking
-    }
-}
 
 /// Repaint the active pane at the current floating-point scroll position.
 /// Reuse cached text strips, not the previous frame's composited pixels:
@@ -1072,14 +434,14 @@ pub fn scrollStepPaint(a: *App) bool {
             const band_b = @min(r.y + r.h, top_y + row * lh_);
             a.painter.band_clip = .{ .x = r.x, .y = r.y, .w = r.w, .h = band_b - r.y };
         }
-        drawPaneBody(a, true);
+        pane.drawPaneBody(a, true);
         // Partially-scrolled edge rows: their strips straddle the pane
         // edges, and shifted strip pixels vs a fresh draw differ by
         // sub-pixel AA at those boundaries. The top edge row only exists
         // when the target position cuts through a row (scroll_yoff < 0).
         if (a.workspace.editor.viewport.scroll_yoff < 0) {
             a.painter.band_clip = .{ .x = r.x, .y = r.y, .w = r.w, .h = lineHeight(a) };
-            drawPaneBody(a, true);
+            pane.drawPaneBody(a, true);
         }
         // Bottom edge band: scrolling up repaints only the exposed band at
         // the TOP, so the pane's bottom partial row keeps stale shifted
@@ -1089,13 +451,13 @@ pub fn scrollStepPaint(a: *App) bool {
         // exposed band).
         if (a.workspace.editor.viewport.scroll_yoff < 0 or dyi < 0) {
             a.painter.band_clip = .{ .x = r.x, .y = r.y + r.h - lineHeight(a), .w = r.w, .h = lineHeight(a) };
-            drawPaneBody(a, true);
+            pane.drawPaneBody(a, true);
         }
         // scrollbar column: the thumb moved with the scroll, so the column
         // beneath it must be recomposed over the full pane height
         const sbw = scrollbarWidth(a);
         a.painter.band_clip = .{ .x = r.x + r.w - sbw, .y = r.y, .w = sbw, .h = r.h };
-        drawPaneBody(a, true);
+        pane.drawPaneBody(a, true);
         a.painter.band_clip = null;
         a.painter.last_painted_px = a.workspace.editor.viewport.scroll_px;
         return true;
@@ -1122,7 +484,7 @@ pub fn scrollStepPaint(a: *App) bool {
     a.workspace.editor.viewport.scroll_yoff = activePaneYOff(
         a,
     );
-    drawPaneBody(a, true);
+    pane.drawPaneBody(a, true);
     a.painter.last_painted_px = a.workspace.editor.viewport.scroll_px;
     return true;
 }
@@ -1135,296 +497,12 @@ pub fn scrollbarOnlyPaint(a: *App) bool {
     );
 }
 
-pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
-    _ = hpx; // geometry comes from build_panel.rect() (single source with the hit test)
-    const rect = widgets_build_panel.rect(a);
-    const ph = rect.h;
-    const py = rect.y;
-    a.renderer.fillRect(rect.x, py, rect.w, ph, a.renderer.overlay_bg_brush);
-    a.renderer.fillRect(0, py, @as(f32, @floatFromInt(wpx)), 1.0 * a.renderer.dpi_scale, a.renderer.gutter_brush);
 
-    const lh = lineHeight(
-        a,
-    );
-    const pad = 4.0 * a.renderer.dpi_scale;
 
-    var tbuf: [128]u8 = undefined;
-    const title = if (a.build.running)
-        std.fmt.bufPrint(&tbuf, "[{s}]  running…  (Ctrl+B hide)", .{a.build.name}) catch ""
-    else
-        std.fmt.bufPrint(&tbuf, "[{s}]  errors: {d}  (F4 next / Shift-F4 prev / Ctrl+B hide)", .{ a.build.name, a.build.error_count }) catch "";
-    a.renderer.drawText(title, padLeft(
-        a,
-    ), py + pad, a.renderer.line_no_brush);
-
-    const rows_f: i32 = @intFromFloat(@max(0.0, (ph - lh * 1.5) / lh));
-    const rows: usize = @intCast(rows_f);
-    if (rows == 0 or a.build.text.len == 0) return;
-
-    // collect line starts (bounded), show the last few
-    var line_starts_buf: [512]usize = undefined;
-    var n: usize = 1;
-    line_starts_buf[0] = 0;
-    var i: usize = 0;
-    while (i < a.build.text.len and n < line_starts_buf.len) : (i += 1) {
-        if (a.build.text[i] == '\n') {
-            line_starts_buf[n] = i + 1;
-            n += 1;
-        }
-    }
-    const first = if (n > rows) n - rows else 0;
-    var r: usize = 0;
-    while (first + r < n) : (r += 1) {
-        const s = line_starts_buf[first + r];
-        const e_raw = if (first + r + 1 < n) line_starts_buf[first + r + 1] - 1 else a.build.text.len;
-        if (e_raw <= s) continue;
-        const e = @min(e_raw, s + 300);
-        const text = a.build.text[s..e];
-        const is_err = std.mem.indexOf(u8, text, "error") != null;
-        const y = py + lh * 1.5 + @as(f32, @floatFromInt(r)) * lh;
-        a.renderer.drawText(text, padLeft(
-            a,
-        ), y, if (is_err) a.renderer.cursor_brush else a.renderer.line_no_brush);
-    }
-}
-
-pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
-    const sb_h = statusBarHeight(
-        a,
-    );
-    if (sb_h <= 0) return; // toggle_status_bar hides it entirely
-    const sb_y = @as(f32, @floatFromInt(hpx)) - sb_h;
-    a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), sb_h, a.renderer.overlay_bg_brush);
-    a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), 1.0 * a.renderer.dpi_scale, a.renderer.gutter_brush);
-
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-    var buf: [128]u8 = undefined;
-    const left = if (a.workspace.editor.cursorCount() > 1)
-        std.fmt.bufPrint(&buf, "Ln {d}, Col {d} (+{d} cursors)", .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 }) catch ""
-    else
-        std.fmt.bufPrint(&buf, "Ln {d}, Col {d}", .{ lc.line + 1, lc.col + 1 }) catch "";
-    a.renderer.drawText(left, padLeft(
-        a,
-    ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
-
-    // right: file name + dirty + total lines (file_paths can be empty in
-    // headless test setups; the app itself keeps it parallel to buffers)
-    const path_opt: ?[]u8 = if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].path else null;
-    const name = if (path_opt) |fp| std.fs.path.basename(fp) else "untitled";
-    const right = std.fmt.bufPrint(buf[64..], "{s}{s}{s}{s}  {d} lines", .{
-        name,
-        if (a.workspace.editor.dirty) " *" else "",
-        if (a.workspace.disk_modified) " [modified on disk]" else "",
-        if (a.search.truncated) " [regex budget exceeded: results incomplete]" else "",
-        a.workspace.buffer.lineCount(),
-    }) catch "";
-    const rw = a.renderer.measureText(right);
-    a.renderer.drawText(right, @as(f32, @floatFromInt(wpx)) - rw - padLeft(
-        a,
-    ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
-}
-
-/// Draw the command palette (Alt+X) or go-to-line (Ctrl+G) overlay.
-pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
-    _ = hpx; // geometry comes from overlay.box() (single source with the hit test)
-    const lh = lineHeight(
-        a,
-    );
-    const bar_h = lh + 4.0 * padTop(
-        a,
-    );
-    const scale = a.renderer.dpi_scale;
-    // SINGLE GEOMETRY SOURCE: the hit test (overlay.contains) uses the same
-    // overlay.box() — the two must never drift (architecture review 2026-09-23).
-    const obox = overlay_mod.box(a);
-    const base_y = obox.y + obox.h; // bottom of the overlay stack
-
-    // Input bar at the bottom (above status bar).
-    const bar_y = base_y - bar_h;
-    a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
-    a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
-
-    const prompt: []const u8 = overlayPrompt(a.overlay.kind);
-    const px = padLeft(
-        a,
-    ) * 2;
-    // Replace overlay: two stacked bars (find + replace); Tab switches.
-    if (a.overlay.kind == .replace) {
-        const rep_y = base_y - bar_h * 2.0;
-        a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
-        a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
-        const rep_prompt: []const u8 = replace_prompt;
-        a.renderer.drawText(rep_prompt, px, rep_y + 2.0 * padTop(
-            a,
-        ), a.renderer.line_no_brush);
-        const rp_w = a.renderer.measureText(rep_prompt);
-        if (a.overlay.replace_len > 0)
-            a.renderer.drawText(a.overlay.replace_text[0..a.overlay.replace_len], px + rp_w, rep_y + 2.0 * padTop(
-                a,
-            ), a.renderer.white_brush);
-        if (a.overlay.field == 1) {
-            const rw = if (a.overlay.replace_len > 0) a.renderer.measureText(a.overlay.replace_text[0..a.overlay.replace_len]) else 0.0;
-            a.renderer.fillRect(px + rp_w + rw, rep_y + 2.0 * padTop(
-                a,
-            ), cursorWidth(
-                a,
-            ), lh, a.renderer.cursor_brush);
-        }
-    }
-
-    // Find row: prompt + text + caret through the shared input primitive.
-    drawTextInput(&a.renderer, px, bar_y + 2.0 * padTop(
-        a,
-    ), prompt, a.renderer.line_no_brush, a.overlay.text[0..a.overlay.len], a.renderer.white_brush, cursorWidth(
-        a,
-    ), a.renderer.cursor_brush);
-}
 
 // ---- self-drawn confirm dialog (focus draw.jai draw_generic_confirm_dialog) ----
 
 pub const ConfirmRect = struct { x: f32, y: f32, w: f32, h: f32 };
 
-/// The on-screen geometry of the ACTIVE confirm dialog. Paint and the mouse
-/// hit-test share one computation (the scrollbar's sbThumbGeom pattern), so a
-/// click always lands on the button the user sees. null when no dialog is up
-/// or the metrics are not ready (headless tests before first paint).
-pub const ConfirmLayout = struct {
-    box: ConfirmRect,
-    header_h: f32,
-    entry_y: f32,
-    entry_h: f32,
-    buttons: [8]ConfirmRect,
-    results: [8]confirm_mod.Result,
-    focused: usize = std.math.maxInt(usize),
-    count: usize,
-};
 
-pub fn confirmDialogLayout(a: *App) ?ConfirmLayout {
-    const buttons = app_mod.activeButtons(a) orelse return null;
-    if (buttons.len == 0 or buttons.len > 8) return null;
-    if (a.window.client_w <= 0 or a.window.client_h <= 0) return null;
-    const scale: f32 = @max(1.0, a.renderer.dpi_scale);
-    const lh: f32 = @max(1.0, a.renderer.line_height);
-    const margin: f32 = @floor(12.0 * scale);
-    const padding: f32 = @floor(4.0 * scale);
-    const wpx: f32 = @floatFromInt(a.window.client_w);
-    const hpx: f32 = @floatFromInt(a.window.client_h);
-    const button_h = lh + 2.0 * padding;
-    const header_h = lh + 2.0 * margin;
-    const entry_h = lh + 2.0 * padding;
-    var box_w = @min(@max(wpx * 0.3, 600.0 * scale), 1500.0 * scale);
-    box_w = @min(box_w, wpx - 2.0 * margin);
-    var box_h = header_h + margin + entry_h + margin + button_h + margin;
-    box_h = @min(box_h, hpx * 0.9);
-    // Centered in the EDITOR area (client minus the status bar) - user
-    // request 2026-09-22; focus anchors the box near the bottom, but the
-    // port centers it where it cannot be mistaken for a status message.
-    const editor_h = hpx - statusBarHeight(a);
-    var lay: ConfirmLayout = .{
-        .box = .{
-            .x = @floor((wpx - box_w) / 2.0),
-            .y = @floor((editor_h - box_h) / 2.0),
-            .w = box_w,
-            .h = box_h,
-        },
-        .header_h = header_h,
-        .entry_y = 0,
-        .entry_h = entry_h,
-        .buttons = undefined,
-        .results = undefined,
-        .count = buttons.len,
-    };
-    lay.entry_y = lay.box.y + header_h + margin;
-    // Buttons fill the row right-to-left, buttons[0] (focus's "Save") ending
-    // at the right edge, siblings to its left (focus draw_button align=.right).
-    var right = lay.box.x + lay.box.w - margin;
-    const row_y = lay.box.y + lay.box.h - margin - button_h;
-    for (buttons, 0..) |b, i| {
-        const bw = a.renderer.measureText(b.label) + 2.0 * margin;
-        lay.buttons[i] = .{ .x = right - bw, .y = row_y, .w = bw, .h = button_h };
-        lay.results[i] = b.result;
-        right -= bw + margin / 2.0;
-    }
-    lay.focused = switch (app_mod.activeDialog(a)) {
-        .quit => a.quit_confirm.focused_button_index,
-        .save_conflict => a.save_conflict.focused_button_index,
-        .close => a.confirm.focused_button_index,
-        .none => std.math.maxInt(usize),
-    };
-    return lay;
-}
 
-/// focus draw_generic_confirm_dialog: rounded box, header strip + divider,
-/// one message line, and a right-aligned button row; the focused button
-/// carries the outline ring (focus's draw_button outline).
-fn drawConfirmDialog(a: *App) void {
-    const lay = confirmDialogLayout(a) orelse return;
-    const r = &a.renderer;
-    const scale: f32 = @max(1.0, r.dpi_scale);
-    const margin: f32 = @floor(12.0 * scale);
-    const radius = @floor(r.measureText("0") / 2.0); // focus: rounding_radius = char_size / 2
-    const header: []const u8 = switch (app_mod.activeDialog(a)) {
-        .quit => confirm_mod.QuitDialog.question(),
-        .save_conflict => confirm_mod.SaveConflictDialog.question(),
-        .close => confirm_mod.CloseDialog.question(),
-        .none => return,
-    };
-    const message: []const u8 = switch (app_mod.activeDialog(a)) {
-        .quit => confirm_mod.QuitDialog.message(),
-        .save_conflict => confirm_mod.SaveConflictDialog.message(),
-        .close => confirm_mod.CloseDialog.message(),
-        .none => return,
-    };
-
-    // Soft drop shadow (focus draw_rounded_rect_with_shadow: an expanded
-    // rounded rect in shadow_dark; no blur primitive in GDI+/D2D, so 8
-    // stacked low-alpha layers approximate the softness - densest at the
-    // box edge, fading outward).
-    const shadow_size = r.measureText("0") * 2.0; // focus: char_x_advance * 2
-    const layers: usize = 8;
-    const step = shadow_size / @as(f32, @floatFromInt(layers));
-    var li: usize = 1;
-    while (li <= layers) : (li += 1) {
-        const e = @as(f32, @floatFromInt(li)) * step;
-        r.fillRoundRect(lay.box.x - e, lay.box.y - e, lay.box.w + 2.0 * e, lay.box.h + 2.0 * e, radius + e, r.dialog_shadow_brush);
-    }
-    r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.box.h, radius, r.dialog_bg_brush);
-    // Header strip: ROUND top corners, square bottom (focus
-    // draw_rounded_rect_with_corners tl/tr=.in, bl/br=.none). A plain
-    // fillRect squared off the box's rounded top corners.
-    r.fillRoundRect(lay.box.x, lay.box.y, lay.box.w, lay.header_h, radius, r.dialog_header_brush);
-    r.fillRect(lay.box.x, lay.box.y + lay.header_h - radius, lay.box.w, radius, r.dialog_header_brush);
-    // drawText's y contract is the LINE-CELL top (the renderer centers the
-    // glyph line box inside the cell itself), so centering the CELL — not the
-    // raw font height — is what centers the visible text. Centering font_px
-    // here double-offset and sank the text toward the button's bottom edge
-    // (user report: 弹框按钮文字沉在按钮底部).
-    r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - r.line_height) / 2.0, r.ui_default_brush);
-    r.fillRect(lay.box.x, lay.box.y + lay.header_h - scale, lay.box.w, scale, r.back_brush);
-    r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - r.line_height) / 2.0, r.ui_default_brush);
-
-    const buttons = app_mod.activeButtons(a) orelse return;
-    for (buttons[0..lay.count], 0..) |b, i| {
-        const rect = lay.buttons[i];
-        // focus draw_button: the fill is SEMI-TRANSPARENT over the dialog box
-        // (vec4 alpha 0.6, hover 0.7) and the label is always UI_DEFAULT —
-        // that blend is what keeps the label readable under ANY theme (the
-        // button color always mixes with the box color behind it). Opaque
-        // fills broke exactly that: a light neutral + light ui_default theme
-        // rendered an invisible Cancel (user report).
-        const tone_argb = switch (b.tone) {
-            .warning => a.theme.ui_warning,
-            .destructive => a.theme.ui_error,
-            .neutral => a.theme.ui_neutral,
-        };
-        const fill_alpha: u32 = if (i == a.confirm_hover) 0xB3 else 0x99; // 0.7 hover / 0.6 rest
-        const text_brush = r.ui_default_brush; // focus passes UI_DEFAULT for every button
-        if (i == lay.focused) {
-            // focus: outline rect (expand 4) + inner background, then the fill
-            r.fillRoundRect(rect.x - 4.0 * scale, rect.y - 4.0 * scale, rect.w + 8.0 * scale, rect.h + 8.0 * scale, radius + 4.0 * scale, r.ui_default_brush);
-            r.fillRoundRect(rect.x - 2.0 * scale, rect.y - 2.0 * scale, rect.w + 4.0 * scale, rect.h + 4.0 * scale, radius, r.dialog_bg_brush);
-        }
-        r.fillRoundRectArgb(rect.x, rect.y, rect.w, rect.h, radius, (fill_alpha << 24) | (tone_argb & 0x00FFFFFF));
-        r.drawText(b.label, rect.x + margin, rect.y + (rect.h - r.line_height) / 2.0, text_brush);
-    }
-}
