@@ -1,5 +1,63 @@
 # focusZ (Zig + GDI+)
 
+## 审查整改第三批①②：slot 所有权契约 / 分发收敛 / 消分叉（2026-09-26）
+
+按 `docs/reviews/2026-09-26-architecture-review.md`（批次①修 bug + 批次②消分叉，
+共 6 笔 7a69213 → c108af2）。落地前先以三只独立探索代理逐条核实报告主张，
+**四处置修正**后再动手：A4 的「legacy 独有分支」清单有误（多光标
+Ctrl+D/L/U、Ctrl+]/[ 已在 keymap 默认表，legacy 对应分支是死代码；Ctrl+`
+分支不存在）；B3 的 UTF-8 截断 bug 在 542b2f3 已修（报告描述修复前代码）；
+A7 的 onProjectPick 重载在 6ad06e7 已修（剩会话恢复启动 + exe 目录定位两
+缺口，归批次⑦）；下标访问实测 59 处而非约 90。
+
+**批次① slot 生命周期**（7a69213）：
+1. **A1(P0) 双写**：newUntitledBuffer 在 appendSlot 之外再 append 一次
+   had_crlf——每建一个 untitled 该数组多 1 项，saveFile 按下标读错、
+   LF/CRLF 回写风格错乱。删除多余 append；
+2. **A1 双重销毁**：appendSlot 契约改为「失败只回滚数组，b/e/path 所有权
+   归还调用方」，五处调用点 errdefer 补全 deinit+destroy+free（openFile
+   原只 destroy 不 deinit 的泄漏一并修）；opts.shared_buffer 死参数删除；
+3. **A2**：finishAsyncLoad 六路手工 catch-return append 改走 appendSlot
+   （拆出可错内层，errdefer 单一清理路径）；
+4. **A3 死状态**：删恒 0 的 Workspace.scroll_lines 与从未读写的
+   Pane.scroll_line/scroll_x（滚动唯一归属 EditorViewport）；
+   closeBuffer 不再把目标视图滚动重置到顶；async_had_crlf 自产自销字段
+   删除；退出 defer 补 had_crlf.deinit；appendSlot/removeSlot 增五数组等
+   长 debug assert（分屏夹具补齐种子）。
+
+**批次② 消分叉**：
+5. **A4 命令分发收敛**（192d268）：分页 .move_up/down_one_page 改视觉行
+   语义（cursorAbsRow+rowToLineSeg+tween，原与 legacy 分页两套语义）；
+   折行上下键改调 moveUpVisual/moveDownVisual（补 shift 扩展选区）；
+   legacy 独有分支全部迁入 keymap 默认表（裸箭头/Home/End/Backspace/
+   F3/F5/F4/Esc/分页 + Ctrl+Shift 拼写行——匹配器非 plain 行修饰键精确
+   相等，旧 if(ctrl) 臂需 ctrl/ctrlShift 双拼写保持行为）；新增
+   find_next_match/build_default 两命令；**legacyKeySwitch 与 handleKey
+   空壳整体删除**；systemKeyFallback 保持；
+6. **B3 Field 收口**（a2ed3e0）：src/field.zig 三原语
+   （insert/backspace/pasteBytes，零依赖），overlay/palette 三件套归一；
+   replace 字段 select 重置分叉统一；新增整码点容量边缘单测；
+7. **B2 strip 键单一出口**（93aee93）：src/render/hash.zig 收敛两份
+   FNV-1a（u8/u16 通用，附测试向量）；stripKey(content, seg, wrap_w)
+   三方言归一（整行键补宽度；lang 全宽指针混入弃 & 0xFFFF）；
+   getOrRenderStrip 收拢三处 find/begin-store/draw 同形块；
+8. **A7b wrap 身份**（bbd5e67）：wrapTableKey 混入 buffer 指针（全宽），
+   同形文档碰撞、分屏同帧复用、closeBuffer/启动直指 buffer 三类不重置
+   路径全部失效化；
+9. **B1 双管线合并**（c108af2）：drawRowDecorations（当前行/selection/
+   find 以「行内可见字节窗口」为参数单一实现，selection 基址统一
+   line_start+s）；drawTokens 归一两个 token 变体（comptime merge）；
+   drawIndentGuides 共享（折行首段行绘制，默认关闭不变）。
+
+**剩余项（如实列出，未完成）**：批次③ Workspace → BufferSlot 结构化（59
+处 .items 读取）、批次④ 样板沉淀（B4/B5/B7）、批次⑤ SCC 打散与大文件
+拆分（前置③）、批次⑥ 清场（别名墙/空转命令/改名）、批次⑦ 启动流程
+（会话恢复后重载配置 + exe 目录定位）。已知既有假红：test_render 两个
+真实剪贴板测试跨测试竞争（偶发、重跑即绿，与本批无关）。
+
+**验证**：zig build test 81/81；zig build test-render 115/115（D2D）；
+根目录 exe 已同步。
+
 ## 审查整改第二批：坐标/输入 bug、语言入文档、slot 原子化、配置重载（2026-09-23）
 
 继续两份架构审查的剩余项（542b2f3 → 6ad06e7，共 5 笔）：
