@@ -334,14 +334,14 @@ pub fn loadConfig(a: *App) void {
         for (cand.items) |cp| alloc.free(cp);
         cand.deinit(alloc);
     }
-    var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.fs.selfExeDirPath(&exe_dir_buf)) |dir| {
+    var exe_dir_buf: [1024]u8 = undefined;
+    if (platform.exeDirPath(&exe_dir_buf)) |dir| {
         for ([_][]const u8{ "global.focus-config", "focus-config" }) |rel| {
             if (std.fs.path.join(alloc, &.{ dir, rel })) |p| {
                 cand.append(alloc, p) catch alloc.free(p);
             } else |_| {}
         }
-    } else |_| {}
+    }
     for ([_][]const u8{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" }) |rel| {
         const owned = alloc.dupe(u8, rel) catch continue;
         cand.append(alloc, owned) catch alloc.free(owned);

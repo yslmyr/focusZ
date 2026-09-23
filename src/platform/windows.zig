@@ -862,6 +862,21 @@ pub fn registerClass(wc: *const w.WNDCLASSW) u16 {
     return w.RegisterClassW(wc);
 }
 
+/// Absolute directory of the running executable, UTF-8, into `buf`
+/// (architecture review 2026-09-26, A7: the global focus-config lookup
+/// claimed "exe-dir" while resolving CWD-relative paths).
+pub fn exeDirPath(buf: []u8) ?[]const u8 {
+    var wbuf: [1024]u16 = undefined;
+    const n = w.GetModuleFileNameW(null, &wbuf, wbuf.len);
+    if (n == 0 or n >= wbuf.len) return null;
+    var len: usize = n;
+    while (len > 0 and wbuf[len - 1] != '\\' and wbuf[len - 1] != '/') len -= 1;
+    if (len == 0) return null;
+    len -= 1; // drop the trailing separator: directory only
+    const out = std.unicode.utf16LeToUtf8(buf, wbuf[0..len]) catch return null;
+    return buf[0..out];
+}
+
 /// Shared floating-tool-window class registration (palette / notify;
 /// architecture review 2026-09-26, B5): the two windows used to spell the
 /// same WNDCLASSW + RegisterClassW boilerplate, each tolerating

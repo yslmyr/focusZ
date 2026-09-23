@@ -1,5 +1,69 @@
 # focusZ (Zig + GDI+)
 
+## 审查整改第四批③④⑤⑥⑦：BufferSlot 结构化 / 样板沉淀 / 清场 / 启动流程 / SCC 首PR（2026-09-26）
+
+承接同日批次①②（7a69213→2901dd3），本轮连续执行报告路线图的其余五批
+（53f4c07 → 3f91f89，共 11 笔）。构建戳 **d1-review-0926-batches**。
+
+**批次③ Workspace 结构化（A3，53f4c07，净 -150 行）**：
+1. 六平行数组 → `Workspace.slots: ArrayList(BufferSlot){buffer, editor,
+   path, had_crlf, mtime}`——列表失步在类型上不可能（A1 类 bug 根除）；
+   59 处下标 + 7 处迭代点机械替换；appendSlot 单 append、
+   assertSlotLockstep 删除（恒真）；测试夹具 12 处五数组 append 收敛为
+   单 slots.append；test_render 借槽 hack 改栈上记录借用（保持测试分配
+   器零泄漏）。
+
+**批次④ 样板沉淀（06981c6 / c4012d5 / b178390 / 6b28a34）**：
+2. **B4** `wchar.toUtf16Z`：43 处两行 NUL 样板收敛；**发现 std 0.16
+   utf8ToUtf16Le 不做输出边界检查**（超长输入越界写）+ 旧样板恰好写满时
+   NUL 落点越界——toUtf16Z 先计数预留，超长写入前失败；build_system
+   本地 utf8ToUtf16Z 的「先转换后检查」同型隐患一并修；
+3. **B5** 六组机械克隆：copyRangeToClipboard（doCopy/doCut/actions.copy
+   三份归一）、editor.deleteAtAllCursors（两个 ~90% 同构 Multi 删除）、
+   viewport.jumpToLine（overlay/build_panel 跳行样板）、platform.
+   registerToolWindowClass（palette/notify 窗口类注册）、dialog.
+   unsaved_buttons+answerForKey（两份逐字同按钮表）、viewport.
+   rectContains（五处点矩形比较）；
+4. **B7** build.zig 三处 12 库链接清单 → 顶层 sys_libs 常量；
+   build_panel.zig 8 个零引用 import 删除；
+5. 测试护栏：两个真实剪贴板测试在剪贴板被其他进程锁死时（OpenClipboard
+   拒绝访问，PowerShell 独立进程复现同因）转 SkipZigTest——与 D2D-only
+   测试同一规则，剪贴板可用时断言仍全量。
+
+**批次⑥ 清场（2fdcc47 / 1a78473 / 766c024，净 -234 行）**：
+6. **B6 空转命令出表**：13 个死命令（do_nothing、show_troubleshooting_
+   info、switch_to_pane_5..10、indentation_detect_*、center_*、
+   open_directory/pop_directory——注释声称 palette 内处理实为彻底死路）
+   enum+表+空臂三处痕迹全删，删前全量 grep 确认零引用；
+7. **B6 别名墙**：main 77 + editors 65 + actions 47 个函数别名就地展开
+   为 `模块.函数()`（-167 行），两份墙漂移隐患消灭；类型别名与被外部
+   引用的 pub fn 保留；
+8. **A8 改名**：src/build_panel.zig → **build_run.zig**（构建执行+错误
+   导航，与 widgets/build_panel.zig 面板视图消歧）；src/input/windows.zig
+   → **input/translate.zig**（消息→Event 翻译层，与 platform/windows.zig
+   原生绑定层消歧）。
+
+**批次⑦ 启动流程（A7，b36f0e9）**：
+9. loadConfig 幂等化（重载前释放 owned 表）——顺带修复 6ad06e7 的
+   onProjectPick 重载每次泄漏一份；会话恢复命名 project_root 后立即重
+   载（此前带会话启动时项目 focus-config 从未生效）；全局配置定位改
+   exe 目录绝对路径（原注释声称 exe-dir 实为 CWD 相对），CWD 拼写作
+   回退。
+
+**批次⑤ 首PR（A5，3f91f89）**：
+10. src/token.zig 纯枚举（TokenKind/Token），highlight 再导出，render
+    改依赖 token.zig——render→highlight 层边界刺穿修复；notify.create
+    改收 theme 值参断 notify→app 边（14 模块 SCC 少一节点）。
+
+**剩余项（如实列出，未完成）**：⑤ 主体——palette/dialog 的 App 字段
+回调注入、config→app 边、overlay 与 paint 分离、A6 五大文件拆分
+（paint/main/editor/palette/render 按职责分目录；前置③已完成，可逐
+PR）；B5 遗留小项：palette rowAt（窗口相对数学非矩形命中）、B4 的
+toUtf16 截断版仅剩测量场景合理保留。
+
+**验证**：zig build test 82/82；zig build test-render 114 过 / 2 环境跳
+过（剪贴板锁定）；根目录 exe 已同步。
+
 ## 审查整改第三批①②：slot 所有权契约 / 分发收敛 / 消分叉（2026-09-26）
 
 按 `docs/reviews/2026-09-26-architecture-review.md`（批次①修 bug + 批次②消分叉，
