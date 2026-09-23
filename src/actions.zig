@@ -13,7 +13,6 @@ const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
-const palette = @import("palette.zig");
 const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");

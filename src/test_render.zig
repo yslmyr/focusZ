@@ -1274,7 +1274,7 @@ test "overlay and palette input fields accept clipboard paste" {
 
     // palette window input line (commands mode: no window/search, pure append)
     var p: palette.Palette = .{};
-    p.app = a;
+    p.allocator = alloc;
     p.mode = .commands;
     p.paste();
     try std.testing.expectEqualStrings("Y", p.text_buf[0..p.text_len]);
@@ -2451,7 +2451,6 @@ test "palette IME anchor sits on the palette's own input row" {
     defer fx.teardown();
     const a = &fx.app;
     var p: palette.Palette = .{};
-    p.app = a;
     try p.renderer.startup();
     defer p.renderer.shutdown();
     try p.renderer.createMeasureContext(fx.dc);

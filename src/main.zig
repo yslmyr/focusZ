@@ -154,6 +154,40 @@ fn winOf(h: w.HWND) platform.Window {
     return .{ .handle = h };
 }
 
+// Palette host wrappers (architecture review 2026-09-26, A5): the palette
+// is decoupled from app.zig, so its callbacks receive an opaque host
+// pointer; these tiny adapters restore the typed App entry points.
+fn paletteCommandHost(h: *anyopaque, cmd: commands.Command) void {
+    actions.paletteCommand(@ptrCast(@alignCast(h)), cmd);
+}
+fn paletteOpenFileHost(h: *anyopaque, path: []const u8) void {
+    actions.paletteOpenFile(@ptrCast(@alignCast(h)), path);
+}
+fn paletteChooseLanguageHost(h: *anyopaque, name: []const u8) void {
+    actions.paletteChooseLanguage(@ptrCast(@alignCast(h)), name);
+}
+fn runSearchHost(h: *anyopaque, query: []const u8, cs: bool, ww: bool, rx: bool, out: *[palette.max_results]palette.SearchResult, total: *usize) usize {
+    return search.runSearch(@ptrCast(@alignCast(h)), query, cs, ww, rx, out, total);
+}
+fn onSearchPickHost(h: *anyopaque, res: palette.SearchResult) void {
+    search.onSearchPick(@ptrCast(@alignCast(h)), res);
+}
+fn freeSearchCacheHost(h: *anyopaque) void {
+    search.freeSearchCache(@ptrCast(@alignCast(h)));
+}
+fn onProjectPickHost(h: *anyopaque, dir: []const u8) void {
+    search.onProjectPick(@ptrCast(@alignCast(h)), dir);
+}
+fn commitThemeFileHost(h: *anyopaque, path: []const u8) void {
+    theme_manager.commitThemeFile(@ptrCast(@alignCast(h)), path);
+}
+fn previewThemeFileHost(h: *anyopaque, path: []const u8) void {
+    theme_manager.previewThemeFile(@ptrCast(@alignCast(h)), path);
+}
+fn cancelThemePreviewHost(h: *anyopaque) void {
+    theme_manager.cancelThemePreview(@ptrCast(@alignCast(h)));
+}
+
 fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(.winapi) w.LRESULT {
     if (msg == w.WM_NCCREATE) {
         // Store the App pointer (CreateWindowExW lpParam) so every later
@@ -660,17 +694,17 @@ pub fn main() !void {
     // Floating command palette window (focus-style separate window).
     // The palette's context-free callbacks reach the App through this
     // pointer (ap() in this file).
-    a.palette.on_command = actions.paletteCommand;
-    a.palette.on_file = actions.paletteOpenFile;
-    a.palette.run_search = search.runSearch;
-    a.palette.on_theme = theme_manager.commitThemeFile;
-    a.palette.on_theme_preview = theme_manager.previewThemeFile;
-    a.palette.on_theme_cancel = theme_manager.cancelThemePreview;
-    a.palette.on_language = actions.paletteChooseLanguage;
-    a.palette.on_search_pick = search.onSearchPick;
-    a.palette.on_close = search.freeSearchCache;
-    a.palette.on_project = search.onProjectPick;
-    try a.palette.create(a, win.handle);
+    a.palette.on_command = paletteCommandHost;
+    a.palette.on_file = paletteOpenFileHost;
+    a.palette.run_search = runSearchHost;
+    a.palette.on_theme = commitThemeFileHost;
+    a.palette.on_theme_preview = previewThemeFileHost;
+    a.palette.on_theme_cancel = cancelThemePreviewHost;
+    a.palette.on_language = paletteChooseLanguageHost;
+    a.palette.on_search_pick = onSearchPickHost;
+    a.palette.on_close = freeSearchCacheHost;
+    a.palette.on_project = onProjectPickHost;
+    try a.palette.create(a, gpa.allocator(), a.theme, win.handle);
     try a.notify.create(a.theme, win.handle);
     // Long-lived measure context on the stable window DC (CS_OWNDC).
     // MUST be ready before win.show(): the first WM_PAINT measures line

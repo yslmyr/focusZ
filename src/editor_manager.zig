@@ -7,7 +7,6 @@ const Editor = @import("editor.zig").Editor;
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
-const palette = @import("palette.zig");
 const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
@@ -154,16 +153,9 @@ pub fn clipboardCopy(a: *App, text: []const u8) void {
     platform.clipboardWrite(a.window.hwnd, wbuf[0..n]);
 }
 
-/// Context-free clipboard read for input fields that don't carry *App
-/// (the palette window's input line, the in-window overlay fields).
-/// Returns pasted text as a heap allocation (caller frees), or null when the
-/// clipboard is empty. Goes through the surrogate-merging converter so
-/// emoji paste as real UTF-8 instead of uninitialized bytes .
-pub fn clipboardReadText(owner: platform.Handle, allocator: std.mem.Allocator) ?[]u8 {
-    const units = platform.clipboardReadUtf16(allocator, owner) orelse return null;
-    defer allocator.free(units);
-    return file_io.utf16ToUtf8Alloc(allocator, units) catch null;
-}
+// Context-free clipboard read moved to file_io (the palette imports it
+// there; architecture review 2026-09-26, A5). Re-exported for callers.
+pub const clipboardReadText = file_io.clipboardReadText;
 
 pub fn clipboardPaste(a: *App, allocator: std.mem.Allocator) ?[]u8 {
     return clipboardReadText(a.window.hwnd, allocator);

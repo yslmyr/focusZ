@@ -17,12 +17,11 @@ const render = @import("render.zig");
 const paint_mod = @import("paint.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
-const app_mod = @import("app.zig");
+const file_io = @import("file_io.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
 const commands_mod = @import("commands.zig");
 
-const App = app_mod.App;
 
 pub const Mode = enum { commands, files, search, projects, themes, languages };
 
@@ -59,14 +58,16 @@ pub const Palette = struct {
     visible: bool = false,
     mode: Mode = .commands,
 
-    /// Host callbacks: every one receives the App instance, so no
-    /// module-level back-pointer exists (the palette owns its manager
-    /// reference, like focus's separate commands widget).
-    app: *App = undefined, // set by self.create()
-    on_command: ?*const fn (a: *App, cmd: commands.Command) void = null,
-    on_file: ?*const fn (a: *App, path: []const u8) void = null,
+    /// Host context + callbacks (architecture review 2026-09-26, A5): the
+    /// palette no longer imports app.zig — the host is an opaque pointer the
+    /// callbacks cast back (main.zig keeps the typed wrappers), and the one
+    /// resource the palette itself needs (its allocator) is stored directly.
+    host: *anyopaque = undefined, // set by self.create()
+    allocator: std.mem.Allocator = undefined,
+    on_command: ?*const fn (h: *anyopaque, cmd: commands.Command) void = null,
+    on_file: ?*const fn (h: *anyopaque, path: []const u8) void = null,
     run_search: ?*const fn (
-        a: *App,
+        h: *anyopaque,
         query: []const u8,
         case_sensitive: bool,
         whole_word: bool,
@@ -74,22 +75,22 @@ pub const Palette = struct {
         out: *[max_results]SearchResult,
         total_matches: *usize,
     ) usize = null,
-    on_search_pick: ?*const fn (a: *App, res: SearchResult) void = null,
-    on_close: ?*const fn (a: *App) void = null, // main frees the search cache
+    on_search_pick: ?*const fn (h: *anyopaque, res: SearchResult) void = null,
+    on_close: ?*const fn (h: *anyopaque) void = null, // main frees the search cache
     project_list: []const []const u8 = &.{}, // candidate project dirs
-    on_project: ?*const fn (a: *App, dir: []const u8) void = null,
+    on_project: ?*const fn (h: *anyopaque, dir: []const u8) void = null,
     file_list: []const []const u8 = &.{},
     theme_list: []const []const u8 = &.{}, // full paths; the name is shown
-    on_theme: ?*const fn (a: *App, path: []const u8) void = null,
+    on_theme: ?*const fn (h: *anyopaque, path: []const u8) void = null,
     /// Live preview: called whenever the theme selection moves (keyboard,
     /// typing a filter, or a click). The host applies the theme immediately;
     /// it must remember the pre-open theme so on_theme_cancel can put it back.
-    on_theme_preview: ?*const fn (a: *App, path: []const u8) void = null,
+    on_theme_preview: ?*const fn (h: *anyopaque, path: []const u8) void = null,
     /// Palette closed without committing a theme (Esc, focus loss, empty
     /// list): the host restores the theme that was active before the list
     /// opened.
-    on_theme_cancel: ?*const fn (a: *App) void = null,
-    on_language: ?*const fn (a: *App, name: []const u8) void = null,
+    on_theme_cancel: ?*const fn (h: *anyopaque) void = null,
+    on_language: ?*const fn (h: *anyopaque, name: []const u8) void = null,
 
     text_buf: [256]u8 = undefined,
     text_len: usize = 0,
@@ -182,11 +183,12 @@ pub const Palette = struct {
         return shadow_margin * self.renderer.dpi_scale;
     }
 
-    pub fn create(self: *Palette, a: *App, parent: w.HWND) !void {
-        self.app = a;
+    pub fn create(self: *Palette, host: *anyopaque, allocator: std.mem.Allocator, theme: @import("theme.zig").Theme, parent: w.HWND) !void {
+        self.host = host;
+        self.allocator = allocator;
         self.owner = parent;
         try self.renderer.startup();
-        try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
+        try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme);
 
         var class_buf: [64:0]u16 = @splat(0);
         try platform.registerToolWindowClass(&class_buf, "FocusedPalette", paletteProc);
@@ -265,7 +267,7 @@ pub const Palette = struct {
     fn previewSelected(self: *Palette) void {
         if (self.mode != .themes) return;
         const cb = self.on_theme_preview orelse return;
-        if (self.nthTheme(self.select_idx)) |t| cb(self.app, t);
+        if (self.nthTheme(self.select_idx)) |t| cb(self.host, t);
     }
 
     pub fn close(self: *Palette, focus_owner: bool) void {
@@ -274,10 +276,10 @@ pub const Palette = struct {
         // Leaving the theme list without committing (Esc / focus loss) must put
         // the pre-open theme back; self.commit() sets self.theme_committing first.
         if (self.mode == .themes and !self.theme_committing) {
-            if (self.on_theme_cancel) |cb| cb(self.app);
+            if (self.on_theme_cancel) |cb| cb(self.host);
         }
         self.theme_committing = false;
-        if (self.on_close) |cb| cb(self.app);
+        if (self.on_close) |cb| cb(self.host);
         // Restore input robustly: hiding the focused popup can leave the
         // thread's focus NULL (all input dead). Give focus back to the owner
         // whenever it ended up nowhere, and on explicit closes also re-assert
@@ -421,7 +423,7 @@ pub const Palette = struct {
         self.scroll = 0;
         self.total_matches = 0;
         self.result_count = if (self.run_search) |cb|
-            cb(self.app, self.text_buf[0..self.text_len], self.effectiveCaseSensitive(), self.whole_word, self.regex_search, &self.results, &self.total_matches)
+            cb(self.host, self.text_buf[0..self.text_len], self.effectiveCaseSensitive(), self.whole_word, self.regex_search, &self.results, &self.total_matches)
         else
             0;
         if (self.hwnd != null) platform.invalidateRect(self.hwnd);
@@ -438,7 +440,7 @@ pub const Palette = struct {
                 }
                 const cmd = list[@min(self.select_idx, n - 1)];
                 self.close(true);
-                if (self.on_command) |cb| cb(self.app, cmd);
+                if (self.on_command) |cb| cb(self.host, cmd);
             },
             .files => {
                 var list: [max_results][]const u8 = undefined;
@@ -449,14 +451,14 @@ pub const Palette = struct {
                 }
                 const f = list[@min(self.select_idx, n - 1)];
                 self.close(true);
-                if (self.on_file) |cb| cb(self.app, f);
+                if (self.on_file) |cb| cb(self.host, f);
             },
             .search => {
                 // Live search: Enter always jumps to the selected result.
                 if (self.result_count == 0) return;
                 const res = self.results[@min(self.select_idx, self.result_count - 1)];
                 self.close(true);
-                if (self.on_search_pick) |cb| cb(self.app, res);
+                if (self.on_search_pick) |cb| cb(self.host, res);
             },
             .projects => {
                 if (self.project_list.len == 0) {
@@ -465,7 +467,7 @@ pub const Palette = struct {
                 }
                 const d = self.project_list[@min(self.select_idx, self.project_list.len - 1)];
                 self.close(true);
-                if (self.on_project) |cb| cb(self.app, d);
+                if (self.on_project) |cb| cb(self.host, d);
             },
             .themes => {
                 const t = self.nthTheme(self.select_idx) orelse {
@@ -474,7 +476,7 @@ pub const Palette = struct {
                 };
                 self.theme_committing = true;
                 self.close(true);
-                if (self.on_theme) |cb| cb(self.app, t);
+                if (self.on_theme) |cb| cb(self.host, t);
             },
             .languages => {
                 const l = self.nthLanguage(self.select_idx) orelse {
@@ -482,7 +484,7 @@ pub const Palette = struct {
                     return;
                 };
                 self.close(true);
-                if (self.on_language) |cb| cb(self.app, l);
+                if (self.on_language) |cb| cb(self.host, l);
             },
         }
     }
@@ -502,9 +504,8 @@ pub const Palette = struct {
     /// Single-line field: CR/LF become spaces so a multi-line copy doesn't
     /// wedge the pattern. pub for the field-level paste test.
     pub fn paste(self: *Palette) void {
-        const editor_manager = @import("editor_manager.zig");
-        const text = editor_manager.clipboardReadText(self.hwnd, self.app.allocator) orelse return;
-        defer self.app.allocator.free(text);
+        const text = file_io.clipboardReadText(self.hwnd, self.allocator) orelse return;
+        defer self.allocator.free(text);
         field.pasteBytes(&self.text_buf, &self.text_len, text);
         self.select_idx = 0;
         if (self.mode == .search) {

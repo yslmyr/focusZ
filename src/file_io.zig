@@ -464,3 +464,16 @@ test "H3 regression: >64KB CRLF save crosses chunk boundaries intact" {
     defer a.free(lf);
     try std.testing.expectEqualSlices(u8, content, lf);
 }
+
+/// Context-free clipboard read for input fields that don't carry *App
+/// (the palette window's input line, the in-window overlay fields).
+/// Returns pasted text as a heap allocation (caller frees), or null when the
+/// clipboard is empty. Goes through the surrogate-merging converter so
+/// emoji paste as real UTF-8 instead of uninitialized bytes.
+/// (Moved out of editor_manager — architecture review 2026-09-26, A5: the
+/// palette must not import the manager for it.)
+pub fn clipboardReadText(owner: platform.Handle, allocator: std.mem.Allocator) ?[]u8 {
+    const units = platform.clipboardReadUtf16(allocator, owner) orelse return null;
+    defer allocator.free(units);
+    return utf16ToUtf8Alloc(allocator, units) catch null;
+}
