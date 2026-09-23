@@ -41,6 +41,7 @@ const activatePane = @import("editor_manager.zig").activatePane;
 const afterEdit = @import("editor_manager.zig").afterEdit;
 const clampScroll = @import("viewport.zig").clampScroll;
 const clipboardCopy = @import("editor_manager.zig").clipboardCopy;
+const copyRangeToClipboard = @import("editor_manager.zig").copyRangeToClipboard;
 const closeActivePane = @import("editor_manager.zig").closeActivePane;
 const closeBuffer = @import("editor_manager.zig").closeBuffer;
 const closeOverlay = @import("overlay.zig").closeOverlay;
@@ -248,14 +249,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // shared afterEdit below: its ensureCursorVisible would snap the
             // viewport to fully reveal the caret line, jumping the view on a
             // mere copy when the last line sits half-visible.
-            if (a.workspace.editor.hasSelection()) {
-                const text = a.allocator.alloc(u8, a.workspace.editor.selection().end - a.workspace.editor.selection().start) catch return;
-                defer a.allocator.free(text);
-                const copied = a.workspace.buffer.copyRange(a.workspace.editor.selection().start, a.workspace.editor.selection().end, text);
-                clipboardCopy(a, copied);
-            } else {
-                doCopy(a);
-            }
+            _ = copyRangeToClipboard(a);
             return;
         },
         .cut => doCut(a, hwnd),

@@ -606,6 +606,29 @@ pub fn lineStartRow(a: *App, line: usize) usize {
     return a.layout.wrap_first_row[line];
 }
 
+/// Rectangle containment shared by the overlay/build-panel/dialog hit
+/// tests (architecture review 2026-09-26, B5): five copies of the same
+/// comparison, one with a re-derived width already wrong once. `r` needs
+/// x/y/w/h fields.
+pub fn rectContains(r: anytype, x: f32, y: f32) bool {
+    return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+}
+
+/// Jump the active editor to the start of `line` (0-based, clamped) and
+/// center the view on it: cursor/anchor set, scroll put half a page above
+/// the target's first visual row (wrap-aware). Shared by the go-to-line
+/// overlay and build-error navigation (architecture review 2026-09-26,
+/// B5); callers add their own invalidate/updateTitle extras.
+pub fn jumpToLine(a: *App, line: usize) void {
+    const target = @min(line, a.workspace.buffer.lineCount() -| 1);
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(target, 0);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    const rows = visibleRows(a);
+    // wrap: scroll in VISUAL rows — start at the target line's first segment
+    a.workspace.editor.viewport.scroll_line = lineStartRow(a, target) -| (rows / 2);
+    clampScroll(a);
+}
+
 /// Absolute visual row of a (line, column) position.
 pub fn cursorAbsRow(a: *App, lc: anytype) usize {
     if (!a.layout.line_wrap) return lc.line;

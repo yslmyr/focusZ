@@ -43,24 +43,7 @@ pub const Notify = struct {
         try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
 
         var class_buf: [64:0]u16 = @splat(0);
-        _ = try wchar.toUtf16Z(class_buf[0..], "FocusedNotify");
-
-        const wc = w.WNDCLASSW{
-            .style = w.CS_HREDRAW | w.CS_VREDRAW,
-            .lpfnWndProc = proc,
-            .hInstance = platform.moduleHandle(),
-            .hCursor = platform.loadCursor(32512),
-            .lpszClassName = @ptrCast(&class_buf),
-            .hbrBackground = null,
-            .hIcon = null,
-            .cbClsExtra = 0,
-            .cbWndExtra = 0,
-            .lpszMenuName = null,
-        };
-        if (platform.registerClass(&wc) == 0) {
-            const err = platform.lastError();
-            if (err != 1410) return error.Win32Failed;
-        }
+        try platform.registerToolWindowClass(&class_buf, "FocusedNotify", proc);
 
         self.hwnd = platform.createWindowEx(
             w.WS_EX_TOOLWINDOW | w.WS_EX_LAYERED | w.WS_EX_TOPMOST,

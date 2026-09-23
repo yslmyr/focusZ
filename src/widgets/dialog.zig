@@ -100,13 +100,9 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
                 },
                 else => {},
             }
-            for (Details.buttons) |b| {
-                for (b.key_codes) |kc| {
-                    if (ev.key == kc) {
-                        self.close(b.result);
-                        return true;
-                    }
-                }
+            if (answerForKey(Details.buttons, ev.key)) |res| {
+                self.close(res);
+                return true;
             }
             // While the dialog is up every key belongs to it (focus: the
             // active widget owns the keyboard): swallowing the rest keeps the
@@ -120,13 +116,9 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
             if (!self.isActive()) return false;
             if (cp < 0x20 or cp == 0x7F) return true; // consumed, no answer
             const key: input.KeyCode = if (cp < 0x7F) input.KeyCode.fromAscii(@intCast(cp)) else .unknown;
-            for (Details.buttons) |b| {
-                for (b.key_codes) |kc| {
-                    if (key == kc) {
-                        self.close(b.result);
-                        return true;
-                    }
-                }
+            if (answerForKey(Details.buttons, key)) |res| {
+                self.close(res);
+                return true;
             }
             // Any other character is just consumed: focus's dialog answers
             // only through button key codes, and treating a stray letter as
@@ -139,17 +131,33 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 
 // ---- the editor's confirm dialogs ----------------
 
+/// The shared Y/S/A | D/N | Esc/C answer map (focus draw_unsaved_buffers_
+/// dialog): Close and Quit dialogs use the SAME buttons — the two copies
+/// drifted is how key handling bugs would hide (architecture review
+/// 2026-09-26, B5).
+pub const unsaved_buttons = &[_]Button{
+    .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
+    .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
+    .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
+};
+
+/// The button (if any) whose key map contains `key`.
+fn answerForKey(buttons: []const Button, key: input.KeyCode) ?Result {
+    for (buttons) |b| {
+        for (b.key_codes) |kc| {
+            if (key == kc) return b.result;
+        }
+    }
+    return null;
+}
+
 /// Close a buffer with unsaved changes (Ctrl+W on the dirty active buffer).
 /// focus uses the SAME unsaved-buffers dialog for closing as for quitting
 /// (draw.jai draw_unsaved_buffers_dialog): Save / Don't Save / Cancel.
 pub const CloseDetails = struct {
     pub const question = "Unsaved file. Continue?";
     pub const message = "Please decide what to do with this file:";
-    pub const buttons = &[_]Button{
-        .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
-        .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
-        .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
-    };
+    pub const buttons = unsaved_buttons;
 };
 pub const CloseDialog = GenericConfirmDialog(CloseDetails);
 
@@ -159,11 +167,7 @@ pub const CloseDialog = GenericConfirmDialog(CloseDetails);
 pub const QuitDetails = struct {
     pub const question = "Unsaved files. Continue?";
     pub const message = "Please decide what to do with the following files:";
-    pub const buttons = &[_]Button{
-        .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
-        .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
-        .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
-    };
+    pub const buttons = unsaved_buttons;
 };
 pub const QuitDialog = GenericConfirmDialog(QuitDetails);
 
@@ -198,7 +202,7 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
             const fx: f32 = @floatFromInt(ev.x);
             const fy: f32 = @floatFromInt(ev.y);
             for (lay.buttons[0..lay.count], 0..) |r, i| {
-                if (fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h) {
+                if (@import("../viewport.zig").rectContains(r, fx, fy)) {
                     hover = i;
                     break;
                 }
@@ -219,13 +223,12 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
                 const fy: f32 = @floatFromInt(ev.y);
                 var hit: ?Result = null;
                 for (lay.buttons[0..lay.count], 0..) |r, i| {
-                    if (fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h) {
+                    if (@import("../viewport.zig").rectContains(r, fx, fy)) {
                         hit = lay.results[i];
                         break;
                     }
                 }
-                const outside = fx < lay.box.x or fx >= lay.box.x + lay.box.w or
-                    fy < lay.box.y or fy >= lay.box.y + lay.box.h;
+                const outside = !@import("../viewport.zig").rectContains(lay.box, fx, fy);
                 resolve(a, which, hit orelse (if (outside) Result.cancel else Result.pending));
             } else {
                 resolve(a, which, .cancel); // not laid out (never painted): treat as outside

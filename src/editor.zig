@@ -282,7 +282,14 @@ pub const Editor = struct {
     }
 
     /// Backspace at every cursor (bottom-up).
-    pub fn backspaceMulti(self: *Editor) !void {
+    /// Delete direction shared by backspace/delete-forward (B5).
+    pub const DeleteDir = enum { left, right };
+
+    /// Delete at every cursor — the shared body of backspaceMulti and
+    /// deleteForwardMulti (architecture review 2026-09-26, B5): the two
+    /// clones differed only in which neighbor char bounds the deletion and
+    /// which side the caret lands on.
+    pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);
         sortDescByCursor(all[0..n]);
@@ -304,14 +311,23 @@ pub const Editor = struct {
                 out[i] = .{ .cursor = s, .anchor = s, .desired_col = 0 };
                 continue;
             }
-            const prev = self.buffer.prevChar(cur);
-            if (prev == cur) {
+            // the neighbor char bounds the deletion; the caret lands on its
+            // far side (back of the deleted span for backspace, front for
+            // delete-forward)
+            const nb = if (dir == .left) self.buffer.prevChar(cur) else self.buffer.nextChar(cur);
+            if (nb == cur) {
                 out[i] = .{ .cursor = cur, .anchor = cur, .desired_col = cp.desired_col };
                 continue;
             }
-            try self.deleteRangeRecorded(prev, cur);
-            watermark = @min(watermark, prev);
-            out[i] = .{ .cursor = prev, .anchor = prev, .desired_col = 0 };
+            if (dir == .left) {
+                try self.deleteRangeRecorded(nb, cur);
+                watermark = @min(watermark, nb);
+                out[i] = .{ .cursor = nb, .anchor = nb, .desired_col = 0 };
+            } else {
+                try self.deleteRangeRecorded(cur, nb);
+                watermark = @min(watermark, cur);
+                out[i] = .{ .cursor = cur, .anchor = cur, .desired_col = 0 };
+            }
         }
         // positions shifted only for cursors ABOVE deletions; applied desc so unshifted
         self.writeBackCursors(out[0..n]);
@@ -319,38 +335,14 @@ pub const Editor = struct {
         self.mergeCursors();
     }
 
+    /// Backspace at every cursor.
+    pub fn backspaceMulti(self: *Editor) !void {
+        return self.deleteAtAllCursors(.left);
+    }
+
     /// Delete-forward at every cursor.
     pub fn deleteForwardMulti(self: *Editor) !void {
-        var all: [64]CursorPos = undefined;
-        const n = self.getAllCursors(&all);
-        sortDescByCursor(all[0..n]);
-        var out: [64]CursorPos = undefined;
-        var watermark: usize = std.math.maxInt(usize); // M11 overlap guard
-        self.beginUndoGroup();
-        defer self.endUndoGroup();
-        for (all[0..n], 0..) |cp, i| {
-            const cur = @min(cp.cursor, watermark);
-            const anc = @min(cp.anchor, watermark);
-            if (anc != cur) {
-                const s = @min(anc, cur);
-                const e = @max(anc, cur);
-                try self.deleteRangeRecorded(s, e);
-                watermark = @min(watermark, s);
-                out[i] = .{ .cursor = s, .anchor = s, .desired_col = 0 };
-                continue;
-            }
-            const nxt = self.buffer.nextChar(cur);
-            if (nxt == cur) {
-                out[i] = .{ .cursor = cur, .anchor = cur, .desired_col = cp.desired_col };
-                continue;
-            }
-            try self.deleteRangeRecorded(cur, nxt);
-            watermark = @min(watermark, cur);
-            out[i] = .{ .cursor = cur, .anchor = cur, .desired_col = 0 };
-        }
-        self.writeBackCursors(out[0..n]);
-        self.dirty = true;
-        self.mergeCursors();
+        return self.deleteAtAllCursors(.right);
     }
 
     /// Move every cursor vertically by delta lines (per-cursor desired col).

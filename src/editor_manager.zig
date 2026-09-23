@@ -553,7 +553,11 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
 }
 
 // ---- copy/cut/paste (focus: no selection copies/cuts the whole line) ----
-pub fn doCopy(a: *App) void {
+/// Copy the selection — or, with no selection, the WHOLE current line (focus
+/// semantics) — to the clipboard, exactly sized. Returns the copied byte
+/// range so doCut can delete exactly what was copied (architecture review
+/// 2026-09-26, B5: doCopy/doCut shared front half).
+pub fn copyRangeToClipboard(a: *App) struct { start: usize, end: usize } {
     var start: usize = undefined;
     var end: usize = undefined;
     if (a.workspace.editor.hasSelection()) {
@@ -565,34 +569,22 @@ pub fn doCopy(a: *App) void {
         start = lr.start;
         end = lr.end;
     }
-    // Exact-size copy, same as doCut: the fixed 64KB stack buffer silently
-    // truncated bigger selections (doCut was fixed earlier, doCopy was
-    // missed - adversarial review r2, P0-4).
-    const text = a.allocator.alloc(u8, end - start) catch return;
+    // Exact-size copy: the fixed 64KB stack buffer silently truncated
+    // bigger selections (adversarial review r2, P0-4).
+    const text = a.allocator.alloc(u8, end - start) catch return .{ .start = start, .end = start };
     defer a.allocator.free(text);
     const copied = a.workspace.buffer.copyRange(start, end, text);
     clipboardCopy(a, copied);
+    return .{ .start = start, .end = end };
+}
+
+pub fn doCopy(a: *App) void {
+    _ = copyRangeToClipboard(a);
 }
 
 pub fn doCut(a: *App, hwnd: w.HWND) void {
-    var start: usize = undefined;
-    var end: usize = undefined;
-    if (a.workspace.editor.hasSelection()) {
-        const sel = a.workspace.editor.selection();
-        start = sel.start;
-        end = sel.end;
-    } else {
-        const lr = a.workspace.editor.currentLineRange(a.workspace.buffer);
-        start = lr.start;
-        end = lr.end;
-    }
-    // Exact-size copy: the old fixed 64KB buffer truncated bigger
-    // selections while the delete below removed ALL of it .
-    const text = a.allocator.alloc(u8, end - start) catch return;
-    defer a.allocator.free(text);
-    const copied = a.workspace.buffer.copyRange(start, end, text);
-    clipboardCopy(a, copied);
-    a.workspace.editor.deleteRangePublic(start, end) catch {};
+    const range = copyRangeToClipboard(a);
+    a.workspace.editor.deleteRangePublic(range.start, range.end) catch {};
     afterEdit(a, hwnd);
 }
 

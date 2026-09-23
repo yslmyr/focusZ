@@ -862,6 +862,31 @@ pub fn registerClass(wc: *const w.WNDCLASSW) u16 {
     return w.RegisterClassW(wc);
 }
 
+/// Shared floating-tool-window class registration (palette / notify;
+/// architecture review 2026-09-26, B5): the two windows used to spell the
+/// same WNDCLASSW + RegisterClassW boilerplate, each tolerating
+/// ERROR_CLASS_ALREADY_EXISTS (1410) after a restart-in-place. Fills
+/// `class_buf` with the NUL-terminated class name.
+pub fn registerToolWindowClass(class_buf: *[64:0]u16, name: []const u8, proc: w.WNDPROC) !void {
+    _ = try @import("../wchar.zig").toUtf16Z(class_buf, name);
+    const wc = w.WNDCLASSW{
+        .style = w.CS_HREDRAW | w.CS_VREDRAW,
+        .lpfnWndProc = proc,
+        .hInstance = moduleHandle(),
+        .hCursor = loadCursor(32512), // IDC_ARROW
+        .lpszClassName = @ptrCast(class_buf),
+        .hbrBackground = null,
+        .hIcon = null,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .lpszMenuName = null,
+    };
+    if (registerClass(&wc) == 0) {
+        const err = lastError();
+        if (err != 1410) return error.Win32Failed;
+    }
+}
+
 /// Thin CreateWindowExW passthrough (the pixel tests build their own window
 /// class; production windows go through createWindow above).
 pub fn createWindowEx(

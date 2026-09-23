@@ -258,18 +258,8 @@ pub fn gotoBuildError(a: *App, hwnd: w.HWND, forward: bool) void {
         // relative path? try as-is relative to cwd (already the case)
         return;
     };
-    const line = @min(err.line -| 1, a.workspace.buffer.lineCount() -| 1);
     a.workspace.editor.clearExtraCursors();
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
-    const rows = visibleRows(
-        a,
-    );
-    // wrap: scroll in VISUAL rows — start at the target line's first segment
-    a.workspace.editor.viewport.scroll_line = viewport.lineStartRow(a, line) -| (rows / 2);
-    clampScroll(
-        a,
-    );
+    viewport.jumpToLine(a, err.line -| 1);
     updateTitle(a, hwnd);
     invalidate(a, hwnd);
 }

@@ -189,24 +189,7 @@ pub const Palette = struct {
         try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
 
         var class_buf: [64:0]u16 = @splat(0);
-        _ = try wchar.toUtf16Z(class_buf[0..], "FocusedPalette");
-
-        const wc = w.WNDCLASSW{
-            .style = w.CS_HREDRAW | w.CS_VREDRAW,
-            .lpfnWndProc = paletteProc,
-            .hInstance = platform.moduleHandle(),
-            .hCursor = platform.loadCursor(32512),
-            .lpszClassName = @ptrCast(&class_buf),
-            .hbrBackground = null,
-            .hIcon = null,
-            .cbClsExtra = 0,
-            .cbWndExtra = 0,
-            .lpszMenuName = null,
-        };
-        if (platform.registerClass(&wc) == 0) {
-            const err = platform.lastError();
-            if (err != 1410) return error.Win32Failed;
-        }
+        try platform.registerToolWindowClass(&class_buf, "FocusedPalette", paletteProc);
 
         self.hwnd = platform.createWindowEx(
             // layered: per-pixel-alpha compositing (UpdateLayeredWindow) lets the

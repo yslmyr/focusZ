@@ -70,10 +70,7 @@ pub fn box(a: *App) Rect {
 
 pub fn contains(a: *App, x: i32, y: i32) bool {
     if (a.overlay.kind == .none) return false;
-    const r = box(a);
-    const fx: f32 = @floatFromInt(x);
-    const fy: f32 = @floatFromInt(y);
-    return fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h;
+    return viewport.rectContains(box(a), @floatFromInt(x), @floatFromInt(y));
 }
 
 /// List row under a client point (commands / files), or null outside the list.
@@ -85,9 +82,8 @@ pub fn rowAt(a: *App, x: i32, y: i32) ?usize {
     if (lh <= 0) return null;
     const fx: f32 = @floatFromInt(x);
     const fy: f32 = @floatFromInt(y);
-    if (fx < r.x or fx >= r.x + r.w) return null;
     const list_h = @as(f32, @floatFromInt(n)) * lh;
-    if (fy < r.y or fy >= r.y + list_h) return null;
+    if (!viewport.rectContains(.{ .x = r.x, .y = r.y, .w = r.w, .h = list_h }, fx, fy)) return null;
     const row: usize = @intFromFloat((fy - r.y) / lh);
     return if (row < n) row else null;
 }
@@ -424,17 +420,7 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
             );
             const line_no = std.fmt.parseUnsigned(usize, text, 10) catch 0;
             if (line_no > 0) {
-                const line = @min(line_no - 1, a.workspace.buffer.lineCount() - 1);
-                a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, 0);
-                a.workspace.editor.anchor = a.workspace.editor.cursor;
-                const rows = visibleRows(
-                    a,
-                );
-                // wrap: scroll in VISUAL rows — start at the target line's first segment
-    a.workspace.editor.viewport.scroll_line = viewport.lineStartRow(a, line) -| (rows / 2);
-                clampScroll(
-                    a,
-                );
+                viewport.jumpToLine(a, line_no - 1);
                 invalidate(a, hwnd);
             }
         },
