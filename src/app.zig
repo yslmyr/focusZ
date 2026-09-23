@@ -311,6 +311,52 @@ pub const FrameStats = struct {
     }
 };
 
+/// Request a full repaint of the window (state changed: no shifting old
+/// pixels). Lives on the state root so widgets (overlay/dialog) can request
+/// repaints WITHOUT importing the painter (paint/overlay 单向化, A5).
+pub fn invalidate(a: *App, hwnd: w.HWND) void {
+    a.painter.scroll_frame_clean = false;
+    a.painter.need_full = true;
+    a.painter.invalidated = true;
+    platform.invalidate(.{ .handle = hwnd });
+}
+
+/// invalidate + SYNCHRONOUS present. For state the user must see the instant
+/// it arms (the quit confirm): the queued WM_PAINT an ordinary invalidate
+/// relies on can sit behind caption-button tracking on the real X-button
+/// path, and the first quit attempt then showed nothing (user report
+/// 2026-09-22). UpdateWindow dispatches WM_PAINT directly, bypassing the
+/// queue.
+pub fn invalidateNow(a: *App, hwnd: w.HWND) void {
+    invalidate(a, hwnd);
+    platform.updateWindow(.{ .handle = hwnd });
+    render.trace("invalidateNow: done", .{});
+}
+
+/// Only the scroll position changed — allow the incremental scroll path.
+pub fn invalidateScroll(a: *App, hwnd: w.HWND) void {
+    if (a.painter.invalidated and a.painter.need_full) return; // a full repaint already covers it
+    if (a.overlay.kind != .none) { // in-window overlay sits over the pane area
+        invalidate(a, hwnd);
+        return;
+    }
+    a.painter.inc_pending = .scroll; // scroll supersedes a pending scrollbar-only
+    a.painter.invalidated = true;
+    platform.invalidate(.{ .handle = hwnd });
+}
+
+/// Only scrollbar visuals changed (thumb position/opacity during fade).
+pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
+    if (a.painter.invalidated) return; // a full repaint or scroll already covers it
+    if (a.workspace.editor.viewport.scroll_px != a.painter.last_painted_px) { // content still needs to catch up
+        a.painter.inc_pending = .scroll;
+    } else {
+        a.painter.inc_pending = .scrollbar_only;
+    }
+    a.painter.invalidated = true;
+    platform.invalidate(.{ .handle = hwnd });
+}
+
 /// Theme list + live-preview bookkeeping (choose_theme palette).
 pub const Themes = struct {
     list: [][]u8 = &.{}, // full .focus-theme paths

@@ -67,7 +67,7 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
         }
         if (a.confirm_hover != hover) {
             a.confirm_hover = hover;
-            @import("../paint.zig").invalidate(a, a.window.hwnd);
+            @import("../app.zig").invalidate(a, a.window.hwnd);
         }
         return true; // modal: moves feed the dialog only
     }
@@ -134,7 +134,7 @@ fn quitAnswered(a: *App, result: ?Result) void {
     switch (r) {
         .ok, .ok_to_all => saveAllDirtyForQuit(a),
         .no_to_all => finalQuit(a),
-        else => @import("../paint.zig").invalidate(a, a.window.hwnd),
+        else => @import("../app.zig").invalidate(a, a.window.hwnd),
     }
 }
 
@@ -184,7 +184,7 @@ pub fn requestQuit(a: *App) void {
             // confirm never showed on the FIRST quit attempt - a queued
             // WM_PAINT can sit behind caption-button tracking on the real
             // X-button path. UpdateWindow bypasses the queue entirely.
-            @import("../paint.zig").invalidateNow(a, a.window.hwnd);
+            @import("../app.zig").invalidateNow(a, a.window.hwnd);
             @import("../render.zig").trace("requestQuit: armed + invalidateNow done", .{});
             return;
         }
@@ -210,11 +210,11 @@ fn answer(a: *App, result: ?Result) void {
             if (!a.workspace.editor.dirty) {
                 em.closeBuffer(a, hwnd);
             } else {
-                @import("../paint.zig").invalidate(a, hwnd);
+                @import("../app.zig").invalidate(a, hwnd);
             }
         },
         .no_to_all => em.closeBuffer(a, hwnd),
-        else => @import("../paint.zig").invalidate(a, hwnd),
+        else => @import("../app.zig").invalidate(a, hwnd),
     }
 }
 
@@ -224,5 +224,5 @@ pub fn openClose(a: *App) void {
     a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
     @import("../overlay.zig").closeOverlay(a);
     a.window.last_input_tick = platform.nowTicks();
-    @import("../paint.zig").invalidateNow(a, a.window.hwnd);
+    @import("../app.zig").invalidateNow(a, a.window.hwnd);
 }

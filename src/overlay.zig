@@ -27,7 +27,7 @@ const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const executeCommand = @import("actions.zig").executeCommand;
 const input = @import("input/input.zig");
-const invalidate = @import("paint.zig").invalidate;
+const invalidate = app_mod.invalidate;
 const openFile = @import("editor_manager.zig").openFile;
 const visibleRows = @import("viewport.zig").visibleRows;
 
