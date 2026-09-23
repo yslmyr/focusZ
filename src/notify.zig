@@ -77,7 +77,16 @@ pub const Notify = struct {
             self.count -= 1;
         }
         const i = self.count;
-        const n = @min(text.len, msg_cap);
+        var n = @min(text.len, msg_cap);
+        // Truncate on a CODE POINT boundary: a raw byte cut can leave a
+        // dangling leading/continuation byte at the tail, and the renderer's
+        // catch-unreachable UTF-8 walker then panicked on the notification
+        // (re-review #4; CJK messages reach 96 bytes easily).
+        while (n > 0 and (text[n - 1] & 0xC0) == 0x80) n -= 1;
+        if (n > 0) {
+            const lead = std.unicode.utf8ByteSequenceLength(text[n - 1]) catch 1;
+            if (lead > text.len - (n - 1)) n -= 1; // leading byte's char extends past the cut: drop it
+        }
         @memcpy(self.texts[i][0..n], text[0..n]);
         self.lens[i] = n;
         self.shown_at[i] = platform.nowTicks();

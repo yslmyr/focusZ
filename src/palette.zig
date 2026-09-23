@@ -774,14 +774,16 @@ pub const Palette = struct {
             },
             w.WM_CHAR => {
                 const cp: u16 = @intCast(wparam & 0xFFFF);
-                if (cp >= 0x20 and cp != 0x7F and self.text_len + 4 < self.text_buf.len) {
+                if (cp >= 0x20 and cp != 0x7F) {
                     var b: [4]u8 = undefined;
                     // Combine surrogate pairs; invalid codepoints become U+FFFD
                     // instead of being silently dropped.
                     const s = self.char_combiner.feed(cp, &b) orelse return 0;
-                    if (s.len > 0) {
-                        @memcpy(self.text_buf[self.text_len..][0..s.len], s);
-                        self.text_len += s.len;
+                    // field.insert: whole-code-point accept-or-reject, the
+                    // same capacity guard as the overlay fields (the old
+                    // text_len+4 precheck diverged at the edge and silently
+                    // dropped).
+                    if (s.len > 0 and field.insert(&self.text_buf, &self.text_len, s)) {
                         self.select_idx = 0;
                         if (self.mode == .search) {
                             self.rerunSearch(); // live
@@ -797,7 +799,7 @@ pub const Palette = struct {
             w.WM_KEYDOWN, w.WM_SYSKEYDOWN => {
                 // P4: keys go through the event layer's palette scope table
                 // (input.collect -> mapEventToAction(.palette) -> apply).
-                // Character input (WM_CHAR) and Ctrl+V stay hand-handled; an
+                // Ctrl+V goes through field.pasteBytes; WM_CHAR routes through field.insert; an
                 // unconsumed Alt combination still reaches DefWindowProc.
                 self.input.beginFrame();
                 self.input.collect(msg, wparam, lparam);
@@ -971,7 +973,11 @@ pub const Palette = struct {
                 } else if (self.hover_idx == idx) {
                     paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
                 }
-                var num: [96]u8 = undefined;
+                // 512 = the arenaPut text cap (160) + a long basename + line
+                // digits; the old 96-byte buffer made every long hit row print
+                // NOTHING (its highlight rect was already drawn) — silently
+                // dropped results (re-review #palette label).
+                var num: [512]u8 = undefined;
                 const r = self.results[idx];
                 const label = std.fmt.bufPrint(&num, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch continue;
                 paint_mod.drawText(&self.renderer, label, pad * 2, y + ty, self.renderer.white_brush);

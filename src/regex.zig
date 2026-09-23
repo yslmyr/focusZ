@@ -88,7 +88,14 @@ pub const Regex = struct {
     }
 
     fn run(self: *Regex, pc: u32, text: []const u8, pos: usize, budget: *usize, depth: u32) ?usize {
-        if (depth > max_depth) return null;
+        if (depth > max_depth) {
+        // Pathological patterns can blow the depth budget without draining
+        // the step budget — returning null silently made the search UI
+        // report "no results" with matches on screen (re-review #13, same
+        // reporting channel as the step budget: H6c no silent misses).
+        self.last_exhausted = true;
+        return null;
+    }
         var p = pc;
         var at = pos;
         while (true) {
