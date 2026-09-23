@@ -1,5 +1,39 @@
 # focusZ (Zig + GDI+)
 
+## A6 续：overlay 死机制摘除 / main 测试移出 / paint 拆分（2026-09-24）
+
+复审遗留续整三笔（ecd0493 → 395d291），构建戳保持 d2-scc-dag。
+
+**批次D overlay 死机制摘除 + 三护栏**（ecd0493，净 -191 行）：
+1. overlay .commands/.files 列表机制整体摘除（FINDINGS #13：从不在此
+   窗口打开，palette 窗口拥有该流程）——OverlayKind 缩四值，listCount/
+   rowAt/mousePress/mouseRelease/filteredCommands/filteredFiles/commit
+   两臂/handleKey 列表臂/paint 列表绘制块全删；Overlay.select/
+   mouse_press/commit_command 字段删除；open_entry(_in_side_pane) 臂
+   空置；mouse 语义简化为外部点击关闭；
+2. **剪贴板探针**：platform.clipboardAccessible()（OpenClipboard 探测）——
+   环境性锁死显式 Skip，剪贴板可用时 roundtrip 失败即真失败（原 Skip
+   会掩盖自身剪贴板损坏，复审测试护栏项落地）；
+3. loadConfig 值型设置应用前重置 focus 默认（跨项目串味修复）；
+4. Palette.created 护栏（paste 经 undefined allocator 分配）。
+
+**批次E main 测试移出**（f2f331e）：main.zig 1398→795 行（入口/wndProc/
+帧循环单一职责）；9 个集成测试 601 行迁 test_main.zig，test_render 接线，
+119/119 不变。
+
+**批次F paint.zig 拆分**（395d291）：**1381→508 行** +
+paint/{pane 560, caret 190, chrome 312}.zig——strip 键/行装饰/折行与非
+折行正文循环/gutter/滚动条（pane）、光标几何+IME 锚定+overlay 输入
+caret（caret）、构建面板/状态栏/overlay 提示条/确认框（chrome）；sibling
+import + 裸调用限定，paint.zig 全量 re-export。与 editor 轮同一手法；
+paint 无字符字面量干扰，跨组限定由编译器驱动收敛。
+
+**剩余（下轮）**：render.zig（1543，设备链 render/d2d.zig ~450 行是
+复审点名的第一刀）与 palette.zig（952，win/draw/filter）拆分。
+
+**验证**：zig build test 82/82；zig build test-render 119/119；zig build
+exe 通过；根目录 exe 已同步。
+
 ## 复审遗留清理 + A6 首批（2026-09-24）
 
 复审报告遗留清单续整（ebfe9c6 → 97531b3，三笔），构建戳保持 d2-scc-dag。
