@@ -1,5 +1,43 @@
 # focusZ (Zig + GDI+)
 
+## 审查整改第五批⑤主体：SCC 打散成 DAG（2026-09-26 续）
+
+承接第四批的⑤首PR（3f91f89），本轮六笔（06a38ab→8268fec）把审查 A5 的
+**14 模块强连通分量完全打散——全库 44 个 Zig 文件导入图 Tarjan SCC>1
+计数归零，app.zig 成为纯汇点**（闭包 25 文件无一回指）。构建戳
+**d2-scc-dag**。验证脚本随附思路：解析全部 @import 边（含 ../ 归约）跑
+Tarjan，整改前后对照。
+
+1. **confirm.zig 下沉**（06a38ab）：dialog 纯状态（Result/Tone/Button/
+   GenericConfirmDialog/按钮表/Close|QuitDialog/ActiveDialog）零 App
+   依赖成文件；app.zig 聚合 confirm/quit_confirm 只依赖类型；dialog.zig
+   保留 App 耦合编排并全部 re-export（调用面零改动）；
+2. **invalidate 四件入状态根**（ab28e4b）：invalidate/invalidateNow/
+   invalidateScroll/invalidateScrollbar 移入 app.zig（Painter 簿记本就
+   归属状态根），paint re-export；overlay/dialog 的重绘请求改调 app_mod
+   ——paint↔overlay 单向化；
+3. **palette 三边全断**（f4c9240）：host: *anyopaque + allocator 直存
+   （九回调 *App→*anyopaque，main 十个类型化包装）、绘制原语下沉
+   paint/primitives.zig（palette 直导）、clipboardReadText 下沉 file_io
+   （审查点名的 palette 函数体内 import editor_manager 删除）；
+4. **最后四刀**（8268fec）：editor_manager→paint（invalidate 走 app）、
+   overlay→actions（Overlay.commit_command 宿主钩子，main 接
+   actions.executeCommand）、paint→search（displayPath 移 app beside
+   Search 状态）、paint→dialog（paint 读 confirm.zig 纯类型 + 本地
+   activeDialog/activeButtons）。
+
+**教训两则**：① Zig 惰性分析——测试不走的路径（paint 确认框布局、
+loadConfig、palette.create）编译错误只在 exe/test-render 构建暴露，
+改底层 API 必须 `zig build`（exe）验证；② `self.app`→`self.host` 类
+盲替换会误伤 `self.applyAction`（前缀撞车），需编译器兜底。
+
+**剩余项（如实列出）**：A6 五大文件拆分（paint/main/editor/palette/
+render 按职责分目录）——review 唯一未动的 A 类项；main.zig ~620 行
+内嵌测试移出；config→app 边（现不构成环，纯单向，优先级降）。
+
+**验证**：zig build test 82/82；zig build test-render 114/116（2 环境
+跳过，剪贴板状态反复）；zig build exe 通过；根目录 exe 已同步。
+
 ## 审查整改第四批③④⑤⑥⑦：BufferSlot 结构化 / 样板沉淀 / 清场 / 启动流程 / SCC 首PR（2026-09-26）
 
 承接同日批次①②（7a69213→2901dd3），本轮连续执行报告路线图的其余五批
