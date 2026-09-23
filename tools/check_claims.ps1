@@ -48,13 +48,13 @@ Check 'A1c complete title keeps the reachable F4/Shift-F4 hint' ($f4hint -eq 1) 
 # ---- A2: layering hard checks all zero, whitelist empty ------------------
 $layersTxt = (& (Join-Path $PSScriptRoot 'check_layers.ps1') 2>&1 | Out-String)
 Check 'A2a check_layers strict PASS' ($layersTxt -match 'RESULT: PASS') 'strict mode reports PASS'
-Check 'A2b hard-A violations = 0 files / 0 calls' ($layersTxt -match 'violations: 0 file\(s\), 0 call\(s\)') 'hard-A block reports 0/0'
+Check 'A2b hard-A violations = 0 files / 0 calls' ($layersTxt -match '(?s)\[hard-A\].*?violations: 0 file\(s\), 0 call\(s\)') 'hard-A block reports 0/0'
 Check 'A2c hard-B violations = 0 files / 0 calls' (([regex]::Matches($layersTxt, 'violations: 0 file\(s\), 0 call\(s\)')).Count -ge 2) 'hard-B block reports 0/0 too'
 Check 'A2d hard-C upward imports none' ($layersTxt -match '\[hard-C\] upward imports\s*none') 'hard-C reports none'
 $clSrc = ReadText (Join-Path $PSScriptRoot 'check_layers.ps1')
 Check 'A2e whitelist default is empty' ($clSrc -match "Whitelist = ''") 'default whitelist literal is empty'
 Check 'A2f no file reported as whitelisted' (-not ($layersTxt -match '\(whitelist\)')) 'allowed list has no (whitelist) entry'
-$allowedOk = ($layersTxt -match 'src/build\.zig=') -and ($layersTxt -match 'src/file_io\.zig=') -and ($layersTxt -match 'src/platform/windows\.zig=') -and ($layersTxt -match 'src/test_render\.zig=')
+$allowedOk = ($layersTxt -match 'src/build_system\.zig=') -and ($layersTxt -match 'src/file_io\.zig=') -and ($layersTxt -match 'src/platform/windows\.zig=') -and ($layersTxt -match 'src/test_render\.zig=')
 Check 'A2g allowed boundary set is build/file_io/platform/test_render' $allowedOk 'the four boundary files appear in the hard-A allowed list'
 
 # ---- A3: README architecture table documents the four layers -------------
@@ -65,20 +65,25 @@ Check 'A3b README has the four-layer boundary section' ($readme -match '### ' + 
 
 # ---- A4: widget layer API the README claims -----------------------------
 $wmod = ReadText (Join-Path $SrcDir 'widgets\mod.zig')
-$apiOk = ($wmod -match 'pub const ActiveWidget') -and ($wmod -match 'pub fn activeWidget') -and ($wmod -match 'pub fn dispatch') -and ($wmod -match 'pub fn update') -and ($wmod -match 'pub fn hotAt')
-Check 'A4a widgets/mod.zig exposes the P4 API' $apiOk 'ActiveWidget/activeWidget/dispatch/update/hotAt'
-Check 'A4b GenericConfirmDialog exists' ((ReadText (Join-Path $SrcDir 'widgets\dialog.zig')) -match 'pub fn GenericConfirmDialog') 'widgets/dialog.zig declares GenericConfirmDialog'
+# hotAt dropped from the required list: the legacy hot-key resolver died
+# with the legacy VK switch (192d268, A4 dispatch convergence).
+$apiOk = ($wmod -match 'pub const ActiveWidget') -and ($wmod -match 'pub fn activeWidget') -and ($wmod -match 'pub fn dispatch') -and ($wmod -match 'pub fn update')
+Check 'A4a widgets/mod.zig exposes the P4 API' $apiOk 'ActiveWidget/activeWidget/dispatch/update'
+Check 'A4b GenericConfirmDialog exists' ((ReadText (Join-Path $SrcDir 'widgets\confirm.zig')) -match 'pub fn GenericConfirmDialog') 'widgets/confirm.zig declares GenericConfirmDialog (dialog.zig re-exports)'
 
 # ---- A5: F8 / Ctrl+B default bindings (FINDINGS #2 authority) ------------
 $keymap = ReadText (Join-Path $SrcDir 'input\keymap.zig')
 Check 'A5a keymap maps F8 to go_to_next_build_error' ($keymap -match 'go_to_next_build_error') 'keymap.zig mentions go_to_next_build_error'
 Check 'A5b keymap maps Ctrl+B to toggle_build_panel' ($keymap -match 'toggle_build_panel') 'keymap.zig mentions toggle_build_panel'
 
-# ---- A6: build stamp is the registered stale one (FINDINGS #5) -----------
-# While FINDINGS #5 stays open the stamp must still be the c9 literal: a batch
-# that advances it has to close that finding in the same commit.
+# ---- A6: build stamp tracks the delivered batch (FINDINGS #5 closed) -----
+# FINDINGS #5 is CLOSED (this checker sync): the stamp advanced to
+# d2-scc-dag with the SCC-dag delivery and the finding was closed in the
+# same commit that un-red this assertion.
 $app = ReadText (Join-Path $SrcDir 'app.zig')
-Check 'A6a build stamp still the registered literal' ($app -match 'build_stamp = "c9-render-abstraction"') 'app.zig build_stamp = c9-render-abstraction (FINDINGS #5 open)'
+$findings = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
+$a6ok = ($app -match 'build_stamp = "d2-scc-dag"') -and ($findings -match '(?m)^## 5\. build stamp.*CLOSED')
+Check 'A6a build stamp current + FINDINGS #5 closed' $a6ok 'app.zig build_stamp = d2-scc-dag and FINDINGS #5 closed'
 
 # ---- A7: A6/A9 tool scripts stay parseable by Windows PowerShell 5.1 -----
 # FINDINGS #8: BOM-less non-ASCII breaks 5.1 parsing. Parse (do not run) each
@@ -122,10 +127,11 @@ Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint.zig: caretRowOf
 $cSrc = ReadText (Join-Path $SrcDir 'c.zig')
 Check 'A10c c.zig includes imm.h' ($cSrc -match '@cInclude\("imm\.h"\)') 'imm.h import present'
 $buildSrc = ReadText (Join-Path $root 'build.zig')
-# Two targets call linkSystemLibrary("imm32") directly and the render tests
-# carry it inside their library list, so count the quoted name: 3 targets.
+# The three targets share ONE sys_libs array (B7, 6b28a34): the quoted
+# name appears once in the array and every target links via the loop.
 $immLinks = CountMatches $buildSrc '"imm32"'
-Check 'A10d imm32 linked on all three targets' ($immLinks -eq 3) ('imm32 references in build.zig=' + $immLinks + ' (exe/test/test-render)')
+$sysLoop = ([regex]::Matches($buildSrc, 'for \(sys_libs\)')).Count
+Check 'A10d imm32 linked on all three targets' (($immLinks -ge 1) -and ($sysLoop -eq 3)) ('imm32 in sys_libs=' + $immLinks + ', sys_libs loops=' + $sysLoop + ' (exe/test/test-render)')
 $mainSrc = ReadText (Join-Path $SrcDir 'main.zig')
 $trigOk = ($mainSrc -match 'WM_IME_STARTCOMPOSITION') -and ($mainSrc -match 'WM_IME_COMPOSITION') -and ($mainSrc -match 'syncImePos')
 Check 'A10e WM_IME_* trigger points wired' $trigOk 'wndProc re-anchors on IME messages (no interception)'

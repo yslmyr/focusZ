@@ -83,12 +83,13 @@
 - 修复（`tools/_regctl.ps1`）：SetWindowPos 到 (0,0) + 尺寸落在屏幕内 + 固定 fixture + 收敛等待 → 同一场景
   两遍 **IDENTICAL**（7 个场景实测）。这解释了历史上"截图像素对比"为何只能当人工参考。
 
-## 5. build stamp 陈旧（登记）
+## 5. build stamp stale (CLOSED 2026-09-26)
 
-- `app.zig:21` `build_stamp = "c9-render-abstraction"`，而 README 已记录到 c15；实机标题栏显示
-  `Focused [build c9-render-abstraction]`。
-- 影响：实机验证时"跑的到底是哪一版二进制"无法从标题确认（README 里记过 stale-exe 混淆的代价）。
-- 建议：P1 顺手改为与当前批次一致，或改成编译期注入的短 hash/时间戳。
+- **已解决**：戳随交付推进（c9 → d1-review-0926-batches → d2-scc-dag），
+  每轮交付在 README 顶部节与构建戳同步记录；check_claims.ps1 A6a 改为
+  断言当前戳字面量且本条目保持关闭（同 commit 规则自此可执行）。
+- 原始发现：`build_stamp = "c9-render-abstraction"` 与 README 记录脱节，
+  实机标题栏无法回答"跑的是哪一版"。
 
 ## 6. `--bench` 不含渲染路径
 

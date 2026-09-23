@@ -2632,3 +2632,121 @@ test "hit test columns never land inside a UTF-8 sequence" {
         if (!ok) return std.testing.expectEqual(@as(usize, allowed[0]), ht.col); // print the offender
     }
 }
+
+
+test "appendSlot failure is a clean no-op (nothing added, nothing popped)" {
+    // Regression (rectification re-review #3): appendSlot carried an
+    // unconditional `errdefer slots.pop()` from the five-array era — on a
+    // failed append (NOTHING was added) it ejected the last LEGITIMATE
+    // slot, leaking its buffer/editor and pushing `active` past the end.
+    const em = @import("editor_manager.zig");
+    const alloc = std.testing.allocator;
+
+    // Case A: empty table, allocation fails immediately. The old errdefer
+    // popped an EMPTY list here (ReleaseSafe panic).
+    {
+        var app_local: App = .{};
+        app_local.allocator = std.heap.page_allocator; // slots array untouched; append must fail before any store
+        const a: *App = &app_local;
+        var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = 0 });
+        app_local.allocator = failing.allocator();
+        const b = try alloc.create(Buffer);
+        b.* = try Buffer.init(alloc, "x");
+        defer {
+            b.deinit();
+            alloc.destroy(b);
+        }
+        const e = try alloc.create(Editor);
+        e.* = Editor.init(alloc, b);
+        defer {
+            e.deinit();
+            alloc.destroy(e);
+        }
+        try std.testing.expectError(error.OutOfMemory, em.appendSlot(a, b, e, null, .{}));
+        try std.testing.expectEqual(@as(usize, 0), a.workspace.slots.items.len);
+    }
+
+    // Case B: two healthy slots; the append's array growth fails. The old
+    // errdefer ejected slot[1] (leak + dangling `active`). The table is
+    // hand-built with capacity == len == 2 so the next append cannot grow
+    // in place (DebugAllocator size classes would otherwise let it dodge
+    // the injection entirely).
+    {
+        var app_local: App = .{};
+        const a: *App = &app_local;
+        const backing = try alloc.alloc(BufferSlot, 2);
+        const b0 = try alloc.create(Buffer);
+        b0.* = try Buffer.init(alloc, "slot\n");
+        const e0 = try alloc.create(Editor);
+        e0.* = Editor.init(alloc, b0);
+        const b1 = try alloc.create(Buffer);
+        b1.* = try Buffer.init(alloc, "slot\n");
+        const e1 = try alloc.create(Editor);
+        e1.* = Editor.init(alloc, b1);
+        backing[0] = .{ .buffer = b0, .editor = e0 };
+        backing[1] = .{ .buffer = b1, .editor = e1 };
+        a.workspace.slots = .{ .items = backing[0..2], .capacity = 2 };
+        defer {
+            for (a.workspace.slots.items) |slot| {
+                slot.editor.deinit();
+                alloc.destroy(slot.editor);
+                slot.buffer.deinit();
+                alloc.destroy(slot.buffer);
+            }
+            alloc.free(a.workspace.slots.items);
+        }
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 }); // first allocation fails
+        app_local.allocator = failing.allocator();
+        const b = try alloc.create(Buffer);
+        b.* = try Buffer.init(alloc, "x");
+        defer {
+            b.deinit();
+            alloc.destroy(b);
+        }
+        const e = try alloc.create(Editor);
+        e.* = Editor.init(alloc, b);
+        defer {
+            e.deinit();
+            alloc.destroy(e);
+        }
+        try std.testing.expectError(error.OutOfMemory, em.appendSlot(a, b, e, null, .{}));
+        try std.testing.expectEqual(@as(usize, 2), a.workspace.slots.items.len);
+        try std.testing.expectEqual(@as(usize, 5), a.workspace.slots.items[1].buffer.len); // slot[1] intact
+    }
+}
+
+test "wrap table key changes with the font metric" {
+    // Rectification re-review #16: Ctrl+Plus/Minus changed measureText but
+    // not the key, so the wrap row table stayed stale until the next edit.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    var buffer = try Buffer.init(alloc, "wrap key font dimension\n");
+    defer buffer.deinit();
+    app_local.workspace.buffer = &buffer;
+    defer app_local.workspace.buffer = undefined;
+
+    a.viewport.char_advance = 8.0;
+    const k1 = viewport.wrapTableKey(a);
+    a.viewport.char_advance = 12.0;
+    const k2 = viewport.wrapTableKey(a);
+    try std.testing.expect(k1 != k2);
+}
+
+test "overlay replace-field edit resets the list selection" {
+    // B3 follow-up (rectification re-review §四): the replace field used to
+    // keep a stale `select` while the main field reset it.
+    var app_local: App = .{};
+    app_local.allocator = std.testing.allocator;
+    const a: *App = &app_local;
+    openOverlay(a, .replace);
+    defer @import("overlay.zig").closeOverlay(a);
+    a.overlay.field = 1;
+    @memcpy(a.overlay.replace_text[0..3], "abc");
+    a.overlay.replace_len = 3;
+    a.overlay.select = 9;
+    @import("overlay.zig").overlayBackspace(a);
+    try std.testing.expectEqual(@as(usize, 2), a.overlay.replace_len);
+    try std.testing.expectEqual(@as(usize, 0), a.overlay.select);
+}

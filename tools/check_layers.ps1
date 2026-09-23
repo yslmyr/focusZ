@@ -60,10 +60,10 @@ foreach ($f in $files) {
   if (($nw + $ng) -eq 0) { continue }
   # Core boundaries: raw declarations (c.zig), the platform layer, the file-system
   # boundary (file_io.zig - plan 4.1 keeps it) and the process/pipe boundary
-  # (build.zig, focus build_system_windows.jai's counterpart).
+  # (build_system.zig, focus build_system_windows.jai's counterpart; renamed 8a84a8b).
   # P5: the render-test scaffold (offscreen DCs + pixel readback) is a boundary too.
   $isCore = ($rel -eq 'src/c.zig') -or ($rel -like 'src/platform/*') -or
-            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build.zig') -or
+            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build_system.zig') -or
             ($rel -eq 'src/test_render.zig')
   $isWhitelisted = $wl -contains $f.Name
   $isRenderBackend = ($rel -like 'src/render*')
