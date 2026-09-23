@@ -1,5 +1,29 @@
 # focusZ (Zig + GDI+)
 
+## A6 完成篇：render 与 palette 拆分（2026-09-24）
+
+复审点名的五大文件拆分**全部完成**（ec83d92 → dc7bba7，两笔），构建戳
+保持 d2-scc-dag。
+
+- **render.zig 1719→1235 行** + render/d2d.zig（486）：复审点名的
+  「render/d2d.zig 收设备链」——14 个 D2D 设备链方法（tryInitD2d/resize
+  三兄弟/attachHwnd/mapFramePixels/readbackPixelsD2d/presentSwapchain/
+  releaseDeviceChain/recoverDeviceLost/revertToGdip/endFrameDraw/
+  tryUpgradeToD2d/wpg）以普通函数迁入，结构体 decl alias 接线；
+  d2d.zig 经 render 限定引用 trace/共享常量（根侧 pub 化）；
+- **palette.zig 952→209 行** + palette/{win 417, draw 208, filter 320}
+  ——窗口生命周期与消息泵（win）、GDI+ 绘制与行几何（draw）、过滤/搜索
+  /提交（filter）；结构体级常量 pub 化；pathTail 经 filter→draw 兄弟
+  直引（根跳转会触发 Zig 递归 decl 解析问题，绕开）。
+
+**A6 总账**：editor 1658→568+5 组、paint 1381→508+3 组、main 1398→795
+（测试移出）、render 1719→1235+1 组、palette 952→209+3 组。最大文件从
+1719 行降至 ~1300（test_main 625 是纯测试；其余全部 <1300，正文模块
+除 render 1235 外均 <800）。自荐拆分线（复审 A6 表）全部落地。
+
+**验证**：zig build test 82/82；zig build test-render 119/119；zig build
+exe 通过；根目录 exe 已同步。
+
 ## A6 续：overlay 死机制摘除 / main 测试移出 / paint 拆分（2026-09-24）
 
 复审遗留续整三笔（ecd0493 → 395d291），构建戳保持 d2-scc-dag。
