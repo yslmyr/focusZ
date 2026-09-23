@@ -53,10 +53,14 @@ pub fn paletteOpenFile(a: *App, path: []const u8) void {
 }
 
 pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
-    for (langs_data.langs) |l| {
+    // iterate by POINTER into the const global: `|l|` copies each element
+    // onto the stack, and the `&l` stored below was a dangling frame
+    // pointer that tokenizeLineLang dereferenced every frame afterwards
+    // (rectification re-review #3).
+    for (&langs_data.langs) |*l| {
         if (std.mem.eql(u8, l.name, name)) {
-            highlight.active_lang = &l; // DEPRECATED global (tests)
-            a.workspace.buffer.lang = &l;
+            highlight.active_lang = l; // DEPRECATED global (tests)
+            a.workspace.buffer.lang = l;
             a.renderer.invalidateStrips(); // language changed with the same content: strips must not survive
             if (a.window.hwnd != null) paint.invalidate(a, a.window.hwnd.?);
             return;
@@ -372,7 +376,19 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .strip_trailing_whitespace => a.workspace.editor.stripTrailingWhitespace(a.workspace.buffer) catch {},
 
         // ---- editors open/close ----
-        .close_editor => editor_manager.closeBuffer(a, hwnd),
+        .close_editor => {
+            // Ctrl+W on a dirty buffer goes through the unsaved-changes
+            // confirm (focus's unsaved dialog on Ctrl+W); clean buffers
+            // close directly. The confirm machinery (openClose/answer) was
+            // complete but its only caller died with the legacy switch, so
+            // Ctrl+W silently destroyed unsaved edits (rectification
+            // re-review, P0 #1).
+            if (a.workspace.editor.dirty) {
+                @import("widgets/dialog.zig").openClose(a);
+            } else {
+                editor_manager.closeBuffer(a, hwnd);
+            }
+        },
         .close_other_editors_in_pane, .keep_editor => {
             // close every other buffer shown in the panes
             var i: usize = a.workspace.slots.items.len - 1;

@@ -149,6 +149,32 @@ fn traceViewport(a: *App, tag: []const u8) void {
     });
 }
 
+/// Create the first buffer/editor and append the first slot. Kept in an
+/// inner function so its errdefers DIE at scope exit once appendSlot has
+/// taken ownership: armed past that point, the big cleanup defer (registered
+/// later in main, runs EARLIER) frees the slot objects first and the
+/// errdefers then double-free them on any later startup failure
+/// (rectification re-review #6).
+fn setupFirstSlot(a: *App, allocator: std.mem.Allocator, initial: ?[]u8, had_crlf: bool, mtime: ?u64) !void {
+    const first_buf = try allocator.create(Buffer);
+    errdefer allocator.destroy(first_buf); // covers create→init failure
+    first_buf.* = try Buffer.init(allocator, if (initial) |s| s else sample_text);
+    errdefer first_buf.deinit();
+    a.workspace.buffer = first_buf;
+    const first_ed = try allocator.create(Editor);
+    errdefer allocator.destroy(first_ed);
+    first_ed.* = Editor.init(allocator, a.workspace.buffer);
+    errdefer first_ed.deinit();
+    a.workspace.editor = first_ed;
+    // ATOMIC first slot append (see editor_manager.appendSlot): on failure
+    // ownership stays here and the errdefers above are the single cleanup
+    // path — sound exactly because this scope ends on success.
+    _ = try editor_manager.appendSlot(a, first_buf, first_ed, null, .{
+        .had_crlf = had_crlf,
+        .mtime = mtime,
+    });
+}
+
 /// Platform window handle with no extra state (what the timer/paint helpers take).
 fn winOf(h: w.HWND) platform.Window {
     return .{ .handle = h };
@@ -604,24 +630,7 @@ pub fn main() !void {
         initial = txt[0..norm.len];
     }
 
-    const first_buf = try allocator.create(Buffer);
-    errdefer allocator.destroy(first_buf); // covers create→init failure
-    first_buf.* = try Buffer.init(allocator, if (initial) |s| s else sample_text);
-    errdefer first_buf.deinit();
-    a.workspace.buffer = first_buf;
-    const first_ed = try allocator.create(Editor);
-    errdefer allocator.destroy(first_ed);
-    first_ed.* = Editor.init(allocator, a.workspace.buffer);
-    errdefer first_ed.deinit();
-    a.workspace.editor = first_ed;
-    // ATOMIC first slot append (see editor_manager.appendSlot): the old
-    // try-chain could leave a partial lockstep state on OOM. On failure the
-    // arrays roll back and ownership stays here — the errdefers above are
-    // the single cleanup path.
-    _ = try editor_manager.appendSlot(a, first_buf, first_ed, null, .{
-        .had_crlf = first_had_crlf,
-        .mtime = loaded_mtime,
-    });
+    try setupFirstSlot(a, allocator, initial, first_had_crlf, loaded_mtime);
     if (loaded_path) |lp| {
         a.workspace.slots.items[0].path = lp;
         highlight.active_lang = langs_data.detect(lp);

@@ -98,9 +98,14 @@ fn startBuildThread(
         .timeout_ms = if (timeout_s > 0) timeout_s * 1000 else -1,
     };
 
-    // reset the panel for the new run (focus: build_clear_output + header)
+    // reset the panel for the new run (focus: build_clear_output + header).
+    // dupe FIRST, free the old name after: the old order freed before the
+    // try, leaving name dangling with name_owned=true on OOM — every later
+    // free (next build, exit cleanup) and every painted frame then touched
+    // a freed pointer (rectification re-review #8).
+    const name_duped = try alloc.dupe(u8, name);
     if (a.build.name_owned) alloc.free(a.build.name);
-    a.build.name = try alloc.dupe(u8, name);
+    a.build.name = name_duped;
     a.build.name_owned = true;
     a.build.out.clearRetainingCapacity();
     a.build.text = &.{};

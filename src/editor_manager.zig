@@ -455,7 +455,11 @@ pub fn appendSlot(
     opts: struct { had_crlf: bool = false, mtime: ?u64 = null },
 ) !usize {
     const idx = a.workspace.slots.items.len;
-    errdefer _ = a.workspace.slots.pop(); // path ownership returns to the caller
+    // NOTE: deliberately NO errdefer. The single append is atomic, so on
+    // failure nothing was added and ownership of b/e/path trivially stays
+    // with the caller. An unconditional pop here used to eject the last
+    // LEGITIMATE slot on every failure — an unreachable-slot leak with
+    // active possibly past the end (rectification re-review, regression #3).
     try a.workspace.slots.append(a.allocator, .{
         .buffer = b,
         .editor = e,

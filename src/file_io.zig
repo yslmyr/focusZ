@@ -330,9 +330,16 @@ fn utf16BytesToUtf8Alloc(allocator: Allocator, bytes: []const u8, comptime big_e
 pub fn convertToUtf8(allocator: Allocator, raw: []const u8) FileError!?[]u8 {
     if (raw.len == 0) return null;
     if (isUtf8Bom(raw)) {
-        // strip the BOM
-        const out = allocator.dupe(u8, raw[3..]) catch return error.OutOfMemory;
-        return out;
+        // strip the BOM, then VALIDATE the rest: a BOM does not make the
+        // following bytes UTF-8, and invalid bytes reaching the renderer's
+        // catch-unreachable UTF-8 walker panicked on the FIRST frame after
+        // opening such a file (rectification re-review #2). Same fallback
+        // as the ACP path: one U+FFFD per bad sequence.
+        const body = raw[3..];
+        if (std.unicode.utf8ValidateSlice(body)) {
+            return allocator.dupe(u8, body) catch error.OutOfMemory;
+        }
+        return sanitizeToUtf8(allocator, body) catch error.OutOfMemory;
     }
     if (isUtf16LeBom(raw)) {
         return utf16BytesToUtf8Alloc(allocator, raw[2..], false) catch error.OutOfMemory;
