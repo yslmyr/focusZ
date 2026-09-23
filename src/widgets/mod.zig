@@ -70,8 +70,11 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
     };
 }
 
-/// Keyboard: the focus key table (config bindings -> chord -> defaults), then
-/// the legacy fall-through switch.
+/// Keyboard: the focus key table (config bindings -> chord -> defaults).
+/// The legacy VK fall-through switch that used to sit after it is gone
+/// (architecture review 2026-09-26, A4): its live branches moved into
+/// keymap.editors_defaults as declarative rows, so an unmatched
+/// non-system key is simply not ours.
 fn keyEvent(a: *App, ev: input_mod.Event) bool {
     // A release never runs a command; it only carries the modifier state
     // change into the frame.
@@ -105,7 +108,7 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
         if (a.input.syskey) |raw| _ = platform.defaultProc(a.window.hwnd, raw.code, raw.wparam, raw.lparam);
         return false;
     }
-    return editors.handleKey(a, ev);
+    return false;
 }
 
 /// Per-frame widget maintenance, driven by the frame-pump timer: advance the

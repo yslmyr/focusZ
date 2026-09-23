@@ -655,7 +655,7 @@ pub fn moveUpVisual(a: *App, shift: bool) void {
         return; // top of document
     }
     ed.cursor = a.workspace.buffer.lineColToByte(target_line, target_col);
-    ed.anchor = ed.cursor;
+    if (!shift) ed.anchor = ed.cursor; // shift extends the selection (editor.moveUp parity)
 }
 
 pub fn moveDownVisual(a: *App, shift: bool) void {
@@ -681,7 +681,7 @@ pub fn moveDownVisual(a: *App, shift: bool) void {
         return; // bottom of document
     }
     ed.cursor = a.workspace.buffer.lineColToByte(target_line, target_col);
-    ed.anchor = ed.cursor;
+    if (!shift) ed.anchor = ed.cursor; // shift extends the selection (editor.moveDown parity)
 }
 
 pub fn ensureCursorVisible(a: *App) void {

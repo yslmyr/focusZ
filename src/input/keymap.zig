@@ -258,6 +258,67 @@ pub const editors_defaults = [_]KeyMapping{
     plain(.enter, .break_line),
     plain(.tab, .focus_next_ui_element),
     plain(.delete, .delete_right_char),
+    // Plain arrows: the keymap never bound them, so they fell through to the
+    // legacy VK switch — two dispatch paths for the same key, and the
+    // wrap-aware visual Up/Down only existed on the legacy side via a
+    // different function. Route them through the action so there is one
+    // implementation (architecture review 2026-09-26, A4).
+    plain(.arrow_up, .move_up),
+    plain(.arrow_down, .move_down),
+    plain(.arrow_left, .move_left),
+    plain(.arrow_right, .move_right),
+    // ---- legacy switch migration (architecture review 2026-09-26, A4) ----
+    // These rows move every live branch of the (now deleted) legacy VK
+    // switch into the declarative table. The matcher's shape drives the
+    // spelling: plain() rows ignore Shift, every other row matches its
+    // modifier set EXACTLY — so a key the old switch served with "just
+    // ctrl" needs both its ctrl and ctrlShift spellings here to keep
+    // Ctrl+Shift+<key> behaving as it did.
+    // Ctrl+Shift spellings (the old switch's `if (ctrl)` arms):
+    ctrlShift(@as(KeyCode, @enumFromInt('C')), .copy),
+    ctrlShift(@as(KeyCode, @enumFromInt('X')), .cut),
+    ctrlShift(@as(KeyCode, @enumFromInt('V')), .paste),
+    ctrlShift(@as(KeyCode, @enumFromInt('G')), .go_to_line),
+    ctrlShift(@as(KeyCode, @enumFromInt('Y')), .redo),
+    ctrlShift(@as(KeyCode, @enumFromInt('U')), .change_case_cycle),
+    ctrlShift(.oem_6, .indent),
+    ctrlShift(.oem_4, .unindent),
+    ctrlShift(.oem_2, .toggle_comment),
+    ctrlShift(.home, .jump_to_line_start),
+    ctrlShift(.end, .jump_to_line_end),
+    ctrlShift(.backspace, .delete_to_start_of_line),
+    ctrlShift(.delete, .delete_to_end_of_line),
+    ctrlShift(.arrow_left, .move_left),
+    ctrlShift(.arrow_right, .move_right),
+    ctrlShift(.page_up, .go_to_previous_buffer),
+    ctrlShift(.page_down, .go_to_next_buffer),
+    // Ctrl spellings for keys the table had not covered (the old switch's
+    // un-modifier-checked arms served these as their plain behavior):
+    ctrl(.arrow_up, .move_up),
+    ctrl(.arrow_down, .move_down),
+    ctrl(.arrow_left, .move_left),
+    ctrl(.arrow_right, .move_right),
+    ctrl(.f3, .find_next_match),
+    ctrl(.f4, .go_to_next_build_error),
+    ctrl(.f5, .build_default),
+    // Ctrl+Shift+Up/Down adds a cursor (same actions as the Alt+Shift rows).
+    ctrlShift(.arrow_up, .create_cursor_above),
+    ctrlShift(.arrow_down, .create_cursor_below),
+    // Shift+F4 precedes plain F4 (plain rows ignore Shift), like the F8 pair.
+    .{ .combo = .{ .key = .f4, .shift = true }, .action = .go_to_previous_build_error },
+    plain(.f4, .go_to_next_build_error),
+    plain(.f5, .build_default),
+    plain(.f3, .find_next_match),
+    plain(.home, .jump_to_line_start),
+    plain(.end, .jump_to_line_end),
+    plain(.backspace, .delete_left_char),
+    plain(.escape, .escape),
+    // Paging through the action (visual rows + scroll tween): the legacy
+    // VK_PRIOR/VK_NEXT switch implemented this and the keymap simply never
+    // bound the plain keys, leaving two paging semantics in the tree
+    // (architecture review 2026-09-26, A4).
+    plain(.page_up, .move_up_one_page),
+    plain(.page_down, .move_down_one_page),
 };
 
 /// Palette scope (focus's search_dialog / open_file_dialog keymaps). The
@@ -444,10 +505,12 @@ test "user config bindings win over the default table" {
     var km = Keymap{ .user = &bindings };
     const ctrl_x = press(.{ .vk = 'X' }, KeyCode.fromAscii('X'), .{ .ctrl = true });
     try t.expectEqual(commands.CommandId.duplicate_lines, km.mapEventToAction(.editors, ctrl_x).action.?);
-    // ... but only for the exact modifier set: Ctrl+Shift+X has no default
-    // binding, so it stays unbound and falls to the legacy switch
+    // ... but only for the exact modifier set: Ctrl+Shift+X is a DEFAULT
+    // row now (the legacy switch's `if (ctrl)` cut arm migrated into the
+    // table, architecture review 2026-09-26 A4), so the user's plain-Ctrl
+    // binding must not shadow the shift spelling
     const ctrl_shift_x = press(.{ .vk = 'X' }, KeyCode.fromAscii('X'), .{ .ctrl = true, .shift = true });
-    try t.expect(!km.mapEventToAction(.editors, ctrl_shift_x).consumed);
+    try t.expectEqual(commands.CommandId.cut, km.mapEventToAction(.editors, ctrl_shift_x).action.?);
     // newest binding wins between two entries for the same combo
     const two = [_]UserBinding{
         .{ .vk = 'X', .ctrl = true, .action = .duplicate_lines },

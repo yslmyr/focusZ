@@ -50,6 +50,8 @@ const cursorHistoryPush = @import("editor_manager.zig").cursorHistoryPush;
 const doCopy = @import("editor_manager.zig").doCopy;
 const doCut = @import("editor_manager.zig").doCut;
 const doPaste = @import("editor_manager.zig").doPaste;
+const findNextMatch = @import("overlay.zig").findNextMatch;
+const runBuild = @import("build_panel.zig").runBuild;
 const freeSearchCache = @import("search.zig").freeSearchCache;
 const gotoBuildError = @import("build_panel.zig").gotoBuildError;
 const runBuildIndex = @import("build_panel.zig").runBuildIndex;
@@ -266,27 +268,43 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .toggle_expand => a.workspace.editor.collapseSelection(),
 
         // ---- movement ----
-        .move_up => a.workspace.editor.moveUp(shift),
+        // Wrap mode: Up/Down move by VISUAL row (wrap segment). The old
+        // logical-line moveUp/Down skipped a whole wrapped line per
+        // keypress (architecture review 2026-09-26, A4).
+        .move_up => {
+            if (a.layout.line_wrap) viewport.moveUpVisual(a, shift) else a.workspace.editor.moveUp(shift);
+        },
         .move_up_fast => a.workspace.editor.moveUp(shift), // fast == page in this port
         .move_up_one_page => {
-            const rows = visibleRows(
-                a,
-            );
-            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-            const target = lc.line -| rows;
-            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(target, a.workspace.editor.desired_col);
+            // focus: PageUp moves the cursor up a page while the viewport
+            // glides after it (same relative row). Wrap-aware: pages move in
+            // VISUAL rows and the target row maps back to a logical line
+            // (was logical-line math + desired_col here while the legacy
+            // switch did visual rows — the behavior depended on which path
+            // the key arrived through; architecture review 2026-09-26, A4).
+            const rows = visibleRows(a);
+            const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const nl_row = viewport.cursorAbsRow(a, lc0) -| rows;
+            const hit = viewport.rowToLineSeg(a, nl_row);
+            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
             if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
+            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
+            invalidate(a, hwnd);
         },
-        .move_down => a.workspace.editor.moveDown(shift),
+        .move_down => {
+            if (a.layout.line_wrap) viewport.moveDownVisual(a, shift) else a.workspace.editor.moveDown(shift);
+        },
         .move_down_fast => a.workspace.editor.moveDown(shift),
         .move_down_one_page => {
-            const rows = visibleRows(
-                a,
-            );
-            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-            const target = @min(lc.line + rows, a.workspace.buffer.lineCount() -| 1);
-            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(target, a.workspace.editor.desired_col);
+            // Visual-row paging, mirroring .move_up_one_page (A4).
+            const rows = visibleRows(a);
+            const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const nl_row = @min(viewport.cursorAbsRow(a, lc0) + rows, viewport.totalVisualRows(a) - 1);
+            const hit = viewport.rowToLineSeg(a, nl_row);
+            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
             if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
+            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
+            invalidate(a, hwnd);
         },
         .move_left => a.workspace.editor.moveLeft(shift),
         .move_left_by_character_type, .move_left_by_character_type_fast, .move_left_through_word_throttled, .move_left_through_word => {
@@ -476,6 +494,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .go_to_next_build_error, .go_to_next_build_error_in_side_pane => gotoBuildError(a, hwnd, true),
         .go_to_previous_build_error, .go_to_previous_build_error_in_side_pane => gotoBuildError(a, hwnd, false),
+        // F3/F5 used to live only in the legacy VK switch (architecture
+        // review 2026-09-26, A4).
+        .find_next_match => findNextMatch(a),
+        .build_default => runBuild(a, hwnd),
         .focus_next_ui_element => activatePane(a, (a.layout.active_pane + 1) % paneCount(
             a,
         )),
