@@ -17,14 +17,19 @@ const palette = @import("palette.zig");
 const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
+const theme_manager = @import("theme_manager.zig");
 const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
+const editor_manager = @import("editor_manager.zig");
+const paint = @import("paint.zig");
+const search = @import("search.zig");
+const build_panel = @import("build_panel.zig");
+const overlay = @import("overlay.zig");
 const app_mod = @import("app.zig");
-
 const App = app_mod.App;
 const cursor_history = app_mod.cursor_history;
 const closed_max = app_mod.closed_max;
-const w = @import("c.zig").w;
+
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
@@ -36,49 +41,6 @@ const VK_OEM_COMMA: u32 = 0xBC;
 const VK_OEM_4: u32 = 0xDB; // [
 const VK_OEM_6: u32 = 0xDD; // ]
 
-const activateBuffer = @import("editor_manager.zig").activateBuffer;
-const activatePane = @import("editor_manager.zig").activatePane;
-const afterEdit = @import("editor_manager.zig").afterEdit;
-const clampScroll = @import("viewport.zig").clampScroll;
-const clipboardCopy = @import("editor_manager.zig").clipboardCopy;
-const copyRangeToClipboard = @import("editor_manager.zig").copyRangeToClipboard;
-const closeActivePane = @import("editor_manager.zig").closeActivePane;
-const closeBuffer = @import("editor_manager.zig").closeBuffer;
-const closeOverlay = @import("overlay.zig").closeOverlay;
-const configFilePath = @import("theme_manager.zig").configFilePath;
-const convertIndentation = @import("editor_manager.zig").convertIndentation;
-const cursorHistoryPush = @import("editor_manager.zig").cursorHistoryPush;
-const doCopy = @import("editor_manager.zig").doCopy;
-const doCut = @import("editor_manager.zig").doCut;
-const doPaste = @import("editor_manager.zig").doPaste;
-const findNextMatch = @import("overlay.zig").findNextMatch;
-const runBuild = @import("build_panel.zig").runBuild;
-const freeSearchCache = @import("search.zig").freeSearchCache;
-const gotoBuildError = @import("build_panel.zig").gotoBuildError;
-const runBuildIndex = @import("build_panel.zig").runBuildIndex;
-const killRunningBuild = @import("build_panel.zig").killRunningBuild;
-const invalidate = @import("paint.zig").invalidate;
-const isWordChar = @import("search.zig").isWordChar;
-const newUntitledBuffer = @import("editor_manager.zig").newUntitledBuffer;
-const openBufferList = @import("editor_manager.zig").openBufferList;
-const openFile = @import("editor_manager.zig").openFile;
-const openOverlay = @import("overlay.zig").openOverlay;
-const openProjectPalette = @import("search.zig").openProjectPalette;
-const openSearchPalette = @import("search.zig").openSearchPalette;
-const overlayCommit = @import("overlay.zig").overlayCommit;
-const paneCount = @import("viewport.zig").paneCount;
-const promptSaveAs = @import("editor_manager.zig").promptSaveAs;
-const rebuildRendererResources = @import("theme_manager.zig").rebuildRendererResources;
-const refreshFileList = @import("search.zig").refreshFileList;
-const refreshThemeList = @import("theme_manager.zig").refreshThemeList;
-const saveFile = @import("editor_manager.zig").saveFile;
-const saveFileNotify = @import("editor_manager.zig").saveFileNotify;
-const notifySaveFailure = @import("editor_manager.zig").notifySaveFailure;
-const scrollToLineTarget = @import("viewport.zig").scrollToLineTarget;
-const splitPane = @import("editor_manager.zig").splitPane;
-const stripCrlf = @import("editor_manager.zig").stripCrlf;
-const updateTitle = @import("editor_manager.zig").updateTitle;
-const visibleRows = @import("viewport.zig").visibleRows;
 
 /// Palette callbacks: the palette passes its App pointer to every host
 /// callback, so these are plain functions again (no context plumbing).
@@ -87,8 +49,8 @@ pub fn paletteCommand(a: *App, cmd: commands.Command) void {
 }
 
 pub fn paletteOpenFile(a: *App, path: []const u8) void {
-    openFile(a, path) catch {};
-    afterEdit(a, a.window.hwnd);
+    editor_manager.openFile(a, path) catch {};
+    editor_manager.afterEdit(a, a.window.hwnd);
 }
 
 pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
@@ -97,14 +59,14 @@ pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
             highlight.active_lang = &l; // DEPRECATED global (tests)
             a.workspace.buffer.lang = &l;
             a.renderer.invalidateStrips(); // language changed with the same content: strips must not survive
-            if (a.window.hwnd != null) invalidate(a, a.window.hwnd.?);
+            if (a.window.hwnd != null) paint.invalidate(a, a.window.hwnd.?);
             return;
         }
     }
 }
 
 pub fn openPaletteFiles(a: *App) void {
-    refreshFileList(
+    search.refreshFileList(
         a,
     ) catch {};
     a.palette.file_list = a.search.file_list;
@@ -139,7 +101,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .open_another_editor_instance => {
             platform.spawnSelf();
         },
-        .open_project, .switch_to_project => openProjectPalette(
+        .open_project, .switch_to_project => search.openProjectPalette(
             a,
         ),
         .close_project => {
@@ -149,13 +111,13 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
         .reload_workspace => {
-            refreshFileList(
+            search.refreshFileList(
                 a,
             ) catch {};
-            freeSearchCache(a);
+            search.freeSearchCache(a);
         },
         .choose_theme => {
-            refreshThemeList(
+            theme_manager.refreshThemeList(
                 a,
             );
             a.palette.theme_list = a.themes.list;
@@ -164,7 +126,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .edit_current_theme => {
             // Open every available theme (focus opens the ACTIVE one; we have
             // no persistent theme setting yet, so offer the first found).
-            if (a.themes.list.len > 0) openFile(a, a.themes.list[0]) catch {};
+            if (a.themes.list.len > 0) editor_manager.openFile(a, a.themes.list[0]) catch {};
         },
         .choose_language => a.palette.open(.languages),
         .open_projects_directory, .open_global_config, .open_project_config, .show_default_config => {
@@ -174,11 +136,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 .open_project_config => "focus-config",
                 else => "..\\config\\default.focus-config",
             };
-            if (configFilePath(a.allocator, rel)) |path| {
+            if (theme_manager.configFilePath(a.allocator, rel)) |path| {
                 defer a.allocator.free(path);
-                openFile(a, path) catch {
+                editor_manager.openFile(a, path) catch {
                     // project config may live in the CWD
-                    openFile(a, rel) catch {};
+                    editor_manager.openFile(a, rel) catch {};
                 };
             }
         },
@@ -197,23 +159,23 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .toggle_status_bar => {
             a.window.show_status_bar = !a.window.show_status_bar;
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
         .toggle_build_panel => {
             a.build.visible = !a.build.visible;
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
         .toggle_build_panel_focus => {
             a.build.visible = true;
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
-        .build_kill_running_command => killRunningBuild(a, hwnd),
+        .build_kill_running_command => build_panel.killRunningBuild(a, hwnd),
         .build_clear_output => {
             a.build.out.clearRetainingCapacity();
             a.build.text = &.{};
@@ -222,19 +184,19 @@ pub fn execute(a: *App, action: commands.CommandId) void {
 
         // ---- palettes / dialogs ----
         .show_commands => a.palette.open(.commands),
-        .search_in_buffer, .search_in_buffer_dropdown_mode => openOverlay(a, .find),
-        .replace_in_buffer => openOverlay(a, .replace),
-        .search_in_project => openSearchPalette(
+        .search_in_buffer, .search_in_buffer_dropdown_mode => overlay.openOverlay(a, .find),
+        .replace_in_buffer => overlay.openOverlay(a, .replace),
+        .search_in_project => search.openSearchPalette(
             a,
         ),
-        .go_to_line => openOverlay(a, .go_to_line),
+        .go_to_line => overlay.openOverlay(a, .go_to_line),
         .open_file_by_name => openPaletteFiles(
             a,
         ),
         .navigate_to_file, .navigate_to_file_from_root => openPaletteFiles(
             a,
         ),
-        .switch_between_open_files => openBufferList(
+        .switch_between_open_files => editor_manager.openBufferList(
             a,
         ),
 
@@ -247,11 +209,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // shared afterEdit below: its ensureCursorVisible would snap the
             // viewport to fully reveal the caret line, jumping the view on a
             // mere copy when the last line sits half-visible.
-            _ = copyRangeToClipboard(a);
+            _ = editor_manager.copyRangeToClipboard(a);
             return;
         },
-        .cut => doCut(a, hwnd),
-        .paste => doPaste(a, hwnd),
+        .cut => editor_manager.doCut(a, hwnd),
+        .paste => editor_manager.doPaste(a, hwnd),
         .undo => a.workspace.editor.undo() catch {},
         .redo => a.workspace.editor.redo() catch {},
         .select_word => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
@@ -274,14 +236,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // (was logical-line math + desired_col here while the legacy
             // switch did visual rows — the behavior depended on which path
             // the key arrived through; architecture review 2026-09-26, A4).
-            const rows = visibleRows(a);
+            const rows = viewport.visibleRows(a);
             const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
             const nl_row = viewport.cursorAbsRow(a, lc0) -| rows;
             const hit = viewport.rowToLineSeg(a, nl_row);
             a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
             if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
-            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
-            invalidate(a, hwnd);
+            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
+            paint.invalidate(a, hwnd);
         },
         .move_down => {
             if (a.layout.line_wrap) viewport.moveDownVisual(a, shift) else a.workspace.editor.moveDown(shift);
@@ -289,14 +251,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .move_down_fast => a.workspace.editor.moveDown(shift),
         .move_down_one_page => {
             // Visual-row paging, mirroring .move_up_one_page (A4).
-            const rows = visibleRows(a);
+            const rows = viewport.visibleRows(a);
             const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
             const nl_row = @min(viewport.cursorAbsRow(a, lc0) + rows, viewport.totalVisualRows(a) - 1);
             const hit = viewport.rowToLineSeg(a, nl_row);
             a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
             if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
-            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
-            invalidate(a, hwnd);
+            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
+            paint.invalidate(a, hwnd);
         },
         .move_left => a.workspace.editor.moveLeft(shift),
         .move_left_by_character_type, .move_left_by_character_type_fast, .move_left_through_word_throttled, .move_left_through_word => {
@@ -308,12 +270,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // skip whitespace back, then non-word back
             while (pos > 0) {
                 const p2 = a.workspace.buffer.prevChar(pos);
-                if (!isWordChar(a.workspace.buffer.atByte(p2))) break;
+                if (!search.isWordChar(a.workspace.buffer.atByte(p2))) break;
                 pos = p2;
             }
             while (pos > 0) {
                 const p2 = a.workspace.buffer.prevChar(pos);
-                if (isWordChar(a.workspace.buffer.atByte(p2))) break;
+                if (search.isWordChar(a.workspace.buffer.atByte(p2))) break;
                 pos = p2;
             }
             a.workspace.editor.cursor = pos;
@@ -322,8 +284,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .move_right => a.workspace.editor.moveRight(shift),
         .move_right_by_character_type, .move_right_by_character_type_fast, .move_right_through_word_throttled, .move_right_through_word => {
             var pos = a.workspace.editor.cursor;
-            while (pos < a.workspace.buffer.len and !isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
-            while (pos < a.workspace.buffer.len and isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
+            while (pos < a.workspace.buffer.len and !search.isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
+            while (pos < a.workspace.buffer.len and search.isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
             a.workspace.editor.cursor = pos;
             if (!shift) a.workspace.editor.anchor = pos;
         },
@@ -338,7 +300,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (!shift) a.workspace.editor.anchor = a.workspace.buffer.len;
         },
         .jump_to_matching_bracket => {
-            cursorHistoryPush(a, a.workspace.editor.cursor);
+            editor_manager.cursorHistoryPush(a, a.workspace.editor.cursor);
             a.workspace.editor.jumpToMatchingBracket(a.workspace.buffer);
         },
         .move_up_to_empty_line => a.workspace.editor.moveToEmptyLine(a.workspace.buffer, true, shift),
@@ -371,39 +333,39 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .cut_to_start_of_line => {
             var buf: [64 * 1024]u8 = undefined;
             const text = a.workspace.editor.cutToLineStart(a.workspace.buffer, &buf) catch return;
-            clipboardCopy(a, text);
+            editor_manager.clipboardCopy(a, text);
         },
         .cut_to_end_of_line => {
             var buf: [64 * 1024]u8 = undefined;
             const text = a.workspace.editor.cutToLineEnd(a.workspace.buffer, &buf) catch return;
-            clipboardCopy(a, text);
+            editor_manager.clipboardCopy(a, text);
         },
 
         // ---- font ----
         .increase_font_size => {
             a.window.font_size_pt = @min(a.window.font_size_pt + 1.0, 40.0);
-            rebuildRendererResources(
+            theme_manager.rebuildRendererResources(
                 a,
             );
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
         .decrease_font_size => {
             a.window.font_size_pt = @max(a.window.font_size_pt - 1.0, 8.0);
-            rebuildRendererResources(
+            theme_manager.rebuildRendererResources(
                 a,
             );
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
         .reset_font_size_to_default => {
             a.window.font_size_pt = 14.0;
-            rebuildRendererResources(
+            theme_manager.rebuildRendererResources(
                 a,
             );
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
@@ -411,34 +373,34 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .strip_trailing_whitespace => a.workspace.editor.stripTrailingWhitespace(a.workspace.buffer) catch {},
 
         // ---- editors open/close ----
-        .close_editor => closeBuffer(a, hwnd),
+        .close_editor => editor_manager.closeBuffer(a, hwnd),
         .close_other_editors_in_pane, .keep_editor => {
             // close every other buffer shown in the panes
             var i: usize = a.workspace.slots.items.len - 1;
             while (i > 0) : (i -= 1) {
                 if (i != a.workspace.active) {
                     a.workspace.active = i;
-                    closeBuffer(a, hwnd);
+                    editor_manager.closeBuffer(a, hwnd);
                 }
             }
             if (a.workspace.active != 0) {
                 a.workspace.active = 0;
-                activateBuffer(a, 0);
+                editor_manager.activateBuffer(a, 0);
             }
         },
         .close_all_editors => {
             while (a.workspace.slots.items.len > 1) {
                 a.workspace.active = 1;
-                closeBuffer(a, hwnd);
+                editor_manager.closeBuffer(a, hwnd);
             }
             a.workspace.active = 0;
-            closeBuffer(a, hwnd); // drops to a fresh untitled buffer
+            editor_manager.closeBuffer(a, hwnd); // drops to a fresh untitled buffer
         },
         .reopen_closed_editor => {
             if (a.workspace.closed_len == 0) return;
             const idx = (a.workspace.closed_next + closed_max - 1) % closed_max;
             const path = a.workspace.closed_paths[idx];
-            const opened = openFile(a, path);
+            const opened = editor_manager.openFile(a, path);
             if (opened) {
                 // openFile dupes the path; the history slot's copy ends here.
                 a.allocator.free(path);
@@ -450,69 +412,69 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
 
         // ---- panes ----
-        .close_pane => closeActivePane(
+        .close_pane => editor_manager.closeActivePane(
             a,
         ),
         .close_left_pane => if (a.layout.panes.items.len > 1 and !a.layout.two_vertical) {
             _ = a.layout.panes.orderedRemove(0);
-            activatePane(a, 0);
+            editor_manager.activatePane(a, 0);
         },
         .close_right_pane => if (a.layout.panes.items.len > 1 and !a.layout.two_vertical) {
             _ = a.layout.panes.orderedRemove(1);
-            activatePane(a, 0);
+            editor_manager.activatePane(a, 0);
         },
         .close_top_pane => if (a.layout.panes.items.len > 1 and a.layout.two_vertical) {
             _ = a.layout.panes.orderedRemove(0);
-            activatePane(a, 0);
+            editor_manager.activatePane(a, 0);
         },
         .close_bottom_pane => if (a.layout.panes.items.len > 1 and a.layout.two_vertical) {
             _ = a.layout.panes.orderedRemove(1);
-            activatePane(a, 0);
+            editor_manager.activatePane(a, 0);
         },
         .close_other_panes => {
             while (a.layout.panes.items.len > 1) {
                 _ = a.layout.panes.orderedRemove(a.layout.panes.items.len - 1);
             }
-            activatePane(a, 0);
+            editor_manager.activatePane(a, 0);
         },
         .close_dialog, .escape => {
             if (a.overlay.kind != .none) {
-                closeOverlay(
+                overlay.closeOverlay(
                     a,
                 );
             } else {
                 a.workspace.editor.clearExtraCursors();
             }
         },
-        .go_to_next_build_error, .go_to_next_build_error_in_side_pane => gotoBuildError(a, hwnd, true),
-        .go_to_previous_build_error, .go_to_previous_build_error_in_side_pane => gotoBuildError(a, hwnd, false),
+        .go_to_next_build_error, .go_to_next_build_error_in_side_pane => build_panel.gotoBuildError(a, hwnd, true),
+        .go_to_previous_build_error, .go_to_previous_build_error_in_side_pane => build_panel.gotoBuildError(a, hwnd, false),
         // F3/F5 used to live only in the legacy VK switch (architecture
         // review 2026-09-26, A4).
-        .find_next_match => findNextMatch(a),
-        .build_default => runBuild(a, hwnd),
-        .focus_next_ui_element => activatePane(a, (a.layout.active_pane + 1) % paneCount(
+        .find_next_match => overlay.findNextMatch(a),
+        .build_default => build_panel.runBuild(a, hwnd),
+        .focus_next_ui_element => editor_manager.activatePane(a, (a.layout.active_pane + 1) % viewport.paneCount(
             a,
         )),
-        .focus_previous_ui_element => activatePane(a, (a.layout.active_pane + paneCount(
+        .focus_previous_ui_element => editor_manager.activatePane(a, (a.layout.active_pane + viewport.paneCount(
             a,
-        ) - 1) % paneCount(
+        ) - 1) % viewport.paneCount(
             a,
         )),
         .open_entry => {
-            if (a.overlay.kind == .files) overlayCommit(a, hwnd);
+            if (a.overlay.kind == .files) overlay.overlayCommit(a, hwnd);
         },
         .open_entry_in_side_pane => {
             if (a.overlay.kind == .files) {
-                splitPane(a, false);
-                overlayCommit(a, hwnd);
+                editor_manager.splitPane(a, false);
+                overlay.overlayCommit(a, hwnd);
             }
         },
-        .switch_to_left_pane, .switch_to_top_pane => activatePane(a, 0),
-        .switch_to_right_pane, .switch_to_bottom_pane, .switch_to_side_pane => activatePane(a, @min(1, a.layout.panes.items.len - 1)),
-        .switch_to_pane_1 => activatePane(a, 0),
-        .switch_to_pane_2 => activatePane(a, @min(1, a.layout.panes.items.len - 1)),
-        .switch_to_pane_3 => activatePane(a, @min(2, a.layout.panes.items.len - 1)),
-        .switch_to_pane_4 => activatePane(a, @min(3, a.layout.panes.items.len - 1)),
+        .switch_to_left_pane, .switch_to_top_pane => editor_manager.activatePane(a, 0),
+        .switch_to_right_pane, .switch_to_bottom_pane, .switch_to_side_pane => editor_manager.activatePane(a, @min(1, a.layout.panes.items.len - 1)),
+        .switch_to_pane_1 => editor_manager.activatePane(a, 0),
+        .switch_to_pane_2 => editor_manager.activatePane(a, @min(1, a.layout.panes.items.len - 1)),
+        .switch_to_pane_3 => editor_manager.activatePane(a, @min(2, a.layout.panes.items.len - 1)),
+        .switch_to_pane_4 => editor_manager.activatePane(a, @min(3, a.layout.panes.items.len - 1)),
 
         // ---- multi-cursor / selection ----
         .select_word_or_create_another_cursor => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
@@ -573,16 +535,16 @@ pub fn execute(a: *App, action: commands.CommandId) void {
 
         // ---- viewport ----
         .scroll_viewport_up, .scroll_viewport_up_fast => {
-            const rows = visibleRows(
+            const rows = viewport.visibleRows(
                 a,
             );
-            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| (if (action == .scroll_viewport_up_fast) rows else 1));
+            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| (if (action == .scroll_viewport_up_fast) rows else 1));
         },
         .scroll_viewport_down, .scroll_viewport_down_fast => {
-            const rows = visibleRows(
+            const rows = viewport.visibleRows(
                 a,
             );
-            scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + (if (action == .scroll_viewport_down_fast) rows else 1));
+            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + (if (action == .scroll_viewport_down_fast) rows else 1));
         },
         .scroll_viewport_left => {
             a.workspace.editor.viewport.scroll_x = @max(a.workspace.editor.viewport.scroll_x - 40.0 * a.renderer.dpi_scale, 0);
@@ -590,14 +552,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .scroll_viewport_right => a.workspace.editor.viewport.scroll_x += 40.0 * a.renderer.dpi_scale,
         .center_viewport_on_cursor => {
             const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-            const rows = visibleRows(
+            const rows = viewport.visibleRows(
                 a,
             );
-            scrollToLineTarget(a, @intFromFloat(@as(f32, @floatFromInt(lc.line)) - @as(f32, @floatFromInt(rows)) / 2.0));
+            viewport.scrollToLineTarget(a, @intFromFloat(@as(f32, @floatFromInt(lc.line)) - @as(f32, @floatFromInt(rows)) / 2.0));
         },
         .move_cursor_to_viewport_center => {
             const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
-            const rows = visibleRows(
+            const rows = viewport.visibleRows(
                 a,
             );
             const target_line = a.workspace.editor.viewport.scroll_line + rows / 2;
@@ -610,11 +572,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .new_line_below_without_breaking => a.workspace.editor.newLineBelow(a.workspace.buffer) catch {},
         .new_line_above_without_breaking => a.workspace.editor.newLineAbove(a.workspace.buffer) catch {},
         .create_new_file, .create_new_file_in_side_pane => {
-            if (action == .create_new_file_in_side_pane) splitPane(a, false);
+            if (action == .create_new_file_in_side_pane) editor_manager.splitPane(a, false);
             // focus create_new_file makes an empty UNTITLED buffer. Passing ""
             // to openFile asked CreateFileW to open the empty path, which
             // always fails, so the command silently did nothing.
-            newUntitledBuffer(a) catch {};
+            editor_manager.newUntitledBuffer(a) catch {};
         },
         .cursor_go_back => {
             if (a.workspace.cursor_hist_pos > 1) {
@@ -632,12 +594,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a.workspace.editor.anchor = a.workspace.editor.cursor;
             }
         },
-        .go_to_previous_buffer => activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
-        .go_to_next_buffer => activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len),
+        .go_to_previous_buffer => editor_manager.activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
+        .go_to_next_buffer => editor_manager.activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len),
         .toggle_line_wrap => {
             a.layout.line_wrap = !a.layout.line_wrap;
             a.painter.strip_salt +%= 0x9E3779B97F4A7C15;
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
         },
@@ -649,21 +611,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const info = std.fmt.bufPrint(&buf, "{s}:{d}:{d}", .{
                 a.workspace.slots.items[a.workspace.active].path orelse "untitled", lc.line + 1, lc.col + 1,
             }) catch return;
-            clipboardCopy(a, info);
+            editor_manager.clipboardCopy(a, info);
         },
         .copy_current_file_path => {
-            if (a.workspace.slots.items[a.workspace.active].path) |path| clipboardCopy(a, path);
+            if (a.workspace.slots.items[a.workspace.active].path) |path| editor_manager.clipboardCopy(a, path);
         },
         .indentation_use_defaults_for_buffer => {},
-        .indentation_convert_to_tabs_for_buffer => convertIndentation(a, true),
-        .indentation_convert_to_spaces_for_buffer => convertIndentation(a, false),
+        .indentation_convert_to_tabs_for_buffer => editor_manager.convertIndentation(a, true),
+        .indentation_convert_to_spaces_for_buffer => editor_manager.convertIndentation(a, false),
         .reload_from_disk => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
             _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             const content = file_io.loadFile(a.allocator, @ptrCast(&wbuf)) catch return;
             defer a.allocator.free(content);
-            const norm = stripCrlf(content);
+            const norm = editor_manager.stripCrlf(content);
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
         },
@@ -675,17 +637,17 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = false;
             a.workspace.editor.dirty = true;
         },
-        .save => saveFileNotify(
+        .save => editor_manager.saveFileNotify(
             a,
         ),
         .save_as => {
-            const picked = promptSaveAs(
+            const picked = editor_manager.promptSaveAs(
                 a,
             ) orelse return;
             if (a.workspace.slots.items[a.workspace.active].path) |old| a.allocator.free(old);
             a.workspace.slots.items[a.workspace.active].path = picked;
-            updateTitle(a, hwnd);
-            saveFileNotify(
+            editor_manager.updateTitle(a, hwnd);
+            editor_manager.saveFileNotify(
                 a,
             );
         },
@@ -698,14 +660,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const saved = a.workspace.active;
             while (i < a.workspace.slots.items.len) : (i += 1) {
                 if (a.workspace.slots.items[i].path != null and a.workspace.slots.items[i].editor.dirty) {
-                    activateBuffer(a, i);
-                    saveFileNotify(
+                    editor_manager.activateBuffer(a, i);
+                    editor_manager.saveFileNotify(
                         a,
                     );
                 }
             }
-            if (a.workspace.active != saved) activateBuffer(a, saved);
-            updateTitle(a, hwnd);
+            if (a.workspace.active != saved) editor_manager.activateBuffer(a, saved);
+            editor_manager.updateTitle(a, hwnd);
         },
         .open_file_directory => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
@@ -716,7 +678,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .move_current_file => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
-            const picked = promptSaveAs(
+            const picked = editor_manager.promptSaveAs(
                 a,
             ) orelse return;
             defer a.allocator.free(picked);
@@ -726,10 +688,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const saved_active = a.workspace.active;
             const saved_path = a.workspace.slots.items[a.workspace.active].path;
             a.workspace.slots.items[a.workspace.active].path = picked;
-            saveFile(
+            editor_manager.saveFile(
                 a,
             ) catch |e| {
-                notifySaveFailure(
+                editor_manager.notifySaveFailure(
                     a,
                     e,
                 );
@@ -739,7 +701,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             };
             _ = platform.deleteFile(@ptrCast(&wbuf));
             a.workspace.slots.items[a.workspace.active].path = a.allocator.dupe(u8, picked) catch saved_path;
-            updateTitle(a, hwnd);
+            editor_manager.updateTitle(a, hwnd);
         },
         .delete_current_file => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
@@ -747,22 +709,22 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             _ = platform.deleteFile(@ptrCast(&wbuf));
             a.workspace.slots.items[a.workspace.active].path = null;
-            updateTitle(a, hwnd);
+            editor_manager.updateTitle(a, hwnd);
         },
 
         // ---- splits ----
-        .split_left, .split_right => splitPane(a, false),
-        .split_top, .split_bottom => splitPane(a, true),
+        .split_left, .split_right => editor_manager.splitPane(a, false),
+        .split_top, .split_bottom => editor_manager.splitPane(a, true),
         .duplicate_editor, .duplicate_editor_left, .duplicate_editor_right, .duplicate_editor_top, .duplicate_editor_bottom => {
-            splitPane(a, action == .duplicate_editor_top or action == .duplicate_editor_bottom);
+            editor_manager.splitPane(a, action == .duplicate_editor_top or action == .duplicate_editor_bottom);
             a.layout.panes.items[a.layout.panes.items.len - 1].editor_idx = a.workspace.active;
-            activatePane(a, a.layout.panes.items.len - 1);
+            editor_manager.activatePane(a, a.layout.panes.items.len - 1);
         },
         .move_editor_left, .move_editor_right, .move_editor_top, .move_editor_bottom => {
             if (a.layout.panes.items.len < 2) return;
             const other: usize = if (a.layout.active_pane == 0) 1 else 0;
             a.layout.panes.items[other].editor_idx = a.workspace.active;
-            activatePane(a, other);
+            editor_manager.activatePane(a, other);
         },
         .rotate_panes_clockwise, .rotate_panes_counterclockwise => {
             if (a.layout.panes.items.len < 2) return;
@@ -799,5 +761,5 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
     }
-    afterEdit(a, hwnd);
+    editor_manager.afterEdit(a, hwnd);
 }

@@ -4,8 +4,6 @@ const std = @import("std");
 
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
-const Buffer = @import("buffer.zig").Buffer;
-const Editor = @import("editor.zig").Editor;
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
@@ -16,93 +14,30 @@ const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
 
-const w = @import("c.zig").w;
 
 const app_mod = @import("app.zig");
-const config = @import("config.zig");
-const App = app_mod.App;
-const Pane = app_mod.Pane;
+const build_panel = @import("build_panel.zig");
+const Buffer = @import("buffer.zig").Buffer;
+const Editor = @import("editor.zig").Editor;
+const editor_manager = @import("editor_manager.zig");
+const search = @import("search.zig");
 
-const activateBuffer = @import("editor_manager.zig").activateBuffer;
-const afterEdit = @import("editor_manager.zig").afterEdit;
-const appendSlot = @import("editor_manager.zig").appendSlot;
-const removeSlot = @import("editor_manager.zig").removeSlot;
-const applyDwmCaptionColor = @import("theme_manager.zig").applyDwmCaptionColor;
-const cancelThemePreview = @import("theme_manager.zig").cancelThemePreview;
-const checkDiskModification = @import("editor_manager.zig").checkDiskModification;
-const cleanupGlobals = @import("editor_manager.zig").cleanupGlobals;
-const closeBuffer = @import("editor_manager.zig").closeBuffer;
-const commitThemeFile = @import("theme_manager.zig").commitThemeFile;
-const destroyBackBuffer = @import("paint.zig").destroyBackBuffer;
-const fileMtime = @import("editor_manager.zig").fileMtime;
-const finishAsyncLoad = @import("editor_manager.zig").finishAsyncLoad;
-const joinAsyncLoad = @import("editor_manager.zig").joinAsyncLoad;
+const theme_manager = @import("theme_manager.zig");
+
+const paint = @import("paint.zig");
+const App = app_mod.App;
+const w = @import("c.zig").w;
+const config = @import("config.zig");
+
 const actions = @import("actions.zig");
 const widgets = @import("widgets/mod.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
-const freeSearchCache = @import("search.zig").freeSearchCache;
-const invalidate = @import("paint.zig").invalidate;
-const loadSavedTheme = @import("theme_manager.zig").loadSavedTheme;
-const loadSession = @import("editor_manager.zig").loadSession;
-const onProjectPick = @import("search.zig").onProjectPick;
-const onSearchPick = @import("search.zig").onSearchPick;
-const openFile = @import("editor_manager.zig").openFile;
-const openOverlay = @import("overlay.zig").openOverlay;
-const paint = @import("paint.zig").paint;
-const syncImePos = @import("paint.zig").syncImePos;
-const syncImeFont = @import("paint.zig").syncImeFont;
-const paletteChooseLanguage = @import("actions.zig").paletteChooseLanguage;
-const paletteCommand = @import("actions.zig").paletteCommand;
-const paletteOpenFile = @import("actions.zig").paletteOpenFile;
-const previewThemeFile = @import("theme_manager.zig").previewThemeFile;
-const drainBuildOutput = @import("build_panel.zig").drainBuildOutput;
-const finishBuild = @import("build_panel.zig").finishBuild;
-const shutdownBuild = @import("build_panel.zig").shutdownBuild;
-const runSearch = @import("search.zig").runSearch;
-const saveSession = @import("editor_manager.zig").saveSession;
-const stripCrlf = @import("editor_manager.zig").stripCrlf;
-const updateTitle = @import("editor_manager.zig").updateTitle;
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
-const scrollbarWidth = viewport.scrollbarWidth;
-const inScrollbar = viewport.inScrollbar;
-const sbProximityT = viewport.sbProximityT;
-const sbOpacity = viewport.sbOpacity;
-const noteScrollActivity = viewport.noteScrollActivity;
-const maxScrollPx = viewport.maxScrollPx;
-const syncScrollPx = viewport.syncScrollPx;
-const startScrollTween = viewport.startScrollTween;
-const scrollToLineTarget = viewport.scrollToLineTarget;
-const updateScrollTween = viewport.updateScrollTween;
-const activePaneYOff = viewport.activePaneYOff;
-const sbThumbGeom = viewport.sbThumbGeom;
-const scrollFromTrackY = viewport.scrollFromTrackY;
-const gutterWidth = viewport.gutterWidth;
-const padLeft = viewport.padLeft;
-const padTop = viewport.padTop;
-const cursorWidth = viewport.cursorWidth;
-const textOriginX = viewport.textOriginX;
-const lineHeight = viewport.lineHeight;
-const titleBarH = viewport.titleBarH;
-const paneCount = viewport.paneCount;
-const paneRect = viewport.paneRect;
-const paneAt = viewport.paneAt;
-const statusBarHeight = viewport.statusBarHeight;
-const textAreaHeight = viewport.textAreaHeight;
-const buildPanelHeight = viewport.buildPanelHeight;
-const visibleRows = viewport.visibleRows;
-const ensureCursorVisible = viewport.ensureCursorVisible;
-const clampScroll = viewport.clampScroll;
-const wrapCharsPerRow = viewport.wrapCharsPerRow;
-const measurePrefix = viewport.measurePrefix;
-const measurePrefixBytes = viewport.measurePrefixBytes;
-const qpcNow = viewport.qpcNow;
-const qpcFreq = viewport.qpcFreq;
-const qpcFreqCached = viewport.qpcFreqCached;
 
 var gpa: std.heap.DebugAllocator(.{}) = undefined;
 
@@ -188,21 +123,21 @@ pub fn onKillFocus(a: *App) void {
 }
 
 /// Viewport/focus diagnostics (FOCUSZ_TRACE, a no-op unless the variable is
-/// set). One line carries every input of visibleRows()/clampScroll, so a trace
+/// set). One line carries every input of viewport.visibleRows()/clampScroll, so a trace
 /// can answer "who moved the first visible row, and which metric moved it":
 /// the blur regression scenario (tools/_regctl.ps1 -Scenario blur) asserts
 /// that losing the focus leaves all of it untouched, exactly like focus, where
 /// a window losing focus only changes how the editor is DRAWN
 /// (draw.jai:915 editor_is_active := ... && Input.input_application_has_focus).
 fn traceViewport(a: *App, tag: []const u8) void {
-    const r = paneRect(a, a.layout.active_pane);
+    const r = viewport.paneRect(a, a.layout.active_pane);
     render.trace("viewport {s} scroll_line={d} scroll_px={d:.4} scroll_px_target={d:.4} yoff={d:.4} rows={d} lines={d} client={d}x{d} client_real={d}x{d} pane_y={d:.4} pane_h={d:.4} lh={d:.6}", .{
         tag,
         a.workspace.editor.viewport.scroll_line,
         a.workspace.editor.viewport.scroll_px,
         a.workspace.editor.viewport.scroll_px_target,
-        activePaneYOff(a),
-        visibleRows(a),
+        viewport.activePaneYOff(a),
+        viewport.visibleRows(a),
         a.workspace.buffer.lineCount(),
         a.window.client_w,
         a.window.client_h,
@@ -231,18 +166,18 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
     const a: *App = @ptrCast(@alignCast(app_ptr));
     switch (msg) {
         w.WM_DESTROY => {
-            a.frames.dump(qpcFreqCached(a)); // P0b: 帧耗时分位数（未启用时空操作）
-            shutdownBuild(a);
+            a.frames.dump(viewport.qpcFreqCached(a)); // P0b: 帧耗时分位数（未启用时空操作）
+            build_panel.shutdownBuild(a);
             // An async load still in flight would write into App state after
             // main returns (adversarial review r2, P1-5): join it first.
-            joinAsyncLoad(a);
-            saveSession(
+            editor_manager.joinAsyncLoad(a);
+            editor_manager.saveSession(
                 a,
             );
-            destroyBackBuffer(
+            paint.destroyBackBuffer(
                 a,
             );
-            cleanupGlobals(
+            editor_manager.cleanupGlobals(
                 a,
             );
             platform.quit();
@@ -259,20 +194,20 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         w.WM_APP + 1 => {
-            finishAsyncLoad(a, hwnd);
+            editor_manager.finishAsyncLoad(a, hwnd);
             return 0;
         },
         build.WM_APP_BUILD_OUTPUT => {
-            drainBuildOutput(a, hwnd);
+            build_panel.drainBuildOutput(a, hwnd);
             return 0;
         },
         build.WM_APP_BUILD_DONE => {
-            finishBuild(a, hwnd);
+            build_panel.finishBuild(a, hwnd);
             return 0;
         },
         w.WM_TIMER => {
             if (wparam == 1) {
-                checkDiskModification(
+                editor_manager.checkDiskModification(
                     a,
                 );
             } else if (wparam == 2) {
@@ -304,11 +239,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // size (it is DPI aware, the driver process is not, so GetClientRect
             // is virtualized there and cannot be used for click coordinates).
             render.trace("client {d}x{d}", .{ a.window.client_w, a.window.client_h });
-            clampScroll(
+            viewport.clampScroll(
                 a,
             );
             // The pane rects (and with them the caret's client position) moved.
-            _ = syncImePos(a, false);
+            _ = paint.syncImePos(a, false);
             a.painter.need_full = true; // buffer will be recreated; no incremental
             a.painter.invalidated = true;
             platform.invalidate(winOf(hwnd));
@@ -335,13 +270,13 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // per-frame syncs follow the caret; outside it they cost nothing
             // (App.window.ime_composing gates them).
             a.window.ime_composing = true;
-            _ = syncImePos(a, true);
+            _ = paint.syncImePos(a, true);
             // The composition string must not be drawn with the IME's own tiny
             // 96-dpi default (user report: "the pinyin is very small").
-            syncImeFont(a);
+            paint.syncImeFont(a);
         },
         w.WM_IME_COMPOSITION => {
-            _ = syncImePos(a, true);
+            _ = paint.syncImePos(a, true);
         },
         w.WM_IME_ENDCOMPOSITION => {
             a.window.ime_composing = false;
@@ -394,7 +329,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         w.WM_PAINT => {
             const session = platform.paintBegin(winOf(hwnd));
             defer platform.paintEnd(session);
-            paint(a, session.ps.hdc);
+            paint.paint(a, session.ps.hdc);
             return 0;
         },
         else => {},
@@ -428,7 +363,7 @@ fn drainInputFrame(a: *App) void {
 // ---- benchmark (--bench): measures Buffer performance on a 100K-line file ----
 
 fn benchReport(name: []const u8, start: u64, freq: u64, ops: usize) void {
-    const total_ns = (qpcNow() - start) * 1_000_000_000 / freq;
+    const total_ns = (viewport.qpcNow() - start) * 1_000_000_000 / freq;
     const per_op_us = if (ops > 0) total_ns / 1000 / ops else 0;
     std.debug.print("{s:<28} total {d:>9} us   {d:>6} us/op   ({d} ops)\n", .{ name, total_ns / 1000, per_op_us, ops });
 }
@@ -440,7 +375,7 @@ fn lcgNext(state: *u64) u64 {
 
 fn runBenchmark(allocator: std.mem.Allocator) !void {
     std.debug.print("== Buffer benchmark: 100K-line file ==\n", .{});
-    const freq = qpcFreq();
+    const freq = viewport.qpcFreq();
 
     // Build the text: 100K lines, ~48 bytes each (~4.8 MB).
     var big = std.ArrayList(u8).empty;
@@ -450,7 +385,7 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
         try big.appendSlice(allocator, "line 12345: const value = compute(idx); // c\n");
     }
 
-    var t = qpcNow();
+    var t = viewport.qpcNow();
     var buf = try Buffer.init(allocator, big.items);
     defer buf.deinit();
     benchReport("load + index 100K lines", t, freq, 1);
@@ -458,7 +393,7 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
 
     // Same-spot typing: the classic hot path (gap stays, line index touches 1 row).
     var mid = big.items.len / 2;
-    t = qpcNow();
+    t = viewport.qpcNow();
     i = 0;
     while (i < 1000) : (i += 1) {
         try buf.insert(mid, "x");
@@ -469,7 +404,7 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
 
     // Random-position single-char inserts (worst case: gap jumps across 4.8MB).
     var rng: u64 = 0x9E3779B97F4A7C15;
-    t = qpcNow();
+    t = viewport.qpcNow();
     i = 0;
     while (i < 200) : (i += 1) {
         const pos = lcgNext(&rng) % buf.len;
@@ -483,7 +418,7 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
     defer paste.deinit(allocator);
     var k: usize = 0;
     while (k < 50) : (k += 1) try paste.appendSlice(allocator, "pasted line of text here\n");
-    t = qpcNow();
+    t = viewport.qpcNow();
     i = 0;
     while (i < 20) : (i += 1) {
         const pos = lcgNext(&rng) % buf.len;
@@ -493,7 +428,7 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 100_001 + 1000), buf.lineCount());
 
     // Cursor-jump lookups.
-    t = qpcNow();
+    t = viewport.qpcNow();
     i = 0;
     while (i < 10_000) : (i += 1) {
         const pos = lcgNext(&rng) % buf.len;
@@ -625,12 +560,12 @@ pub fn main() !void {
         initial = file_io.loadFile(allocator, @ptrCast(&wbuf)) catch null;
         if (initial != null) {
             loaded_path = try allocator.dupe(u8, arg_path);
-            loaded_mtime = fileMtime(@ptrCast(&wbuf));
+            loaded_mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
         }
     }
     var first_had_crlf = false;
     if (initial) |txt| {
-        const norm = stripCrlf(txt);
+        const norm = editor_manager.stripCrlf(txt);
         first_had_crlf = norm.had_crlf;
         initial = txt[0..norm.len];
     }
@@ -649,7 +584,7 @@ pub fn main() !void {
     // try-chain could leave a partial lockstep state on OOM. On failure the
     // arrays roll back and ownership stays here — the errdefers above are
     // the single cleanup path.
-    _ = try appendSlot(a, first_buf, first_ed, null, .{
+    _ = try editor_manager.appendSlot(a, first_buf, first_ed, null, .{
         .had_crlf = first_had_crlf,
         .mtime = loaded_mtime,
     });
@@ -698,7 +633,7 @@ pub fn main() !void {
     defer a.renderer.shutdown();
     // Restore the persisted theme before resources are built so the first
     // frame (and every brush) already matches it.
-    loadSavedTheme(a, allocator);
+    theme_manager.loadSavedTheme(a, allocator);
     var font_name: [64:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
@@ -716,7 +651,7 @@ pub fn main() !void {
     // focus platform_set_border_color: recolor the native caption to the theme
     // background (moved out of createWindow when the platform layer took over
     // window creation — behaviour must stay byte-identical, A6 pins it).
-    applyDwmCaptionColor(a, win.handle);
+    theme_manager.applyDwmCaptionColor(a, win.handle);
     // GPU presentation binds to the window (flip-model swapchain); before
     // this the D2D renderer was window-less, so it must come after
     // createWindow and before the first paint.
@@ -725,16 +660,16 @@ pub fn main() !void {
     // Floating command palette window (focus-style separate window).
     // The palette's context-free callbacks reach the App through this
     // pointer (ap() in this file).
-    a.palette.on_command = paletteCommand;
-    a.palette.on_file = paletteOpenFile;
-    a.palette.run_search = runSearch;
-    a.palette.on_theme = commitThemeFile;
-    a.palette.on_theme_preview = previewThemeFile;
-    a.palette.on_theme_cancel = cancelThemePreview;
-    a.palette.on_language = paletteChooseLanguage;
-    a.palette.on_search_pick = onSearchPick;
-    a.palette.on_close = freeSearchCache;
-    a.palette.on_project = onProjectPick;
+    a.palette.on_command = actions.paletteCommand;
+    a.palette.on_file = actions.paletteOpenFile;
+    a.palette.run_search = search.runSearch;
+    a.palette.on_theme = theme_manager.commitThemeFile;
+    a.palette.on_theme_preview = theme_manager.previewThemeFile;
+    a.palette.on_theme_cancel = theme_manager.cancelThemePreview;
+    a.palette.on_language = actions.paletteChooseLanguage;
+    a.palette.on_search_pick = search.onSearchPick;
+    a.palette.on_close = search.freeSearchCache;
+    a.palette.on_project = search.onProjectPick;
     try a.palette.create(a, win.handle);
     try a.notify.create(a, win.handle);
     // Long-lived measure context on the stable window DC (CS_OWNDC).
@@ -750,21 +685,21 @@ pub fn main() !void {
     a.viewport.char_advance = a.renderer.measureText("0");
     // restore the last session when launched without a file argument
     if (file_arg == null) {
-        if (loadSession(a, allocator)) |sess| {
+        if (editor_manager.loadSession(a, allocator)) |sess| {
             defer {
                 for (sess.paths) |pp| allocator.free(pp);
                 allocator.free(sess.paths);
             }
             for (sess.paths) |sp| {
-                openFile(a, sp) catch {};
+                editor_manager.openFile(a, sp) catch {};
             }
             // drop the pristine untitled placeholder (session files start at 0).
-            // closeBuffer removes the ACTIVE buffer, and openFile just made
+            // editor_manager.closeBuffer removes the ACTIVE buffer, and editor_manager.openFile just made
             // the last restored file active — point back at the placeholder.
             var dropped_placeholder = false;
             if (a.workspace.slots.items.len > 1 and a.workspace.slots.items[0].path == null and !a.workspace.slots.items[0].editor.dirty) {
                 a.workspace.active = 0;
-                closeBuffer(a, win.handle);
+                editor_manager.closeBuffer(a, win.handle);
                 dropped_placeholder = true;
             }
             if (a.workspace.slots.items.len > 0) {
@@ -772,14 +707,14 @@ pub fn main() !void {
                 // (it is the live a.workspace.active); the drop shifted every buffer
                 // down by one, so shift the restored index too .
                 const active = if (dropped_placeholder and sess.active > 0) sess.active - 1 else sess.active;
-                activateBuffer(a, @min(active, a.workspace.slots.items.len - 1));
+                editor_manager.activateBuffer(a, @min(active, a.workspace.slots.items.len - 1));
             }
         }
     }
 
     platform.showWindow(win);
     platform.setTimer(win, .disk_poll, 1000); // disk-modification poll
-    updateTitle(a, win.handle);
+    editor_manager.updateTitle(a, win.handle);
 
     // Message loop (P2b-2): one iteration == one input frame.
     //   beginFrame -> pump (wndProc collects into the frame table) -> dispatch
@@ -794,8 +729,8 @@ pub fn main() !void {
         // Anything that moved the caret this frame (typing, backspace, arrows,
         // Home/End, PgUp/PgDn, Ctrl+G, a click, the wheel, a pane switch, the
         // wrap toggle) re-anchors a running IME composition here - one call per
-        // input frame, and syncImePos only touches IMM when the caret moved.
-        _ = syncImePos(a, false);
+        // input frame, and paint.syncImePos only touches IMM when the caret moved.
+        _ = paint.syncImePos(a, false);
     }
 }
 
@@ -824,7 +759,7 @@ test "one input frame drives the key table, the overlay and the buffer" {
     app_local.workspace.editor = &editor;
     app_local.renderer.line_height = 27.5;
     app_local.renderer.dpi_scale = 1.0;
-    // afterEdit -> updateTitle reads the active path, and the pane helpers
+    // afterEdit -> editor_manager.updateTitle reads the active path, and the pane helpers
     // read the layout: both exist exactly like they do after main()'s setup.
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
@@ -931,9 +866,9 @@ test "plain characters typed in an overlay reach its field" {
     a.input.collect(@import("c.zig").w.WM_CHAR, 0x06, 0);
     drainInputFrame(a);
     try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
-    // Opening the overlay must itself schedule the paint (2026-09-22: the
+    // Opening the overlay must itself schedule the paint.paint(2026-09-22: the
     // quit confirm armed by WM_CLOSE painted nothing on an idle window and
-    // the app looked unquittable - openOverlay is where the frame goes dirty).
+    // the app looked unquittable - overlay.openOverlay is where the frame goes dirty).
     try std.testing.expect(a.painter.invalidated);
 
     // Frame 2: type "ok.@6" the way a real keyboard does - a KEYDOWN then its
@@ -1350,13 +1285,13 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     app_local.renderer.dpi_scale = 2.0;
     app_local.window.client_w = 700;
     app_local.window.client_h = 1529;
-    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor }); // updateTitle reads the path
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor }); // editor_manager.updateTitle reads the path
     defer app_local.workspace.slots.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     defer app_local.workspace.editor.viewport.scroll_anim_active = false;
 
-    const rows = visibleRows(a);
+    const rows = viewport.visibleRows(a);
     try std.testing.expectEqual(@as(usize, 26), rows);
     try std.testing.expectEqual(@as(usize, 1111), buffer.lineCount());
 
@@ -1366,11 +1301,11 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     // bottom ends in.
     editor.cursor = buffer.len;
     editor.anchor = editor.cursor;
-    afterEdit(a, null);
+    editor_manager.afterEdit(a, null);
     try std.testing.expect(app_local.workspace.editor.viewport.scroll_anim_active);
     // Land the tween (0.1s of qpc time in the app; jump the tween clock here).
-    app_local.workspace.editor.viewport.scroll_anim_t0 = qpcNow() -| (qpcFreqCached(a) / 4);
-    _ = updateScrollTween(a);
+    app_local.workspace.editor.viewport.scroll_anim_t0 = viewport.qpcNow() -| (viewport.qpcFreqCached(a) / 4);
+    _ = viewport.updateScrollTween(a);
     try std.testing.expect(!app_local.workspace.editor.viewport.scroll_anim_active);
 
     const vp = &app_local.workspace.editor.viewport;
@@ -1383,8 +1318,8 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     // 3) The paint window reaches the last line and its row ends INSIDE the
     //    pane (the P0 invariant of "last line is fully visible at max scroll").
     try std.testing.expect(vp.scroll_line + rows >= buffer.lineCount());
-    const r = paneRect(a, 0);
-    try std.testing.expect(padTop(a) + @as(f32, @floatFromInt(rows)) * lineHeight(a) <= r.h + 0.01);
+    const r = viewport.paneRect(a, 0);
+    try std.testing.expect(viewport.padTop(a) + @as(f32, @floatFromInt(rows)) * viewport.lineHeight(a) <= r.h + 0.01);
     // ... and the caret's row is one of the rows that fit.
     const lc = buffer.byteToLineCol(editor.cursor);
     try std.testing.expectEqual(@as(usize, rows - 1), @import("paint.zig").caretRowOffset(a, lc));

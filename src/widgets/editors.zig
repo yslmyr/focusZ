@@ -11,7 +11,6 @@ const std = @import("std");
 
 const platform = @import("../platform/mod.zig");
 const render = @import("../render.zig");
-const Buffer = @import("../buffer.zig").Buffer;
 const editor = @import("../editor.zig");
 const Editor = editor.Editor;
 const file_io = @import("../file_io.zig");
@@ -24,79 +23,19 @@ const theme = @import("../theme.zig");
 const highlight = @import("../highlight.zig");
 const langs_data = @import("../langs_data.zig");
 
-const w = @import("../c.zig").w;
 
 const app_mod = @import("../app.zig");
+
+const editor_manager = @import("../editor_manager.zig");
+const paint = @import("../paint.zig");
+const w = @import("../c.zig").w;
 const config = @import("../config.zig");
 const App = app_mod.App;
 const Pane = app_mod.Pane;
 
-const activateBuffer = @import("../editor_manager.zig").activateBuffer;
-const activatePane = @import("../editor_manager.zig").activatePane;
-const afterEdit = @import("../editor_manager.zig").afterEdit;
-const applyDwmCaptionColor = @import("../theme_manager.zig").applyDwmCaptionColor;
-const cancelThemePreview = @import("../theme_manager.zig").cancelThemePreview;
-const checkDiskModification = @import("../editor_manager.zig").checkDiskModification;
-const cleanupGlobals = @import("../editor_manager.zig").cleanupGlobals;
-const closeActivePane = @import("../editor_manager.zig").closeActivePane;
-const closeBuffer = @import("../editor_manager.zig").closeBuffer;
-const closeOverlay = @import("../overlay.zig").closeOverlay;
-const commitThemeFile = @import("../theme_manager.zig").commitThemeFile;
-const destroyBackBuffer = @import("../paint.zig").destroyBackBuffer;
-const doCopy = @import("../editor_manager.zig").doCopy;
-const doCut = @import("../editor_manager.zig").doCut;
-const doPaste = @import("../editor_manager.zig").doPaste;
-const drawPaneBody = @import("../paint.zig").drawPaneBody;
-const ensureBackBuffer = @import("../paint.zig").ensureBackBuffer;
-const fileMtime = @import("../editor_manager.zig").fileMtime;
-const filteredCommands = @import("../overlay.zig").filteredCommands;
-const filteredFiles = @import("../overlay.zig").filteredFiles;
-const findNextMatch = @import("../overlay.zig").findNextMatch;
-const replaceAll = @import("../overlay.zig").replaceAll;
-const commitFindText = @import("../overlay.zig").commitFindText;
-const finishAsyncLoad = @import("../editor_manager.zig").finishAsyncLoad;
 const actions = @import("../actions.zig");
 const input_mod = @import("../input/input.zig");
 const keymap_mod = @import("../input/keymap.zig");
-const freeSearchCache = @import("../search.zig").freeSearchCache;
-const gotoBuildError = @import("../build_panel.zig").gotoBuildError;
-const handleAutoClose = @import("../editor_manager.zig").handleAutoClose;
-const invalidate = @import("../paint.zig").invalidate;
-const invalidateScroll = @import("../paint.zig").invalidateScroll;
-const invalidateScrollbar = @import("../paint.zig").invalidateScrollbar;
-const loadSavedTheme = @import("../theme_manager.zig").loadSavedTheme;
-const loadSession = @import("../editor_manager.zig").loadSession;
-const onProjectPick = @import("../search.zig").onProjectPick;
-const onSearchPick = @import("../search.zig").onSearchPick;
-const openFile = @import("../editor_manager.zig").openFile;
-const openOverlay = @import("../overlay.zig").openOverlay;
-const openProjectPalette = @import("../search.zig").openProjectPalette;
-const openSearchPalette = @import("../search.zig").openSearchPalette;
-const overlayBackspace = @import("../overlay.zig").overlayBackspace;
-const overlayPaste = @import("../overlay.zig").overlayPaste;
-const overlayCommit = @import("../overlay.zig").overlayCommit;
-const paint = @import("../paint.zig").paint;
-const paintFullFrame = @import("../paint.zig").paintFullFrame;
-const paletteChooseLanguage = @import("../actions.zig").paletteChooseLanguage;
-const paletteCommand = @import("../actions.zig").paletteCommand;
-const paletteOpenFile = @import("../actions.zig").paletteOpenFile;
-const previewThemeFile = @import("../theme_manager.zig").previewThemeFile;
-const drainBuildOutput = @import("../build_panel.zig").drainBuildOutput;
-const finishBuild = @import("../build_panel.zig").finishBuild;
-const shutdownBuild = @import("../build_panel.zig").shutdownBuild;
-const refreshFileList = @import("../search.zig").refreshFileList;
-const runBuild = @import("../build_panel.zig").runBuild;
-const runBuildIndex = @import("../build_panel.zig").runBuildIndex;
-const runSearch = @import("../search.zig").runSearch;
-const saveFile = @import("../editor_manager.zig").saveFile;
-const saveSession = @import("../editor_manager.zig").saveSession;
-const scrollStepPaint = @import("../paint.zig").scrollStepPaint;
-const scrollbarOnlyPaint = @import("../paint.zig").scrollbarOnlyPaint;
-const splitPane = @import("../editor_manager.zig").splitPane;
-const stripCrlf = @import("../editor_manager.zig").stripCrlf;
-const updateTitle = @import("../editor_manager.zig").updateTitle;
-const wrapSegments = @import("../viewport.zig").wrapSegments;
-const wrapTextWidth = @import("../viewport.zig").wrapTextWidth;
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.
@@ -149,7 +88,7 @@ pub fn handleText(a: *App, cp: u16) bool {
     // switched buffers, plain Tab did nothing at all).
     if (cp == 0x09) {
         a.workspace.editor.insertText(a.tab_size_spaces()) catch {};
-        afterEdit(a, hwnd);
+        editor_manager.afterEdit(a, hwnd);
         return true;
     }
     // Ignore control chars except tab (handled above; backspace arrives as a
@@ -169,14 +108,14 @@ pub fn handleText(a: *App, cp: u16) bool {
                 a.workspace.editor.cursor,
             });
             // focus: auto-close brackets/quotes + surround selection
-            if (handleAutoClose(a, hwnd, s)) {
-                afterEdit(a, hwnd);
+            if (editor_manager.handleAutoClose(a, hwnd, s)) {
+                editor_manager.afterEdit(a, hwnd);
                 return true;
             }
             a.workspace.editor.insertText(s) catch |e| {
                 std.debug.print("insertText failed: {}\n", .{e});
             };
-            afterEdit(a, hwnd);
+            editor_manager.afterEdit(a, hwnd);
         }
     }
     return true;
@@ -223,7 +162,7 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         var heap0: ?[]u8 = null;
         defer if (heap0) |hh| a.workspace.buffer.allocator.free(hh);
         const content0 = a.workspace.buffer.lineContentBig(line, &line_buf, &heap0);
-        _ = wrapSegments(a, content0, wrapTextWidth(a), &seg_starts0);
+        _ = viewport.wrapSegments(a, content0, viewport.wrapTextWidth(a), &seg_starts0);
         seg_base = if (hit.seg < seg_starts0.len) seg_starts0[hit.seg] else 0;
     } else {
         line = @min(a.workspace.editor.viewport.scroll_line + row_i, a.workspace.buffer.lineCount() -| 1);
@@ -301,13 +240,13 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
             },
             'D' => {
                 a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
-                afterEdit(a, hwnd);
+                editor_manager.afterEdit(a, hwnd);
                 return true;
             },
             'I' => {
                 if (ev.mods.shift) {
                     a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer);
-                    invalidate(a, hwnd);
+                    paint.invalidate(a, hwnd);
                     return true;
                 }
             },
@@ -317,17 +256,17 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
                 clampScroll(
                     a,
                 );
-                invalidate(a, hwnd);
+                paint.invalidate(a, hwnd);
                 return true;
             },
             w.VK_UP => {
                 a.workspace.editor.moveLines(a.workspace.buffer, true) catch {};
-                afterEdit(a, hwnd);
+                editor_manager.afterEdit(a, hwnd);
                 return true;
             },
             w.VK_DOWN => {
                 a.workspace.editor.moveLines(a.workspace.buffer, false) catch {};
-                afterEdit(a, hwnd);
+                editor_manager.afterEdit(a, hwnd);
                 return true;
             },
             else => {},
@@ -351,7 +290,7 @@ pub fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
         a.workspace.editor.clearExtraCursors();
         a.workspace.editor.anchor = r.start;
         a.workspace.editor.cursor = r.end;
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
     }
     return true;
 }
@@ -368,7 +307,7 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
         a.viewport.splitter_hot = true;
         a.viewport.splitter_axis = axis;
         _ = platform.setCapture(hwnd);
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
         return true;
     }
     // activate the pane that was clicked
@@ -376,8 +315,8 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
     _ = pr;
     const clicked = paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y)));
     if (clicked != a.layout.active_pane) {
-        activatePane(a, clicked);
-        updateTitle(a, hwnd);
+        editor_manager.activatePane(a, clicked);
+        editor_manager.updateTitle(a, hwnd);
     }
     if (inScrollbar(a, x, y)) {
         a.viewport.sb_dragging = true;
@@ -401,7 +340,7 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
             a.viewport.sb_grab_off = 0;
         }
         scrollFromTrackY(a, y);
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
         return true;
     }
     a.window.mouse_dragging = true;
@@ -410,7 +349,7 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
     a.workspace.editor.clearExtraCursors();
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
     a.workspace.editor.anchor = a.workspace.editor.cursor;
-    invalidate(a, hwnd);
+    paint.invalidate(a, hwnd);
     return true;
 }
 
@@ -424,10 +363,10 @@ pub fn mouseUp(a: *App, _: input_mod.Event) bool {
     _ = platform.releaseCapture();
     if (was_splitter) {
         a.viewport.splitter_hot = false;
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
         return true;
     }
-    invalidate(a, hwnd);
+    paint.invalidate(a, hwnd);
     return true;
 }
 
@@ -447,20 +386,20 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
     if (a.viewport.splitter_dragging) {
         const pos = if (a.viewport.splitter_axis == .vertical) ev.x else ev.y;
         setSplitterPosition(a, a.viewport.splitter_axis, @floatFromInt(pos));
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
         return true;
     }
     if (a.viewport.sb_dragging) {
         const sy = ev.y;
         scrollFromTrackY(a, sy);
-        invalidateScroll(a, hwnd);
+        paint.invalidateScroll(a, hwnd);
         return true;
     }
     {
         const splitter_hot = splitterAt(a, @floatFromInt(ev.x), @floatFromInt(ev.y)) != null;
         if (splitter_hot != a.viewport.splitter_hot) {
             a.viewport.splitter_hot = splitter_hot;
-            invalidate(a, hwnd);
+            paint.invalidate(a, hwnd);
         }
         // scrollbar hover (focus scrollbar_hover thumb color)
         const mx = ev.x;
@@ -468,7 +407,7 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         const hot = inScrollbar(a, mx, my);
         if (hot != a.viewport.sb_hot) {
             a.viewport.sb_hot = hot;
-            invalidate(a, hwnd);
+            paint.invalidate(a, hwnd);
         }
         // focus's fade-in is driven by its continuous frame loop; in
         // this event-driven loop the mouse move itself must request
@@ -478,7 +417,7 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         );
         if (@abs(pt - a.viewport.sb_prox_prev) > 0.01) {
             a.viewport.sb_prox_prev = pt;
-            invalidate(a, hwnd);
+            paint.invalidate(a, hwnd);
         }
     }
     if (a.window.mouse_dragging) {
@@ -493,7 +432,7 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         clampScroll(
             a,
         );
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
     }
     return true;
 }
@@ -509,7 +448,7 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
         // Shift+wheel = horizontal scroll
         a.workspace.editor.viewport.scroll_x -= @as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale;
         if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
         return true;
     }
     // focus: scroll_y.target -= wheel delta, 1:1 wheel units to px
@@ -528,8 +467,8 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
         _ = platform.screenToClient(hwnd, &pt);
         const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
         if (hovered != a.layout.active_pane) {
-            activatePane(a, hovered);
-            invalidate(a, hwnd); // full repaint: both panes' slots changed
+            editor_manager.activatePane(a, hovered);
+            paint.invalidate(a, hwnd); // full repaint: both panes' slots changed
         }
     }
     if (@mod(delta, 120) == 0) {
@@ -545,7 +484,7 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
             a,
         );
     }
-    invalidateScroll(a, hwnd);
+    paint.invalidateScroll(a, hwnd);
     return true;
 }
 
@@ -555,7 +494,7 @@ pub fn wheelHorizontal(a: *App, ev: input_mod.Event) bool {
     const delta_h = ev.wheel_delta;
     a.workspace.editor.viewport.scroll_x += @as(f32, @floatFromInt(delta_h)) * 1.5 * a.renderer.dpi_scale;
     if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-    invalidate(a, hwnd);
+    paint.invalidate(a, hwnd);
     return true;
 }
 
@@ -565,7 +504,7 @@ pub fn mouseLeave(a: *App, _: input_mod.Event) bool {
     a.window.tracking_mouse = false;
     if (a.viewport.sb_hot) {
         a.viewport.sb_hot = false;
-        invalidate(a, hwnd);
+        paint.invalidate(a, hwnd);
     }
     return true;
 }
