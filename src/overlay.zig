@@ -1,6 +1,7 @@
 // command-bar overlay widgets (go-to-line / find / confirm).
 const std = @import("std");
 
+const field = @import("field.zig");
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
@@ -192,14 +193,11 @@ pub fn handleText(a: *App, cp: u16) bool {
             // overlay's field through the WM_CHAR path. The controlled driver
             // asserts on this line for direct (non-IME, non-paste) typing.
             render.trace("overlay text cp=0x{X} bytes={d} kind={s}", .{ cp, s.len, @tagName(a.overlay.kind) });
-            if (into_replace and a.overlay.replace_len + s.len < a.overlay.replace_text.len) {
-                @memcpy(a.overlay.replace_text[a.overlay.replace_len..][0..s.len], s);
-                a.overlay.replace_len += s.len;
-            } else if (!into_replace and a.overlay.len + s.len < a.overlay.text.len) {
-                @memcpy(a.overlay.text[a.overlay.len..][0..s.len], s);
-                a.overlay.len += s.len;
-                a.overlay.select = 0;
-            }
+            const inserted = if (into_replace)
+                field.insert(&a.overlay.replace_text, &a.overlay.replace_len, s)
+            else
+                field.insert(&a.overlay.text, &a.overlay.len, s);
+            if (inserted) a.overlay.select = 0; // uniform edit reset (B3): the replace field used to keep a stale one
             invalidate(a, hwnd);
         }
     }
@@ -294,18 +292,11 @@ pub fn filteredFiles(a: *App, out: [][]const u8) usize {
 
 pub fn overlayBackspace(a: *App) void {
     if (a.overlay.kind == .replace and a.overlay.field == 1) {
-        if (a.overlay.replace_len == 0) return;
-        var p = a.overlay.replace_len - 1;
-        while (p > 0 and (a.overlay.replace_text[p] & 0xC0) == 0x80) p -= 1;
-        a.overlay.replace_len = p;
-        return;
+        field.backspace(&a.overlay.replace_text, &a.overlay.replace_len);
+    } else {
+        field.backspace(&a.overlay.text, &a.overlay.len);
     }
-    if (a.overlay.len == 0) return;
-    // step back one UTF-8 char
-    var p = a.overlay.len - 1;
-    while (p > 0 and (a.overlay.text[p] & 0xC0) == 0x80) p -= 1;
-    a.overlay.len = p;
-    a.overlay.select = 0;
+    a.overlay.select = 0; // uniform edit reset (B3): the replace field used to keep a stale one
 }
 
 /// Paste the clipboard into the active overlay input field (find/replace/
@@ -322,14 +313,7 @@ pub fn overlayPaste(a: *App) void {
     const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
     const buf = if (into_replace) &a.overlay.replace_text else &a.overlay.text;
     const len = if (into_replace) &a.overlay.replace_len else &a.overlay.len;
-    for (text) |ch| {
-        if (ch == '\r') continue; // CRLF collapses into the LF's space
-        const c: u8 = if (ch == '\n') ' ' else ch;
-        const need = std.unicode.utf8ByteSequenceLength(c) catch 1; // whole code point or skip
-        if (len.* + need >= buf.len) break;
-        buf[len.*] = c;
-        len.* += 1;
-    }
+    field.pasteBytes(buf, len, text);
     a.overlay.select = 0;
 }
 

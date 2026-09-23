@@ -12,6 +12,7 @@
 const std = @import("std");
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
+const field = @import("field.zig");
 const render = @import("render.zig");
 const paint_mod = @import("paint.zig");
 const commands = @import("commands.zig");
@@ -505,10 +506,7 @@ pub const Palette = struct {
     }
 
     fn backspace(self: *Palette) void {
-        if (self.text_len == 0) return;
-        var p = self.text_len - 1;
-        while (p > 0 and (self.text_buf[p] & 0xC0) == 0x80) p -= 1;
-        self.text_len = p;
+        field.backspace(&self.text_buf, &self.text_len);
         self.select_idx = 0;
         if (self.mode == .search) {
             self.rerunSearch(); // live
@@ -525,14 +523,7 @@ pub const Palette = struct {
         const editor_manager = @import("editor_manager.zig");
         const text = editor_manager.clipboardReadText(self.hwnd, self.app.allocator) orelse return;
         defer self.app.allocator.free(text);
-        for (text) |ch| {
-            if (ch == '\r') continue; // CRLF collapses into the LF's space
-            const c: u8 = if (ch == '\n') ' ' else ch;
-            const need = std.unicode.utf8ByteSequenceLength(c) catch 1; // whole code point or skip
-            if (self.text_len + need >= self.text_buf.len) break;
-            self.text_buf[self.text_len] = c;
-            self.text_len += 1;
-        }
+        field.pasteBytes(&self.text_buf, &self.text_len, text);
         self.select_idx = 0;
         if (self.mode == .search) {
             self.rerunSearch(); // live
