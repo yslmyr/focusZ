@@ -1,5 +1,73 @@
 # focusZ (Zig + GDI+)
 
+## 复审整改：2026-09-26 整改复审报告的 22 项落地（2026-09-26）
+
+按 `docs/reviews/2026-09-26-rectification-re-review.md`（三轮多智能体复审，
+23 条独立复现）整改，落地前三代理逐项核实（两处位置修正：main 双释放真
+实触发点是 ：634 大清理 defer 之后的 try；BOM 分支实际在 convertToUtf8）。
+六笔（432b5b9 → f271b12），构建戳保持 **d2-scc-dag**。
+
+**批次① 止血**（432b5b9）：
+1. **P0 Ctrl+W 关脏缓冲无确认静默销毁**：.close_editor 加 dirty 检查 →
+   openClose/answer 通道（机器完整但唯一调用方随 legacy switch 消亡；
+   行为回归早于整改，修在动作层）；
+2. **#2 打开文件即崩**：convertToUtf8 的 UTF-8 BOM 分支补 utf8ValidateSlice，
+   非法走 sanitizeToUtf8（坏字节此前直达渲染器 catch-unreachable，首帧 panic）；
+3. **#6 启动 errdefer 双释放**（上轮引入）：抽内层 setupFirstSlot，errdefer
+   随成功出作用域；
+4. **#8 build_run 先 free 后 dupe**：悬垂 name+name_owned → 先 dupe 后 free；
+5. **回归#3（上轮引入）appendSlot 无条件 errdefer pop**：失败时弹出最后
+   一个合法槽位 → 删除（单 append 原子）；
+6. **#3 paletteChooseLanguage `&l` 悬垂栈指针** → for (&langs) |*l|。
+
+**批次② 折行数学**（f36e36b）：
+7. **#15 wrapTextWidth 逃逸绘制期**（draw_w 非绘制期恒 0 → 折行导航/点击/
+   IME/行表全按 1 段/行退化，A4 折行收敛曾是生产死代码）：绘制期用逐窗格
+   draw_w、否则回退 paneRect(active).w；
+8. **#17 wrapSegments early return 补 starts[0]=0**（undefined 读）；
+9. **#16 wrapTableKey 混入 char_advance**（字号/DPI 重建后刷新，行表不再
+   陈旧到下次编辑）；
+10. guides 层级统一（上轮 B1 引入的双管线相反序）；
+11. activeDialog/activeButtons 收敛 app.zig 单一副本。
+
+**批次③ 消静默**（5a724b2）：12. regex depth 剪枝置 last_exhausted
+（病理模式静默假阴性）；13. notify.push 码点边界截断（中文通知 panic 路径）；
+14. palette 结果行标签 [96]→[512]（超长行整行不绘制）；15. palette
+WM_CHAR 迁 field.insert（容量守卫归一）。
+
+**批次④ 半落地**（7b2c20a）：16. build_run/theme_manager invalidate 走
+app_mod（断 paint 最后两边）；17. loadConfig 先读后换 + 深释放每命令 5 串
++ CWD==exe 目录候选去重（同份配置解析两次→键位/构建命令翻倍）；附带
+**#5** 合成命令 name 从 .rodata 改堆分配（退出非法 free 崩溃）。
+
+**批次⑤ 数据安全（轻量实现）**（2603bd5）：
+18. **#11 保存冲突确认**：saveFile 拆 check/overwrite，写盘前比对 mtime，
+    不一致武装 SaveConflictDialog（Overwrite/Cancel），resolve 第三路由；
+19. **#12 编码知情**：file_io.Encoding 五态 + sniffEncoding + loadFileEnc，
+    BufferSlot/AsyncLoader 记录，非 UTF-8 保存 notify「as UTF-8 (source: x)」；
+20. **#14 key_binding 透明化**：命中时 notify 显示命令名与来源；
+21. reload_from_disk 刷新 mtime（假冲突告警伴生修）。
+
+**批次⑥ 护栏+工具**（f271b12）：
+22. appendSlot FailingAllocator 失败注入测试（空表 + 手工 capacity==len 表
+    两用例——DebugAllocator 尺寸类会绕过注入的教训入注释）；
+23. wrap_key 字体维度测试 + overlay replace select 重置断言；
+24. check_layers allowlist 随 8a84a8b 更名同步；check_claims 七处同步
+    （A2b 锚定去假绿/A2g/A4a/A4b/A6a 戳闭环/A10d sys_libs），**复测
+    check_layers PASS、check_claims 39/39 PASS（原 32/39）**；FINDINGS #5
+    同 commit 关闭。
+
+**已核实但本轮不做（如实列出）**：#7 toUtf16Z 对孤立续字节输入从「报错」
+变 panic（产品内所有输入路径已消毒、不可达，契约测试留待）；#9 wrap 表
+realloc 失败保留陈旧表的越界（修法需触碰 OOM 降级语义）；#10 OVERLAPPED
+栈生命周期；#15 附带的双窗格异宽行表映射（App 级单表固有）；test_render
+剪贴板跳过会掩盖自身剪贴板损坏（需平台探针区分）；重载成功后值型设置跨
+项目串味（需默认值追踪）；⑥清场 42 处死 import/退出资源/palette renderer
+shutdown/overlay 死代码；A6 五大文件拆分。
+
+**验证**：zig build test 82/82；zig build test-render 119/119（+3 护栏）；
+zig build exe 通过；check_layers/check_claims 双 PASS；根目录 exe 已同步。
+
 ## 审查整改第五批⑤主体：SCC 打散成 DAG（2026-09-26 续）
 
 承接第四批的⑤首PR（3f91f89），本轮六笔（06a38ab→8268fec）把审查 A5 的
