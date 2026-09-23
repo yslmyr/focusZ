@@ -1,5 +1,14 @@
 const std = @import("std");
 
+/// Every system library the exe and both test targets link (gdi/gdi+,
+/// user32, shell (drag-drop), common dialogs (Save As), IME, ole, dwm,
+/// and the D2D/DWrite/D3D backend chain).
+const sys_libs = [_][]const u8{
+    "gdi32",   "gdiplus", "user32",  "shell32",
+    "comdlg32", "imm32",  "ole32",   "dwmapi",
+    "d2d1",    "dwrite",  "d3d11",   "dxgi",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // Default to ReleaseFast: a plain `zig build` should produce the fast
@@ -39,20 +48,10 @@ pub fn build(b: *std.Build) void {
     // so `zig build test` / `test-render` output is unaffected.
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
 
-    // Link GDI, GDI+, User32, etc. (Zig 0.16: link on the root module)
-    exe.root_module.linkSystemLibrary("gdi32", .{});
-    exe.root_module.linkSystemLibrary("gdiplus", .{});
-    exe.root_module.linkSystemLibrary("user32", .{});
-    exe.root_module.linkSystemLibrary("shell32", .{});
-    exe.root_module.linkSystemLibrary("comdlg32", .{}); // GetSaveFileNameW
-    exe.root_module.linkSystemLibrary("imm32", .{}); // IME composition/candidate window
-    exe.root_module.linkSystemLibrary("ole32", .{});
-    exe.root_module.linkSystemLibrary("dwmapi", .{});
-    // D2D/DWrite backend (render.zig)
-    exe.root_module.linkSystemLibrary("d2d1", .{});
-    exe.root_module.linkSystemLibrary("dwrite", .{});
-    exe.root_module.linkSystemLibrary("d3d11", .{});
-    exe.root_module.linkSystemLibrary("dxgi", .{});
+    // ONE system-library list for all three link targets (architecture
+    // review 2026-09-26, B7): exe / test / test-render used to spell it
+    // three times and a new lib was easy to miss on one of them.
+    for (sys_libs) |lib| exe.root_module.linkSystemLibrary(lib, .{});
 
     exe.root_module.link_libc = true;
 
@@ -82,16 +81,7 @@ pub fn build(b: *std.Build) void {
     // The test build now covers file_io/build (Win32 bindings), so it needs
     // libc + the same system libraries as the executable.
     tests.root_module.link_libc = true;
-    tests.root_module.linkSystemLibrary("gdi32", .{});
-    tests.root_module.linkSystemLibrary("gdiplus", .{});
-    tests.root_module.linkSystemLibrary("user32", .{});
-    tests.root_module.linkSystemLibrary("shell32", .{});
-    tests.root_module.linkSystemLibrary("ole32", .{});
-    tests.root_module.linkSystemLibrary("dwmapi", .{});
-    tests.root_module.linkSystemLibrary("comdlg32", .{});
-    tests.root_module.linkSystemLibrary("imm32", .{}); // IME positioning lives in platform/
-    for ([_][]const u8{ "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
-        tests.root_module.linkSystemLibrary(lib, .{});
+    for (sys_libs) |lib| tests.root_module.linkSystemLibrary(lib, .{});
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
@@ -109,8 +99,7 @@ pub fn build(b: *std.Build) void {
     // comdlg32 is here for the same reason it is on the exe: the render tests now
     // reach src/actions.zig (input dispatch guard), which references the Save As
     // dialog through the platform layer.
-    for ([_][]const u8{ "gdi32", "gdiplus", "user32", "shell32", "ole32", "dwmapi", "comdlg32", "imm32", "d2d1", "dwrite", "d3d11", "dxgi" }) |lib|
-        render_tests.root_module.linkSystemLibrary(lib, .{});
+    for (sys_libs) |lib| render_tests.root_module.linkSystemLibrary(lib, .{});
     render_tests.root_module.link_libc = true;
     const run_render_tests = b.addRunArtifact(render_tests);
     const render_test_step = b.step("test-render", "Compare scrolling with a clean GDI+ repaint (Windows)");
