@@ -22,7 +22,7 @@ const langs_data = @import("langs_data.zig");
 const editor_manager = @import("editor_manager.zig");
 const paint = @import("paint.zig");
 const search = @import("search.zig");
-const build_panel = @import("build_run.zig");
+const build_run = @import("build_run.zig");
 const overlay = @import("overlay.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
@@ -178,7 +178,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a,
             );
         },
-        .build_kill_running_command => build_panel.killRunningBuild(a, hwnd),
+        .build_kill_running_command => build_run.killRunningBuild(a, hwnd),
         .build_clear_output => {
             a.build.out.clearRetainingCapacity();
             a.build.text = &.{};
@@ -461,12 +461,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a.workspace.editor.clearExtraCursors();
             }
         },
-        .go_to_next_build_error, .go_to_next_build_error_in_side_pane => build_panel.gotoBuildError(a, hwnd, true),
-        .go_to_previous_build_error, .go_to_previous_build_error_in_side_pane => build_panel.gotoBuildError(a, hwnd, false),
+        .go_to_next_build_error, .go_to_next_build_error_in_side_pane => build_run.gotoBuildError(a, hwnd, true),
+        .go_to_previous_build_error, .go_to_previous_build_error_in_side_pane => build_run.gotoBuildError(a, hwnd, false),
         // F3/F5 used to live only in the legacy VK switch (architecture
         // review 2026-09-26, A4).
         .find_next_match => overlay.findNextMatch(a),
-        .build_default => build_panel.runBuild(a, hwnd),
+        .build_default => build_run.runBuild(a, hwnd),
         .focus_next_ui_element => editor_manager.activatePane(a, (a.layout.active_pane + 1) % viewport.paneCount(
             a,
         )),

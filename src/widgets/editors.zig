@@ -13,36 +13,26 @@ const platform = @import("../platform/mod.zig");
 const render = @import("../render.zig");
 const editor = @import("../editor.zig");
 const Editor = editor.Editor;
-const file_io = @import("../file_io.zig");
 const commands = @import("../commands.zig");
-const wchar = @import("../wchar.zig");
 const palette = @import("../palette.zig");
-const build = @import("../build_system.zig");
-const regex = @import("../regex.zig");
-const theme = @import("../theme.zig");
-const highlight = @import("../highlight.zig");
-const langs_data = @import("../langs_data.zig");
 
+const build = @import("../build_system.zig");
 
 const app_mod = @import("../app.zig");
 
 const editor_manager = @import("../editor_manager.zig");
 const paint = @import("../paint.zig");
-const w = @import("../c.zig").w;
-const config = @import("../config.zig");
 const App = app_mod.App;
 const Pane = app_mod.Pane;
 
-const actions = @import("../actions.zig");
-const input_mod = @import("../input/input.zig");
-const keymap_mod = @import("../input/keymap.zig");
-
+const w = @import("../c.zig").w;
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.
 const viewport = @import("../viewport.zig");
 const PaneRect = viewport.PaneRect;
 const scrollbarWidth = viewport.scrollbarWidth;
 const inScrollbar = viewport.inScrollbar;
+const input_mod = @import("../input/input.zig");
 const sbProximityT = viewport.sbProximityT;
 const sbOpacity = viewport.sbOpacity;
 const noteScrollActivity = viewport.noteScrollActivity;

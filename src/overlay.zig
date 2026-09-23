@@ -3,20 +3,13 @@ const std = @import("std");
 
 const field = @import("field.zig");
 const render = @import("render.zig");
-const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
-const wchar = @import("wchar.zig");
-const palette = @import("palette.zig");
-const build = @import("build_system.zig");
-const regex = @import("regex.zig");
-const theme = @import("theme.zig");
-const highlight = @import("highlight.zig");
-const langs_data = @import("langs_data.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const OverlayKind = app_mod.OverlayKind;
 const w = @import("c.zig").w;
+const highlight = @import("highlight.zig");
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
@@ -370,6 +363,9 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
             );
             // Host hook instead of actions.executeCommand (paint/overlay
             // 单向化): main.zig points this at the typed entry point.
+            // main installs it during startup; a null here means a command
+            // commit would be SILENTLY dropped, so that is a wiring bug.
+            std.debug.assert(a.overlay.commit_command != null);
             if (a.overlay.commit_command) |commit| commit(a, cmd);
         },
         .confirm => {

@@ -6,8 +6,6 @@
 //! The panel's keys stay in the global key table on purpose (Ctrl+B toggle,
 //! F8/Shift-F8 next/previous error, F4/Shift-F4 next/previous error, F5 build):
 //! they work whether or not the panel is focused, exactly like focus's
-//! Action_Editors defaults.
-const std = @import("std");
 const input = @import("../input/input.zig");
 const app_mod = @import("../app.zig");
 const viewport = @import("../viewport.zig");

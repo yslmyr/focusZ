@@ -8,7 +8,6 @@
 //! widget module it belongs to.
 const std = @import("std");
 const input_mod = @import("../input/input.zig");
-const keymap_mod = @import("../input/keymap.zig");
 const app_mod = @import("../app.zig");
 const platform = @import("../platform/mod.zig");
 const viewport = @import("../viewport.zig");

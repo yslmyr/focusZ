@@ -9,14 +9,13 @@ const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const palette = @import("palette.zig");
 const build = @import("build_system.zig");
-const regex = @import("regex.zig");
 const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
 
 
 const app_mod = @import("app.zig");
-const build_panel = @import("build_run.zig");
+const build_run = @import("build_run.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
 const editor_manager = @import("editor_manager.zig");
@@ -31,7 +30,6 @@ const config = @import("config.zig");
 
 const actions = @import("actions.zig");
 const widgets = @import("widgets/mod.zig");
-const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
@@ -227,7 +225,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
     switch (msg) {
         w.WM_DESTROY => {
             a.frames.dump(viewport.qpcFreqCached(a)); // P0b: 帧耗时分位数（未启用时空操作）
-            build_panel.shutdownBuild(a);
+            build_run.shutdownBuild(a);
             // An async load still in flight would write into App state after
             // main returns (adversarial review r2, P1-5): join it first.
             editor_manager.joinAsyncLoad(a);
@@ -258,11 +256,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         build.WM_APP_BUILD_OUTPUT => {
-            build_panel.drainBuildOutput(a, hwnd);
+            build_run.drainBuildOutput(a, hwnd);
             return 0;
         },
         build.WM_APP_BUILD_DONE => {
-            build_panel.finishBuild(a, hwnd);
+            build_run.finishBuild(a, hwnd);
             return 0;
         },
         w.WM_TIMER => {
@@ -669,6 +667,15 @@ pub fn main() !void {
         for (a.search.file_list) |f| allocator.free(f);
         if (a.search.file_list.len > 0) allocator.free(a.search.file_list);
         if (a.search.file_list_root.len > 0) allocator.free(a.search.file_list_root);
+        // Long-lived caches the old exit path missed (re-review §6):
+        for (a.themes.list) |t| allocator.free(t);
+        if (a.themes.list.len > 0) allocator.free(a.themes.list);
+        for (a.search.cache) |f| allocator.free(f.content);
+        if (a.search.cache.len > 0) allocator.free(a.search.cache);
+        for (a.workspace.closed_paths[0..a.workspace.closed_len]) |cp| allocator.free(cp);
+        if (a.layout.wrap_first_row.len > 0) std.heap.page_allocator.free(a.layout.wrap_first_row);
+        a.palette.renderer.shutdown();
+        a.notify.renderer.shutdown();
     }
 
     // GDI+ init, then upgrade the window renderer to D2D/DWrite when available.

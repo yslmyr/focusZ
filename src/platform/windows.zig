@@ -248,13 +248,6 @@ pub fn setMinTrackSize(mmi: *w.MINMAXINFO, w_px: f32, h_px: f32) void {
     mmi.ptMinTrackSize.y = @intFromFloat(h_px);
 }
 
-pub fn dpiScale() f32 {
-    const dc = w.GetDC(null);
-    if (dc == null) return 1.0;
-    defer _ = w.ReleaseDC(null, dc);
-    return @as(f32, @floatFromInt(w.GetDeviceCaps(dc, w.LOGPIXELSY))) / 96.0;
-}
-
 // ---- system services (P1b) ----
 
 pub fn nowTicks() u64 {

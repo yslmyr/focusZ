@@ -31,7 +31,7 @@ pub const Strip = *anyopaque; // opaque pre-rendered line strip handle
 // a transparent PARGB bitmap holding one rendered text line; scrolling blits
 // cached strips instead of re-running GDI+ DrawString layout (the dominant
 // per-frame cost - DrawString does full shaping every call, unlike focus's
-// OpenGL glyph atlas). 128 entries ~ 2 screens of lines.
+// OpenGL glyph atlas). 512 entries ~ many screens of lines.
 pub const strip_cache_size: usize = 512; // power of two; ~54 live strips (27 rows x content+number), direct-mapped wants headroom to keep birthday collisions ~3
 pub const StripEntry = struct { key: u64 = 0, gen: u64 = 0, w: i32 = 0, h: i32 = 0, bmp: ?*gdip.GpBitmap = null };
 

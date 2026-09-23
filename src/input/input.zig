@@ -12,7 +12,7 @@
 //! dispatched) are visible to the same drain.
 const std = @import("std");
 const event = @import("event.zig");
-const windows = @import("translate.zig");
+const translate = @import("translate.zig");
 const platform = @import("../platform/mod.zig");
 
 /// How long the TEXT_INPUT suppression budget may stay armed. The echo of a
@@ -168,7 +168,7 @@ pub const Input = struct {
     /// forwards the message when the switch is on.
     pub fn collectSyntheticKey(self: *Input, vk: u32, mods: Mods) void {
         self.mods = mods;
-        self.push(windows.fromKey(vk, 0, mods, false));
+        self.push(translate.fromKey(vk, 0, mods, false));
     }
 
     /// Collection from a raw window message: every input message class the main
@@ -180,23 +180,23 @@ pub const Input = struct {
         switch (msg) {
             W.WM_KEYDOWN, W.WM_SYSKEYDOWN => {
                 const system = msg == W.WM_SYSKEYDOWN;
-                var mods = windows.modsNow();
+                var mods = translate.modsNow();
                 // bit 29 = the ALT context bit: authority for system keys
                 if (system and (lparam & (1 << 29)) != 0) mods.alt = true;
                 self.mods = mods;
-                self.push(windows.fromKey(@intCast(wparam), lparam, mods, system));
+                self.push(translate.fromKey(@intCast(wparam), lparam, mods, system));
                 if (system) self.syskey = .{ .code = msg, .wparam = wparam, .lparam = lparam };
             },
             W.WM_KEYUP, W.WM_SYSKEYUP => {
                 const system = msg == W.WM_SYSKEYUP;
-                var mods = windows.modsNow();
+                var mods = translate.modsNow();
                 if (system and (lparam & (1 << 29)) != 0) mods.alt = true;
                 self.mods = mods;
-                self.push(windows.fromKeyUp(@intCast(wparam), mods, system));
+                self.push(translate.fromKeyUp(@intCast(wparam), mods, system));
             },
             W.WM_CHAR => {
                 const cp: u16 = @intCast(wparam & 0xFFFF);
-                if (windows.fromChar(cp)) |ev| {
+                if (translate.fromChar(cp)) |ev| {
                     self.push(ev);
                 } else {
                     // A control character (0x06 for Ctrl+F, 0x0D for Enter)
@@ -212,27 +212,27 @@ pub const Input = struct {
                 }
             },
             W.WM_LBUTTONDBLCLK => {
-                self.mods = windows.modsNow();
-                self.push(windows.fromDoubleClick(pointX(lparam), pointY(lparam)));
+                self.mods = translate.modsNow();
+                self.push(translate.fromDoubleClick(pointX(lparam), pointY(lparam)));
             },
             W.WM_LBUTTONDOWN, W.WM_RBUTTONDOWN, W.WM_MBUTTONDOWN => {
-                self.mods = windows.modsNow();
-                self.push(windows.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), true));
+                self.mods = translate.modsNow();
+                self.push(translate.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), true));
             },
             W.WM_LBUTTONUP, W.WM_RBUTTONUP, W.WM_MBUTTONUP => {
-                self.mods = windows.modsNow();
-                self.push(windows.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), false));
+                self.mods = translate.modsNow();
+                self.push(translate.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), false));
             },
-            W.WM_MOUSEMOVE => self.push(windows.fromMouseMove(pointX(lparam), pointY(lparam))),
+            W.WM_MOUSEMOVE => self.push(translate.fromMouseMove(pointX(lparam), pointY(lparam))),
             W.WM_MOUSEWHEEL => {
-                self.mods = windows.modsNow();
-                self.push(windows.fromWheel(wparam, lparam));
+                self.mods = translate.modsNow();
+                self.push(translate.fromWheel(wparam, lparam));
             },
             0x020E => { // WM_MOUSEHWHEEL (tilt wheel)
-                self.mods = windows.modsNow();
-                self.push(windows.fromHorizontalWheel(wparam));
+                self.mods = translate.modsNow();
+                self.push(translate.fromHorizontalWheel(wparam));
             },
-            0x02A3 => self.push(windows.fromMouseLeave()), // WM_MOUSELEAVE
+            0x02A3 => self.push(translate.fromMouseLeave()), // WM_MOUSELEAVE
             // WM_CLOSE is NOT collected: wndProc handles it directly (the
             // quit confirm, adversarial review r2 P0-6). The old push of a
             // .quit event here was dead code - the message never reached

@@ -1,16 +1,11 @@
 // finder / workspace search (focus's finder model).
 const std = @import("std");
-
-const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const palette = @import("palette.zig");
 const build = @import("build_system.zig");
 const regex = @import("regex.zig");
-const theme = @import("theme.zig");
-const highlight = @import("highlight.zig");
-const langs_data = @import("langs_data.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;

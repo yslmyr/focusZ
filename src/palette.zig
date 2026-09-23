@@ -990,7 +990,7 @@ pub const Palette = struct {
             const re_txt: []const u8 = if (self.regex_search) ".*:ON" else "re:off";
             var count_txt: [64]u8 = undefined;
             const more: []const u8 = if (self.total_matches > self.result_count) "+" else "";
-            const cnt = std.fmt.bufPrint(&count_txt, "{d} self.results{s}", .{ self.result_count, more }) catch "";
+            const cnt = std.fmt.bufPrint(&count_txt, "{d} results{s}", .{ self.result_count, more }) catch "";
             const foot = std.fmt.bufPrint(&fbuf, "{s}  {s}  {s}  {s}  (Alt-C/W/R · Enter jump · Esc close)", .{ cnt, case_txt, word_txt, re_txt }) catch "";
             paint_mod.drawText(&self.renderer, foot, pad, foot_y, self.renderer.line_no_brush);
         }

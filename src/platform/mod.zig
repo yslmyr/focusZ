@@ -45,7 +45,6 @@ pub const setUserPointer = impl.setUserPointer;
 pub const userPointer = impl.userPointer;
 pub const classIcon = impl.classIcon;
 pub const setMinTrackSize = impl.setMinTrackSize;
-pub const dpiScale = impl.dpiScale;
 
 pub const nowTicks = impl.nowTicks;
 pub const sleepMs = impl.sleepMs;

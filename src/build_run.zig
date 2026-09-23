@@ -9,7 +9,6 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const w = @import("c.zig").w;
-const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;

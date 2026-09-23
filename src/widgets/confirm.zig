@@ -4,8 +4,6 @@
 //! App-coupled orchestration (requestQuit / the answer routing / pointer
 //! handling against the painted layout) lives in widgets/dialog.zig, which
 //! imports this file and re-exports it.
-
-const std = @import("std");
 const input = @import("../input/input.zig");
 
 /// focus's Generic_Confirm_Dialog_Result.
