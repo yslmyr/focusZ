@@ -20,7 +20,7 @@ const platform = @import("platform/mod.zig");
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
 
-const invalidate = @import("paint.zig").invalidate;
+const invalidate = @import("app.zig").invalidate; // the painter bookkeeping lives on the state root (A5)
 /// Re-apply the current theme and rebuild font/brush resources after a
 /// font-size or theme change.
 pub fn rebuildRendererResources(a: *App) void {

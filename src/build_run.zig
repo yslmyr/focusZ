@@ -15,7 +15,7 @@ const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
 
 const clampScroll = @import("viewport.zig").clampScroll;
-const invalidate = @import("paint.zig").invalidate;
+const invalidate = @import("app.zig").invalidate; // the painter bookkeeping lives on the state root (A5)
 const openFile = @import("editor_manager.zig").openFile;
 const updateTitle = @import("editor_manager.zig").updateTitle;
 const visibleRows = @import("viewport.zig").visibleRows;

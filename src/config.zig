@@ -9,6 +9,7 @@
 // the 205 commands. Contexts ([global]/[editors]/...) are collapsed into one
 // table (our keymap is single-context).
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 const wchar = @import("wchar.zig");
 const file_io = @import("file_io.zig");
@@ -300,22 +301,29 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
     }
 }
 
+/// Free a build-command table INCLUDING its five heap strings per entry
+/// (the strings are moved out of the parsed config, so whoever owns the
+/// slice owns them). Mirrors editor_manager.cleanupGlobals.
+fn freeBuildCommandStrings(alloc: Allocator, cmds: []build.BuildCommandCfg) void {
+    for (cmds) |*cmd| {
+        if (cmd.name.len > 0) alloc.free(cmd.name);
+        inline for (.{ "build_command", "run_command", "build_working_dir", "run_working_dir" }) |f| {
+            if (@field(cmd, f).len > 0) alloc.free(@field(cmd, f));
+        }
+    }
+}
+
 /// Load + merge config files (earlier entries = lower priority): the exe-dir
 /// `global.focus-config` / `focus-config`, then the project root and CWD
 /// `focus-config` (focus: project config overrides global).
 pub fn loadConfig(a: *App) void {
     const alloc = a.allocator;
-    // Idempotent (architecture review 2026-09-26, A7): startup loads once
-    // with no project root, then AGAIN after the session restore names one
-    // (and on project switches) — the previous pass's owned tables must be
-    // freed or every reload leaks them (onProjectPick was already leaking).
-    if (a.keymap.user.len > 0) alloc.free(@constCast(a.keymap.user));
-    a.keymap.user = &.{};
-    if (a.keymap.build.len > 0) alloc.free(@constCast(a.keymap.build));
-    a.keymap.build = &.{};
-    if (a.build_commands.len > 0) alloc.free(a.build_commands);
-    a.build_commands = &.{};
-
+    // READ-THEN-SWAP (rectification re-review #config:373): the previous
+    // pass's tables are only released AFTER a successful parse — the old
+    // free-at-top order wiped the keymap/build commands whenever a reload
+    // found no config file at all (半新半旧 state). Idempotent since the
+    // 0926 A7 batch: startup loads once with no project root, then AGAIN
+    // after the session restore names one (and on project switches).
     var cfg = ParsedConfig{};
     defer cfg.bindings.deinit(alloc);
     defer cfg.build_commands.deinit(alloc);
@@ -335,14 +343,32 @@ pub fn loadConfig(a: *App) void {
         cand.deinit(alloc);
     }
     var exe_dir_buf: [1024]u8 = undefined;
+    var exe_dir: ?[]const u8 = null;
     if (platform.exeDirPath(&exe_dir_buf)) |dir| {
+        exe_dir = dir;
         for ([_][]const u8{ "global.focus-config", "focus-config" }) |rel| {
             if (std.fs.path.join(alloc, &.{ dir, rel })) |p| {
                 cand.append(alloc, p) catch alloc.free(p);
             } else |_| {}
         }
     }
+    // Dedupe (rectification re-review #config:345): with the CWD == exe dir
+    // (the shipped root layout) the two plain names were parsed TWICE —
+    // doubling every keymap/build-command entry and shifting key_binding
+    // indices.
+    var cwd_buf: [1024]u8 = undefined;
+    var cwd_opt: ?[]const u8 = null;
+    {
+        var wbuf: [1024]u16 = undefined;
+        const n = platform.getCurrentDirectory(wbuf.len, &wbuf);
+        if (n > 0 and n < wbuf.len) {
+            const out = std.unicode.utf16LeToUtf8(&cwd_buf, wbuf[0..n]) catch 0;
+            if (out > 0 and out < cwd_buf.len) cwd_opt = cwd_buf[0..out];
+        }
+    }
+    const cwd_is_exe = if (cwd_opt) |c| (exe_dir != null and std.mem.eql(u8, c, exe_dir.?)) else false;
     for ([_][]const u8{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" }) |rel| {
+        if (cwd_is_exe and (std.mem.eql(u8, rel, "global.focus-config") or std.mem.eql(u8, rel, "focus-config"))) continue;
         const owned = alloc.dupe(u8, rel) catch continue;
         cand.append(alloc, owned) catch alloc.free(owned);
     }
@@ -372,6 +398,19 @@ pub fn loadConfig(a: *App) void {
     }
     if (!loaded_any) return;
 
+    // SWAP point: a pass parsed successfully — release the previous tables
+    // (deeply: each build command owns 5 heap strings; the outer-array-only
+    // free leaked all of them per reload, re-review #config:316).
+    if (a.keymap.user.len > 0) alloc.free(@constCast(a.keymap.user));
+    a.keymap.user = &.{};
+    if (a.keymap.build.len > 0) alloc.free(@constCast(a.keymap.build));
+    a.keymap.build = &.{};
+    if (a.build_commands.len > 0) {
+        freeBuildCommandStrings(alloc, a.build_commands);
+        alloc.free(a.build_commands);
+    }
+    a.build_commands = &.{};
+
     if (cfg.show_line_numbers) |v| a.window.show_line_numbers = v;
     if (cfg.draw_indent_guides) |v| a.window.show_indent_guides = v;
     if (cfg.line_wrap_by_default) |v| a.layout.line_wrap = v;
@@ -386,8 +425,16 @@ pub fn loadConfig(a: *App) void {
         a.build_commands = cfg.build_commands.toOwnedSlice(alloc) catch &.{};
     } else if (cfg.build_defaults.build_command.len > 0 or cfg.build_defaults.run_command.len > 0) {
         var synth: [1]build.BuildCommandCfg = .{cfg.build_defaults};
-        synth[0].name = "Build"; // static; defaults.name is never heap
-        a.build_commands = alloc.dupe(build.BuildCommandCfg, &synth) catch &.{};
+        // The name must be HEAP: exit cleanup and reload both free
+        // cmd.name whenever len>0, and a .rodata literal here crashed the
+        // exit path with an invalid free (rectification re-review #5).
+        synth[0].name = alloc.dupe(u8, "Build") catch "";
+        const cmds = alloc.dupe(build.BuildCommandCfg, &synth) catch {
+            if (synth[0].name.len > 0) alloc.free(synth[0].name);
+            a.build_commands = &.{};
+            return;
+        };
+        a.build_commands = cmds;
         // the strings were MOVED into the synthesized command — stop cfg's
         // cleanup from freeing them
         cfg.build_defaults.build_command = "";
