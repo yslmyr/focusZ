@@ -16,7 +16,7 @@ test {
     _ = @import("build_system.zig");
     _ = @import("config.zig");
     _ = @import("input/event.zig");
-    _ = @import("input/windows.zig");
+    _ = @import("input/translate.zig");
     _ = @import("input/input.zig");
     _ = @import("input/keymap.zig");
     _ = @import("viewport.zig");

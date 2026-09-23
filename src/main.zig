@@ -16,7 +16,7 @@ const langs_data = @import("langs_data.zig");
 
 
 const app_mod = @import("app.zig");
-const build_panel = @import("build_panel.zig");
+const build_panel = @import("build_run.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
 const editor_manager = @import("editor_manager.zig");

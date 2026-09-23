@@ -12,7 +12,7 @@
 //! dispatched) are visible to the same drain.
 const std = @import("std");
 const event = @import("event.zig");
-const windows = @import("windows.zig");
+const windows = @import("translate.zig");
 const platform = @import("../platform/mod.zig");
 
 /// How long the TEXT_INPUT suppression budget may stay armed. The echo of a
@@ -245,7 +245,7 @@ pub const Input = struct {
 /// Client coordinates are SIGNED 16-bit pairs: a drag outside the top-left
 /// of the window arrives as e.g. 65531 when decoded unsigned, which used to
 /// jump the scrollbar drag to end-of-file (adversarial review r2, P1-7).
-/// Same sign-preserving decode as windows.zig's screenPoint.
+/// Same sign-preserving decode as translate.zig's screenPoint.
 fn pointX(lparam: isize) i32 {
     return @as(i16, @bitCast(@as(u16, @intCast(lparam & 0xFFFF))));
 }

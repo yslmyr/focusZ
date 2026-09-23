@@ -36,10 +36,7 @@ pub fn rect(a: *App) Rect {
 }
 
 pub fn hit(a: *App, x: i32, y: i32) bool {
-    const r = rect(a);
-    const fx: f32 = @floatFromInt(x);
-    const fy: f32 = @floatFromInt(y);
-    return fx >= r.x and fx < r.x + r.w and fy >= r.y and fy < r.y + r.h;
+    return viewport.rectContains(rect(a), @floatFromInt(x), @floatFromInt(y));
 }
 
 /// Panel-local events. Only while the panel is visible, and only inside it:

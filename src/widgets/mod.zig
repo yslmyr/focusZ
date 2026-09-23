@@ -91,7 +91,7 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
     // bounce back into the overlay.
     const decision = a.keymap.mapEventToAction(.editors, ev);
     if (decision.build_index) |idx| {
-        @import("../build_panel.zig").runBuildIndex(a, a.window.hwnd, idx);
+        @import("../build_run.zig").runBuildIndex(a, a.window.hwnd, idx);
         return true;
     }
     if (decision.action) |action| {
