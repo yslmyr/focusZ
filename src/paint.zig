@@ -202,13 +202,13 @@ fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
 const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
 
 fn renderSegTokensIntoStrip(a: *App, ctx: SegTokensCtx) void {
-    drawSegTokens(a, ctx.content, ctx.s, ctx.e, 0.0, 0.0);
+    drawTokens(a, ctx.content, ctx.s, ctx.e, 0.0, 0.0, false);
 }
 
 const LineTokensCtx = struct { content: []const u8 };
 
 fn renderLineTokensIntoStrip(a: *App, ctx: LineTokensCtx) void {
-    drawLineTokens(a, ctx.content, 0.0, 0.0);
+    drawTokens(a, ctx.content, 0, ctx.content.len, 0.0, 0.0, true);
 }
 
 pub fn ensureBackBuffer(a: *App, hdc: w.HDC, bw: i32, bh: i32) bool {
@@ -656,23 +656,146 @@ pub fn syncImeFont(a: *App) void {
 /// Wrapped-mode line rendering: walks logical lines, splits into segments,
 /// draws each on its own visual row (number/current-line/selection/find/
 /// tokens clipped per segment).
-/// Tokens of `content[s..e]` (a wrap segment), drawn at (tx0, y).
-pub fn drawSegTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y: f32) void {
+/// Tokens of content[s..e] drawn at (tx0, y) — ONE implementation for both
+/// layouts (architecture review 2026-09-26, B1). merge=true (unwrapped
+/// rows) folds adjacent same-brush tokens into a single DrawString (each
+/// DrawString pays full layout cost, and most bytes of a code line are one
+/// color); merge=false (wrapped segments) clips each token to the window
+/// and re-measures the prefix inside it.
+pub fn drawTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y: f32, comptime merge: bool) void {
     var toks: [64]highlight.Token = undefined;
     const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
-    var t: usize = 0;
-    while (t < nt) : (t += 1) {
-        const tok = toks[t];
-        if (tok.start >= e) break;
-        if (tok.start + tok.len <= s) continue;
-        const vis_s = @max(tok.start, s);
-        const vis_e = @min(tok.start + tok.len, e);
-        const prefix = a.renderer.measureText(content[s..vis_s]);
-        const brush = a.renderer.tokenBrush(tok.kind);
-        a.renderer.drawText(content[vis_s..vis_e], tx0 + prefix, y, brush);
-    }
     if (nt == 0) {
         a.renderer.drawText(content[s..e], tx0, y, a.renderer.white_brush);
+        return;
+    }
+    if (merge) {
+        var tx = tx0;
+        var i: usize = 0;
+        while (i < nt) {
+            const brush = a.renderer.tokenBrush(toks[i].kind);
+            var j = i;
+            while (j + 1 < nt and a.renderer.tokenBrush(toks[j + 1].kind) == brush) : (j += 1) {}
+            const seg = content[toks[i].start .. toks[j].start + toks[j].len];
+            a.renderer.drawText(seg, tx, y, brush);
+            tx += a.renderer.measureText(seg);
+            i = j + 1;
+        }
+    } else {
+        var t: usize = 0;
+        while (t < nt) : (t += 1) {
+            const tok = toks[t];
+            if (tok.start >= e) break;
+            if (tok.start + tok.len <= s) continue;
+            const vis_s = @max(tok.start, s);
+            const vis_e = @min(tok.start + tok.len, e);
+            const prefix = a.renderer.measureText(content[s..vis_s]);
+            const brush = a.renderer.tokenBrush(tok.kind);
+            a.renderer.drawText(content[vis_s..vis_e], tx0 + prefix, y, brush);
+        }
+    }
+}
+
+/// Row decorations shared by both layouts (architecture review 2026-09-26,
+/// B1): current-line highlight, selection rectangles and find matches, all
+/// measured against one row's visible byte window [s, e) WITHIN the line —
+/// the wrapped pipeline passes the segment's window, the unwrapped pipeline
+/// the whole line (s=0, e=content.len). Cursor anchors are absolute buffer
+/// bytes, offset by `line_start` here. The two copies had already drifted
+/// once (the wrapped selection byte base, 2026-09-23 P1).
+fn drawRowDecorations(
+    a: *App,
+    content: []const u8,
+    s: usize,
+    e: usize,
+    line: usize,
+    line_start: usize,
+    cursor_lc: anytype,
+    all_cursors: []Editor.CursorPos,
+    cursor_n: usize,
+    y: f32,
+    lh: f32,
+) void {
+    // current line highlight (every segment row in wrap mode)
+    if (line == cursor_lc.line) {
+        a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
+            a,
+        ), y, a.layout.draw_w - gutterWidth(
+            a,
+        ), lh, a.renderer.current_line_brush);
+    }
+
+    // selections, clipped to the window (measurements start at the window's
+    // first byte, so every row's prefix is its own)
+    for (all_cursors[0..cursor_n]) |cp| {
+        if (cp.anchor == cp.cursor) continue;
+        const cs = @min(cp.anchor, cp.cursor);
+        const ce = @max(cp.anchor, cp.cursor);
+        const rs = @max(cs, line_start + s);
+        const re = @min(ce, line_start + e);
+        if (re <= rs) continue;
+        const col0 = rs - (line_start + s);
+        const col1 = re - (line_start + s);
+        const x0 = textOriginX(
+            a,
+        ) + measurePrefix(a, content[s .. s + col0], col0);
+        const x1 = textOriginX(
+            a,
+        ) + measurePrefix(a, content[s .. s + col1], col1);
+        a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.selection_brush);
+    }
+
+    // find highlights within the window
+    if (a.overlay.find_len > 0) {
+        const needle = a.overlay.find_text[0..a.overlay.find_len];
+        var from: usize = s;
+        while (from < e) {
+            if (e - from < needle.len) break;
+            if (std.mem.indexOf(u8, content[from..e], needle)) |idx| {
+                const abs = from + idx;
+                const x0 = textOriginX(
+                    a,
+                ) + measurePrefix(a, content[s..abs], abs - s);
+                const x1 = textOriginX(
+                    a,
+                ) + measurePrefix(a, content[s .. abs + needle.len], abs + needle.len - s);
+                a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.search_brush);
+                from = abs + needle.len;
+            } else break;
+        }
+    }
+}
+
+/// Indent guides (focus draw.jai): level = (visual_indent-1)/tab_size,
+/// blank lines inherit the previous line's level; a 1px guide per level.
+/// Shared by both layouts (B1) — it used to exist only in the unwrapped
+/// loop; the wrapped pipeline now draws it on the line's FIRST segment row.
+fn drawIndentGuides(a: *App, content: []const u8, y: f32, lh: f32) void {
+    if (!a.window.show_indent_guides) return;
+    // local clamp: config already clamps, this guards a painter
+    // default of 0 (division by zero, adversarial review r2 P1-2).
+    const tab = @max(1, a.painter.tab_size);
+    var indent: usize = 0;
+    var only_ws = true;
+    for (content) |ch| {
+        if (ch == ' ') {
+            indent += 1;
+        } else if (ch == '\t') {
+            indent += tab;
+        } else {
+            only_ws = false;
+            break;
+        }
+    }
+    if (!only_ws) a.window.indent_current = if (indent > 0) (indent - 1) / tab else null;
+    if (a.window.indent_current) |n| {
+        var gi: usize = 0;
+        while (gi <= n) : (gi += 1) {
+            const gx = textOriginX(
+                a,
+            ) + @as(f32, @floatFromInt(gi * a.painter.tab_size)) * a.viewport.char_advance;
+            a.renderer.fillRect(gx, y, 1.0, lh, a.renderer.indent_guide_brush);
+        }
     }
 }
 
@@ -726,60 +849,22 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
             const s = seg_starts[seg];
             const e = if (seg + 1 < nsegs) seg_starts[seg + 1] else content.len;
 
-            // current line highlight (each segment row)
-            if (line == cursor_lc.line) {
-                a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
-                    a,
-                ), y, a.layout.draw_w - gutterWidth(
-                    a,
-                ), lh, a.renderer.current_line_brush);
-            }
-
-            // selections (clipped to segment). s/e are offsets WITHIN the
-            // line, so the segment's byte span is [start+s, start+e) — the
-            // old clip to [start, start+(e-s)) measured every segment after
-            // the first from the line start and dropped its selections
-            // (architecture review 2026-09-23, P1 折行选区裁剪).
-            for (all_cursors[0..cursor_n]) |cp| {
-                if (cp.anchor == cp.cursor) continue;
-                const cs = @min(cp.anchor, cp.cursor);
-                const ce = @max(cp.anchor, cp.cursor);
-                const rs = @max(cs, start + s);
-                const re = @min(ce, start + e);
-                if (re <= rs) continue;
-                const col0 = rs - (start + s);
-                const col1 = re - (start + s);
-                const x0 = textOriginX(
-                    a,
-                ) + measurePrefix(a, content[s .. s + col0], col0);
-                const x1 = textOriginX(
-                    a,
-                ) + measurePrefix(a, content[s .. s + col1], col1);
-                a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.selection_brush);
-            }
+            // shared row decorations (B1): current line / selections / find
+            // highlights, clipped to this segment's byte window within the
+            // line. s/e are offsets WITHIN the line, so the segment's byte
+            // span is [start+s, start+e) — the old clip to [start,
+            // start+(e-s)) measured every segment after the first from the
+            // line start and dropped its selections (architecture review
+            // 2026-09-23, P1 折行选区裁剪; now one implementation for both
+            // layouts, 2026-09-26 B1).
+            drawRowDecorations(a, content, s, e, line, start, cursor_lc, all_cursors, cursor_n, y, lh);
 
             // line number on the first segment only (cached strip)
             if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
 
-            // find highlights within the segment
-            if (a.overlay.find_len > 0) {
-                const needle = a.overlay.find_text[0..a.overlay.find_len];
-                var from: usize = s;
-                while (from < e) {
-                    if (e - from < needle.len) break;
-                    if (std.mem.indexOf(u8, content[from..e], needle)) |idx| {
-                        const abs = from + idx;
-                        const x0 = textOriginX(
-                            a,
-                        ) + measurePrefix(a, content[s..abs], abs - s);
-                        const x1 = textOriginX(
-                            a,
-                        ) + measurePrefix(a, content[s .. abs + needle.len], abs + needle.len - s);
-                        a.renderer.fillRect(x0, y, x1 - x0, lh, a.renderer.search_brush);
-                        from = abs + needle.len;
-                    } else break;
-                }
-            }
+            // indent guides on the line's first segment row (B1: shared with
+            // the unwrapped loop; the ladder belongs to the line's head)
+            if (seg == 0) drawIndentGuides(a, content, y, lh);
 
             // tokens clipped to the segment (cached strip keyed by content +
             // segment index + wrap width, so resizing re-wraps to new keys)
@@ -793,38 +878,14 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
                 if (!getOrRenderStrip(a, key, sw, sh, textOriginX(
                     a,
                 ), y, SegTokensCtx, .{ .content = content, .s = s, .e = e }, renderSegTokensIntoStrip)) {
-                    drawSegTokens(a, content, s, e, textOriginX(
+                    drawTokens(a, content, s, e, textOriginX(
                         a,
-                    ), y);
+                    ), y, false);
                 }
             }
 
             row += 1;
         }
-    }
-}
-
-/// Tokenized line content, drawn at (tx0, y). Used both on-screen and inside
-/// strip rendering (tx0=0 there). Adjacent tokens with the same brush merge
-/// into one DrawString (most bytes of a code line are one color, and each
-/// GDI+ DrawString call pays full layout cost).
-pub fn drawLineTokens(a: *App, content: []const u8, tx0: f32, y: f32) void {
-    var toks: [64]highlight.Token = undefined;
-    const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
-    if (nt == 0) {
-        a.renderer.drawText(content, tx0, y, a.renderer.white_brush);
-        return;
-    }
-    var tx = tx0;
-    var i: usize = 0;
-    while (i < nt) {
-        const brush = a.renderer.tokenBrush(toks[i].kind);
-        var j = i;
-        while (j + 1 < nt and a.renderer.tokenBrush(toks[j + 1].kind) == brush) : (j += 1) {}
-        const seg = content[toks[i].start .. toks[j].start + toks[j].len];
-        a.renderer.drawText(seg, tx, y, brush);
-        tx += a.renderer.measureText(seg);
-        i = j + 1;
     }
 }
 
@@ -891,7 +952,6 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 a,
             ) + @as(f32, @floatFromInt(line - a.workspace.editor.viewport.scroll_line)) * lh + a.workspace.editor.viewport.scroll_yoff;
             const start = a.workspace.buffer.lineColToByte(line, 0);
-            const end = a.workspace.buffer.lineColToByte(line, std.math.maxInt(usize));
             var content_heap: ?[]u8 = null;
             defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
             const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
@@ -914,87 +974,12 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             ), a.layout.draw_h);
             defer a.renderer.popClip();
 
-            // current line highlight
-            if (line == cursor_lc.line) {
-                a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
-                    a,
-                ), y, a.layout.draw_w - gutterWidth(
-                    a,
-                ), lineHeight(
-                    a,
-                ), a.renderer.current_line_brush);
-            }
-
-            // indent guides (focus draw.jai): level = (visual_indent-1)/a.painter.tab_size,
-            // blank lines inherit the previous line's level; a 1px guide per level.
-            if (a.window.show_indent_guides) {
-                // local clamp: config already clamps, this guards a painter
-                // default of 0 (division by zero, adversarial review r2 P1-2).
-                const tab = @max(1, a.painter.tab_size);
-                var indent: usize = 0;
-                var only_ws = true;
-                for (content) |ch| {
-                    if (ch == ' ') {
-                        indent += 1;
-                    } else if (ch == '\t') {
-                        indent += tab;
-                    } else {
-                        only_ws = false;
-                        break;
-                    }
-                }
-                if (!only_ws) a.window.indent_current = if (indent > 0) (indent - 1) / tab else null;
-                if (a.window.indent_current) |n| {
-                    var gi: usize = 0;
-                    while (gi <= n) : (gi += 1) {
-                        const gx = textOriginX(
-                            a,
-                        ) + @as(f32, @floatFromInt(gi * a.painter.tab_size)) * a.viewport.char_advance;
-                        a.renderer.fillRect(gx, y, 1.0, lineHeight(
-                            a,
-                        ), a.renderer.indent_guide_brush);
-                    }
-                }
-            }
-
-            // selection highlight: every cursor's selection intersecting this line
-            for (all_cursors[0..cursor_n]) |cp| {
-                if (cp.anchor == cp.cursor) continue;
-                const s = @min(cp.anchor, cp.cursor);
-                const e = @max(cp.anchor, cp.cursor);
-                if (s >= end or e <= start) continue;
-                const col_start = @max(s, start) - start;
-                const col_end = @min(e, end) - start;
-                const x0 = textOriginX(
-                    a,
-                ) + measurePrefix(a, content, col_start);
-                const x1 = textOriginX(
-                    a,
-                ) + measurePrefix(a, content, col_end);
-                a.renderer.fillRect(x0, y, x1 - x0, lineHeight(
-                    a,
-                ), a.renderer.selection_brush);
-            }
-
-            // find-match highlights (under text)
-            if (a.overlay.find_len > 0) {
-                const needle = a.overlay.find_text[0..a.overlay.find_len];
-                var search_from: usize = 0;
-                while (std.mem.indexOf(u8, content[search_from..], needle)) |idx| {
-                    const abs = search_from + idx;
-                    const x0 = textOriginX(
-                        a,
-                    ) + measurePrefix(a, content, abs);
-                    const x1 = textOriginX(
-                        a,
-                    ) + measurePrefix(a, content, abs + needle.len);
-                    a.renderer.fillRect(x0, y, x1 - x0, lineHeight(
-                        a,
-                    ), a.renderer.search_brush);
-                    search_from = abs + needle.len;
-                    if (search_from >= content.len) break;
-                }
-            }
+            // indent guides (under the selection/find tints, as focus
+            // layers them); drawRowDecorations holds the shared
+            // current-line/selection/find pass (B1: one implementation for
+            // both layouts — the window here is the whole line).
+            drawIndentGuides(a, content, y, lh);
+            drawRowDecorations(a, content, 0, content.len, line, start, cursor_lc, &all_cursors, cursor_n, y, lh);
 
             // line content with syntax highlighting (cached strip: scrolling
             // blits pre-rendered lines, only newly exposed lines rasterize;
@@ -1017,9 +1002,9 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 if (!(strip_covers and getOrRenderStrip(a, key, sw, sh, textOriginX(
                     a,
                 ), y, LineTokensCtx, .{ .content = content }, renderLineTokensIntoStrip))) {
-                    drawLineTokens(a, content, textOriginX(
+                    drawTokens(a, content, 0, content.len, textOriginX(
                         a,
-                    ), y);
+                    ), y, true);
                 }
             }
         }
