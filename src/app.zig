@@ -21,7 +21,7 @@ const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 /// Bumped on every delivery so the title bar always answers "which build?".
-pub const build_stamp = "c9-render-abstraction";
+pub const build_stamp = "d1-review-0926-batches";
 
 /// Posted by the async file loader when its content is ready.
 pub const WM_APP_LOAD_DONE = w.WM_APP + 1;
