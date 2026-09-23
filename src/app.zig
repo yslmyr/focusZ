@@ -10,6 +10,7 @@ const theme_mod = @import("theme.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
 const build = @import("build_system.zig");
+const commands_mod = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
@@ -47,6 +48,16 @@ pub const OverlayKind = enum { none, commands, go_to_line, find, files, confirm,
 /// next paint is full" distinct — conflating them silently dropped every
 /// pump-driven scroll repaint.
 pub const IncKind = enum { none, scroll, scrollbar_only };
+
+/// Strip the search cache's root prefix for display (finder list rows).
+/// Lives on the state root beside the Search state it reads; paint and
+/// search both already import app (architecture review 2026-09-26, A5).
+pub fn displayPath(a: *App, full: []const u8) []const u8 {
+    if (a.search.file_list_root.len > 0 and std.mem.startsWith(u8, full, a.search.file_list_root)) {
+        return full[a.search.file_list_root.len..];
+    }
+    return full;
+}
 
 /// One workspace-search snapshot entry (path borrowed from the file list).
 pub const SearchFile = struct {
@@ -195,6 +206,10 @@ pub const Overlay = struct {
     /// down on, so a release over the SAME row commits it (focus dialog
     /// semantics). Reset by openOverlay/closeOverlay.
     mouse_press: ?usize = null,
+    /// Host hook (paint/overlay 单向化, architecture review 2026-09-26, A5):
+    /// the overlay executes a picked command through this instead of
+    /// importing actions.zig. main.zig points it at actions.executeCommand.
+    commit_command: ?*const fn (a: *App, cmd: commands_mod.Command) void = null,
     chord: enum { none, close_pane, move_editor, split, duplicate } = .none,
 };
 

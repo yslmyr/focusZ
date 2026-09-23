@@ -295,12 +295,8 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
     }
 }
 
-pub fn displayPath(a: *App, full: []const u8) []const u8 {
-    if (a.search.file_list_root.len > 0 and std.mem.startsWith(u8, full, a.search.file_list_root)) {
-        return full[a.search.file_list_root.len..];
-    }
-    return full;
-}
+/// Moved to app.zig beside the Search state it reads (A5); re-exported.
+pub const displayPath = app_mod.displayPath;
 
 /// Enumerate workspace files for the finder/search. Root selection:
 /// 1. directory of the current buffer's file (project-local, focus-style)

@@ -30,7 +30,7 @@ const PaneRect = viewport.PaneRect;
 
 const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
-const invalidate = @import("paint.zig").invalidate;
+const invalidate = app_mod.invalidate;
 pub fn activatePane(a: *App, i: usize) void {
     if (a.layout.panes.items.len == 0) return;
     const idx = @min(i, a.layout.panes.items.len - 1);

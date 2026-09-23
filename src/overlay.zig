@@ -25,7 +25,6 @@ const PaneRect = viewport.PaneRect;
 const afterEdit = @import("editor_manager.zig").afterEdit;
 const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
-const executeCommand = @import("actions.zig").executeCommand;
 const input = @import("input/input.zig");
 const invalidate = app_mod.invalidate;
 const openFile = @import("editor_manager.zig").openFile;
@@ -369,7 +368,9 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
             closeOverlay(
                 a,
             );
-            executeCommand(a, cmd);
+            // Host hook instead of actions.executeCommand (paint/overlay
+            // 单向化): main.zig points this at the typed entry point.
+            if (a.overlay.commit_command) |commit| commit(a, cmd);
         },
         .confirm => {
             // Enter defaults to the SAFE choice (the dialog's focused button):
