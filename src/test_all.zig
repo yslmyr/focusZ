@@ -6,6 +6,7 @@ test {
     _ = @import("buffer.zig");
     _ = @import("field.zig");
     _ = @import("render/hash.zig");
+    _ = @import("token.zig");
     _ = @import("theme.zig");
     _ = @import("commands.zig");
     _ = @import("highlight.zig");

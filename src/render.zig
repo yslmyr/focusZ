@@ -12,7 +12,7 @@ const wchar = @import("wchar.zig");
 
 pub const gdip = @import("c.zig").w;
 const Theme = @import("theme.zig").Theme;
-const highlight = @import("highlight.zig");
+const highlight = @import("token.zig");
 const token_kind_count = @typeInfo(highlight.TokenKind).@"enum".fields.len;
 
 // Font metrics (focus defaults: Fira Code, 14pt, line height scale 120%).

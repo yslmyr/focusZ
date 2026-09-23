@@ -11,29 +11,11 @@ const langs_data = @import("langs_data.zig");
 /// languages (architecture review 2026-09-23, P2 语言状态).
 pub var active_lang: ?*const langs_data.Lang = null;
 
-pub const TokenKind = enum {
-    normal, // code_default: whitespace / characters with no better class
-    identifier, // code_identifier
-    keyword, // code_keyword
-    type, // code_type
-    value, // code_value: null/true/false, ALL_CAPS constants
-    modifier, // code_modifier
-    attribute, // code_attribute: @builtin / #directive
-    function, // code_function: word immediately followed by '('
-    punctuation, // code_punctuation
-    operation, // code_operation
-    string, // code_string_literal
-    char_literal, // code_char_literal
-    number, // code_number
-    comment, // code_comment
-    multiline_comment, // code_multiline_comment
-};
-
-pub const Token = struct {
-    start: usize, // byte offset in the line
-    len: usize, // byte length
-    kind: TokenKind,
-};
+// Token model lives in the bottom-layer token.zig (render.zig classifies
+// colors without importing the tokenizer; architecture review 2026-09-26,
+// A5). Re-exported here for the tokenizer's users.
+pub const TokenKind = @import("token.zig").TokenKind;
+pub const Token = @import("token.zig").Token;
 
 /// Keywords shared by Zig/C-family languages (used when no language is
 /// detected; focus's per-language KEYWORDS otherwise).

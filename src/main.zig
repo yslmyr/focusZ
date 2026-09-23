@@ -671,7 +671,7 @@ pub fn main() !void {
     a.palette.on_close = search.freeSearchCache;
     a.palette.on_project = search.onProjectPick;
     try a.palette.create(a, win.handle);
-    try a.notify.create(a, win.handle);
+    try a.notify.create(a.theme, win.handle);
     // Long-lived measure context on the stable window DC (CS_OWNDC).
     // MUST be ready before win.show(): the first WM_PAINT measures line
     // numbers, and a missing context would misplace them (click repaint

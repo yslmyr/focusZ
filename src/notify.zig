@@ -37,10 +37,14 @@ pub const Notify = struct {
 
     /// Create the hidden popup once at startup (focus: widgets are created
     /// with the window, shown on demand).
-    pub fn create(self: *Notify, a: *App, owner: w.HWND) !void {
+    /// Takes the theme by value instead of *App: notify stays OUT of the
+    /// upper-module strongly-connected component (app imports the Notify
+    /// TYPE; this file needs nothing back — architecture review 2026-09-26,
+    /// A5 first-PR edge break alongside the TokenKind extraction).
+    pub fn create(self: *Notify, theme: @import("theme.zig").Theme, owner: w.HWND) !void {
         self.owner = owner;
         try self.renderer.startup();
-        try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
+        try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme);
 
         var class_buf: [64:0]u16 = @splat(0);
         try platform.registerToolWindowClass(&class_buf, "FocusedNotify", proc);
