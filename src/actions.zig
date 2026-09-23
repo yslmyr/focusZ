@@ -248,6 +248,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
             paint.invalidate(a, hwnd);
         },
+        // .open_entry / .open_entry_in_side_pane committed the removed
+        // in-window files overlay; the palette window handles its own Enter.
+        .open_entry, .open_entry_in_side_pane => {},
         .move_down => {
             if (a.layout.line_wrap) viewport.moveDownVisual(a, shift) else a.workspace.editor.moveDown(shift);
         },
@@ -475,15 +478,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         ) - 1) % viewport.paneCount(
             a,
         )),
-        .open_entry => {
-            if (a.overlay.kind == .files) overlay.overlayCommit(a, hwnd);
-        },
-        .open_entry_in_side_pane => {
-            if (a.overlay.kind == .files) {
-                editor_manager.splitPane(a, false);
-                overlay.overlayCommit(a, hwnd);
-            }
-        },
         .switch_to_left_pane, .switch_to_top_pane => editor_manager.activatePane(a, 0),
         .switch_to_right_pane, .switch_to_bottom_pane, .switch_to_side_pane => editor_manager.activatePane(a, @min(1, a.layout.panes.items.len - 1)),
         .switch_to_pane_1 => editor_manager.activatePane(a, 0),
@@ -763,19 +757,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
 
         // ---- file dialog / search dialog aux actions ----
-        .open_entry_in_explorer => {
-            if (a.overlay.kind == .files and a.search.file_list.len > 0 and a.overlay.select < a.search.file_list.len) {
-                const p = a.search.file_list[a.overlay.select];
-                const full = if (a.search.file_list_root.len > 0)
-                    (std.fs.path.join(a.allocator, &.{ a.search.file_list_root, p }) catch return)
-                else
-                    a.allocator.dupe(u8, p) catch return;
-                defer a.allocator.free(full);
-                var wbuf: [1024:0]u16 = @splat(0);
-                _ = wchar.toUtf16Z(wbuf[0..], full) catch return;
-                platform.openPath(@ptrCast(&wbuf));
-            }
-        },
         .toggle_case_sensitive, .toggle_whole_word, .toggle_regex_search => {
             // These act on the open search dialog (focus). P4: a DIRECT call
             // instead of posting a synthetic WM_SYSKEYDOWN back into our own

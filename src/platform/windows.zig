@@ -273,6 +273,19 @@ pub fn queryFrequency() u64 {
     return @intCast(li.QuadPart);
 }
 
+/// True when the clipboard is currently openable by ANY caller (a probe:
+/// OpenClipboard + immediate CloseClipboard). Distinguishes "another
+/// process wedged the clipboard machine-wide" (environment - tests skip)
+/// from "our own copy path is broken" (a real failure the tests must
+/// report, rectification round test-guard note).
+pub fn clipboardAccessible() bool {
+    if (w.OpenClipboard(null) != 0) {
+        _ = w.CloseClipboard();
+        return true;
+    }
+    return false;
+}
+
 /// OpenClipboard with a bounded retry. Sole ownership is momentary and racy:
 /// any clipboard manager, another editor window, or a process being torn down
 /// can hold it for a few ms, and the old single-shot call dropped the copy on

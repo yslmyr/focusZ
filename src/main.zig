@@ -714,7 +714,6 @@ pub fn main() !void {
     // Floating command palette window (focus-style separate window).
     // The palette's context-free callbacks reach the App through this
     // pointer (ap() in this file).
-    a.overlay.commit_command = actions.executeCommand;
     a.palette.on_command = paletteCommandHost;
     a.palette.on_file = paletteOpenFileHost;
     a.palette.run_search = runSearchHost;

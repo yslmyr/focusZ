@@ -36,48 +36,21 @@ fn barHeight(a: *App) f32 {
 
 /// Rows currently in the list (commands: capped at 16 like paintOverlay, files
 /// at 128); the other kinds have no list.
-pub fn listCount(a: *App) usize {
-    return switch (a.overlay.kind) {
-        .commands => blk: {
-            var list: [16]commands.Command = undefined;
-            break :blk filteredCommands(a, &list);
-        },
-        .files => blk: {
-            var list: [128][]const u8 = undefined;
-            break :blk filteredFiles(a, &list);
-        },
-        else => 0,
-    };
-}
-
 pub fn box(a: *App) Rect {
+    // The input bar is the whole overlay (the old in-window command/file
+    // LIST kinds never opened here - the palette window owns those flows,
+    // FINDINGS #13 - and their machinery was removed).
     const cw: f32 = @floatFromInt(a.window.client_w);
     const ch: f32 = @floatFromInt(a.window.client_h);
     const bar = barHeight(a);
     const base_y = ch - viewport.statusBarHeight(a);
-    var top = base_y - (if (a.overlay.kind == .replace) bar * 2.0 else bar);
-    top -= @as(f32, @floatFromInt(listCount(a))) * viewport.lineHeight(a);
+    const top = base_y - (if (a.overlay.kind == .replace) bar * 2.0 else bar);
     return .{ .x = 0, .y = top, .w = cw, .h = base_y - top };
 }
 
 pub fn contains(a: *App, x: i32, y: i32) bool {
     if (a.overlay.kind == .none) return false;
     return viewport.rectContains(box(a), @floatFromInt(x), @floatFromInt(y));
-}
-
-/// List row under a client point (commands / files), or null outside the list.
-pub fn rowAt(a: *App, x: i32, y: i32) ?usize {
-    const n = listCount(a);
-    if (n == 0) return null;
-    const r = box(a);
-    const lh = viewport.lineHeight(a);
-    if (lh <= 0) return null;
-    const fx: f32 = @floatFromInt(x);
-    const fy: f32 = @floatFromInt(y);
-    const list_h = @as(f32, @floatFromInt(n)) * lh;
-    if (!viewport.rectContains(.{ .x = r.x, .y = r.y, .w = r.w, .h = list_h }, fx, fy)) return null;
-    const row: usize = @intFromFloat((fy - r.y) / lh);
-    return if (row < n) row else null;
 }
 
 /// One event while an overlay is open. The overlay owns the keyboard (focus:
@@ -88,8 +61,12 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
         .keyboard => if (ev.pressed) handleKey(a, ev) else true,
         .text_input => handleText(a, @intCast(ev.utf32)),
         .mouse_button => blk: {
-            if (ev.button != .mouse_left) break :blk true;
-            break :blk if (ev.pressed) mousePress(a, ev) else mouseRelease(a, ev);
+            if (ev.button != .mouse_left or !ev.pressed) break :blk true;
+            // focus dialogs dismiss on an OUTSIDE click; a click inside the
+            // input bar is consumed (the old in-window list selection is
+            // gone with the .commands/.files kinds)
+            if (!contains(a, ev.x, ev.y)) closeOverlay(a);
+            break :blk true;
         },
         .mouse_dblclick => true, // double clicks never reach the editor below
         else => false,
@@ -100,26 +77,12 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
 pub fn handleKey(a: *App, ev: input.Event) bool {
     const hwnd = a.window.hwnd;
     const vk = ev.vk;
-    var cmd_count: usize = 0;
-    var cmd_list: [16]commands.Command = undefined;
-    if (a.overlay.kind == .commands) cmd_count = filteredCommands(a, &cmd_list);
-    var file_count: usize = 0;
-    var file_list: [128][]const u8 = undefined;
-    if (a.overlay.kind == .files) file_count = filteredFiles(a, &file_list);
-    const list_count = @max(cmd_count, file_count);
     switch (vk) {
         w.VK_ESCAPE => closeOverlay(a),
         w.VK_RETURN => overlayCommit(a, hwnd),
         w.VK_BACK => overlayBackspace(a),
         w.VK_TAB => {
             if (a.overlay.kind == .replace) a.overlay.field ^= 1;
-        },
-        w.VK_PRIOR, w.VK_NEXT => {},
-        w.VK_UP => {
-            if (a.overlay.select > 0) a.overlay.select -= 1;
-        },
-        w.VK_DOWN => {
-            if (a.overlay.select + 1 < list_count) a.overlay.select += 1;
         },
         'A' => {
             // Alt+A in the replace overlay = replace all
@@ -181,59 +144,21 @@ pub fn handleText(a: *App, cp: u16) bool {
             // overlay's field through the WM_CHAR path. The controlled driver
             // asserts on this line for direct (non-IME, non-paste) typing.
             render.trace("overlay text cp=0x{X} bytes={d} kind={s}", .{ cp, s.len, @tagName(a.overlay.kind) });
-            const inserted = if (into_replace)
+            _ = if (into_replace)
                 field.insert(&a.overlay.replace_text, &a.overlay.replace_len, s)
             else
                 field.insert(&a.overlay.text, &a.overlay.len, s);
-            if (inserted) a.overlay.select = 0; // uniform edit reset (B3): the replace field used to keep a stale one
             invalidate(a, hwnd);
         }
     }
     return true;
 }
 
-/// Press: select the row under the pointer (commands / files); a press OUTSIDE
-/// the box closes the overlay (focus dialogs dismiss on an outside click).
-fn mousePress(a: *App, ev: input.Event) bool {
-    const hwnd = a.window.hwnd;
-    if (!contains(a, ev.x, ev.y)) {
-        closeOverlay(a);
-        invalidate(a, hwnd);
-        return true;
-    }
-    if (rowAt(a, ev.x, ev.y)) |row| {
-        a.overlay.mouse_press = row;
-        if (a.overlay.select != row) {
-            a.overlay.select = row;
-            invalidate(a, hwnd);
-        }
-    }
-    return true;
-}
-
-/// Release over the SAME row commits it (focus dialog semantics: press selects,
-/// release over the same row activates).
-fn mouseRelease(a: *App, ev: input.Event) bool {
-    const hwnd = a.window.hwnd;
-    const pressed = a.overlay.mouse_press orelse return true;
-    a.overlay.mouse_press = null;
-    if (rowAt(a, ev.x, ev.y)) |row| {
-        if (row == pressed) {
-            a.overlay.select = row;
-            overlayCommit(a, hwnd);
-            return true;
-        }
-    }
-    if (a.overlay.kind != .none) invalidate(a, hwnd);
-    return true;
-}
 pub fn openOverlay(a: *App, kind: OverlayKind) void {
     a.overlay.kind = kind;
     a.overlay.len = 0;
-    a.overlay.select = 0;
     a.overlay.field = 0;
     a.overlay.replace_len = 0;
-    a.overlay.mouse_press = null;
     a.window.last_input_tick = platform.nowTicks();
     // Opening an overlay is a visible change, and nothing else repaints an
     // idle window (no caret timer; the disk poll only paints on a state
@@ -247,35 +172,6 @@ pub fn openOverlay(a: *App, kind: OverlayKind) void {
 pub fn closeOverlay(a: *App) void {
     a.overlay.kind = .none;
     a.overlay.len = 0;
-    a.overlay.mouse_press = null;
-}
-
-/// Collect commands matching the current overlay text into out; returns count.
-pub fn filteredCommands(a: *App, out: []commands.Command) usize {
-    const pattern = a.overlay.text[0..a.overlay.len];
-    var n: usize = 0;
-    for (commands.all_commands) |cmd| {
-        if (n >= out.len) break;
-        if (commands.fuzzyMatch(pattern, cmd.name)) {
-            out[n] = cmd;
-            n += 1;
-        }
-    }
-    return n;
-}
-
-/// Files matching the overlay pattern; returns count. Display strips the root.
-pub fn filteredFiles(a: *App, out: [][]const u8) usize {
-    const pattern = a.overlay.text[0..a.overlay.len];
-    var n: usize = 0;
-    for (a.search.file_list) |f| {
-        if (n >= out.len) break;
-        if (commands.fuzzyMatch(pattern, f)) {
-            out[n] = f;
-            n += 1;
-        }
-    }
-    return n;
 }
 
 pub fn overlayBackspace(a: *App) void {
@@ -284,7 +180,6 @@ pub fn overlayBackspace(a: *App) void {
     } else {
         field.backspace(&a.overlay.text, &a.overlay.len);
     }
-    a.overlay.select = 0; // uniform edit reset (B3): the replace field used to keep a stale one
 }
 
 /// Paste the clipboard into the active overlay input field (find/replace/
@@ -302,7 +197,6 @@ pub fn overlayPaste(a: *App) void {
     const buf = if (into_replace) &a.overlay.replace_text else &a.overlay.text;
     const len = if (into_replace) &a.overlay.replace_len else &a.overlay.len;
     field.pasteBytes(buf, len, text);
-    a.overlay.select = 0;
 }
 
 /// Find the next occurrence of app.overlay.find_text after the cursor; wraps around.
@@ -346,46 +240,11 @@ pub fn findNextMatch(a: *App) void {
 
 pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
     switch (a.overlay.kind) {
-        .commands => {
-            var list: [16]commands.Command = undefined;
-            const n = filteredCommands(a, &list);
-            if (n == 0) {
-                closeOverlay(
-                    a,
-                );
-                invalidate(a, hwnd);
-                return;
-            }
-            const idx = @min(a.overlay.select, n - 1);
-            const cmd = list[idx];
-            closeOverlay(
-                a,
-            );
-            // Host hook instead of actions.executeCommand (paint/overlay
-            // 单向化): main.zig points this at the typed entry point.
-            // main installs it during startup; a null here means a command
-            // commit would be SILENTLY dropped, so that is a wiring bug.
-            std.debug.assert(a.overlay.commit_command != null);
-            if (a.overlay.commit_command) |commit| commit(a, cmd);
-        },
         .confirm => {
             // Enter defaults to the SAFE choice (the dialog's focused button):
             // cancel the close and take the confirm down.
             a.confirm.close(.cancel);
             a.overlay.kind = .none;
-            invalidate(a, hwnd);
-        },
-        .files => {
-            var list: [128][]const u8 = undefined;
-            const n = filteredFiles(a, &list);
-            closeOverlay(
-                a,
-            );
-            if (n > 0) {
-                const idx = @min(a.overlay.select, n - 1);
-                openFile(a, list[idx]) catch {};
-                afterEdit(a, hwnd);
-            }
             invalidate(a, hwnd);
         },
         .find => {

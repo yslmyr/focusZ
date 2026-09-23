@@ -437,10 +437,8 @@ pub const CaretPos = struct { x: i32, y: i32 };
 /// text starts.
 pub fn overlayPrompt(kind: app_mod.OverlayKind) []const u8 {
     return switch (kind) {
-        .commands => "\u{276F} ",
         .go_to_line => "Go to line: ",
         .find, .replace => "Find: ", // the replace row has its own prompt below
-        .files => "Open file: ",
         .confirm => "Unsaved changes. Close anyway? (Y/N)",
         .none => "",
     };
@@ -1240,52 +1238,6 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
     // overlay.box() — the two must never drift (architecture review 2026-09-23).
     const obox = overlay_mod.box(a);
     const base_y = obox.y + obox.h; // bottom of the overlay stack
-
-    // Command list above the input bar.
-    if (a.overlay.kind == .commands or a.overlay.kind == .files) {
-        if (a.overlay.kind == .commands) {
-            var list: [16]commands.Command = undefined;
-            const n = filteredCommands(a, &list);
-            const list_top = obox.y;
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                const y = list_top + @as(f32, @floatFromInt(i)) * lh;
-                if (i == a.overlay.select) {
-                    a.renderer.fillRect(0, y, @as(f32, @floatFromInt(wpx)), lh, a.renderer.selection_brush);
-                }
-                const label = list[i].name;
-                a.renderer.drawText(label, padLeft(
-                    a,
-                ) * 2, y + padTop(
-                    a,
-                ), a.renderer.white_brush);
-                const hk = list[i].hotkey;
-                const hk_w = a.renderer.measureText(hk);
-                a.renderer.drawText(hk, @as(f32, @floatFromInt(wpx)) - hk_w - padLeft(
-                    a,
-                ) * 2, y + padTop(
-                    a,
-                ), a.renderer.line_no_brush);
-            }
-        } else {
-            var list: [128][]const u8 = undefined;
-            const n = filteredFiles(a, &list);
-            const list_top = obox.y;
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                const y = list_top + @as(f32, @floatFromInt(i)) * lh;
-                if (i == a.overlay.select) {
-                    a.renderer.fillRect(0, y, @as(f32, @floatFromInt(wpx)), lh, a.renderer.selection_brush);
-                }
-                const label = displayPath(a, list[i]);
-                a.renderer.drawText(label, padLeft(
-                    a,
-                ) * 2, y + padTop(
-                    a,
-                ), a.renderer.white_brush);
-            }
-        }
-    }
 
     // Input bar at the bottom (above status bar).
     const bar_y = base_y - bar_h;

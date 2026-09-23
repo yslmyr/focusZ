@@ -411,6 +411,14 @@ pub fn loadConfig(a: *App) void {
     }
     a.build_commands = &.{};
 
+    // Value settings reset to focus DEFAULTS before each successful apply:
+    // without this, a value the OLD project set persisted after switching to
+    // one that does not set it (跨项目串味, rectification re-review
+    // #config:373). The merge already layered global < project.
+    a.window.show_line_numbers = true;
+    a.window.show_indent_guides = false;
+    a.painter.tab_size = 4;
+    a.layout.line_wrap = false;
     if (cfg.show_line_numbers) |v| a.window.show_line_numbers = v;
     if (cfg.draw_indent_guides) |v| a.window.show_indent_guides = v;
     if (cfg.line_wrap_by_default) |v| a.layout.line_wrap = v;

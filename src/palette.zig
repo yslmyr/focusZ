@@ -64,6 +64,9 @@ pub const Palette = struct {
     /// resource the palette itself needs (its allocator) is stored directly.
     host: *anyopaque = undefined, // set by self.create()
     allocator: std.mem.Allocator = undefined,
+    /// Guard for the editing paths (paste allocates through `allocator`):
+    /// a bare `Palette{}` has it undefined until create()/test wiring.
+    created: bool = false,
     on_command: ?*const fn (h: *anyopaque, cmd: commands.Command) void = null,
     on_file: ?*const fn (h: *anyopaque, path: []const u8) void = null,
     run_search: ?*const fn (
@@ -186,6 +189,7 @@ pub const Palette = struct {
     pub fn create(self: *Palette, host: *anyopaque, allocator: std.mem.Allocator, theme: @import("theme.zig").Theme, parent: w.HWND) !void {
         self.host = host;
         self.allocator = allocator;
+        self.created = true;
         self.owner = parent;
         try self.renderer.startup();
         try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme);
@@ -504,6 +508,7 @@ pub const Palette = struct {
     /// Single-line field: CR/LF become spaces so a multi-line copy doesn't
     /// wedge the pattern. pub for the field-level paste test.
     pub fn paste(self: *Palette) void {
+        std.debug.assert(self.created); // paste allocates through `allocator` (re-review §6 guard)
         const text = file_io.clipboardReadText(self.hwnd, self.allocator) orelse return;
         defer self.allocator.free(text);
         field.pasteBytes(&self.text_buf, &self.text_len, text);

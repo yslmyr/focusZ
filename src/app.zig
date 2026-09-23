@@ -10,7 +10,6 @@ const theme_mod = @import("theme.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
 const build = @import("build_system.zig");
-const commands_mod = @import("commands.zig");
 const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
 const palette_mod = @import("palette.zig");
@@ -37,7 +36,10 @@ pub const Pane = struct {
 };
 
 /// Overlay kinds (command bar / go-to-line / find / file list / confirm).
-pub const OverlayKind = enum { none, commands, go_to_line, find, files, confirm, replace };
+/// Overlay kinds. The old in-window command/file LIST kinds were removed
+/// (they never opened in this window - the palette window owns those flows,
+/// FINDINGS #13); the palette window keeps its own modes.
+pub const OverlayKind = enum { none, go_to_line, find, confirm, replace };
 
 /// Pending incremental repaint kind (see Painter).
 /// Incremental repaint kind requested since the last paint:
@@ -199,7 +201,6 @@ pub const Overlay = struct {
     kind: OverlayKind = .none,
     text: [256]u8 = undefined,
     len: usize = 0,
-    select: usize = 0, // selected index in the filtered command list
     find_text: [256]u8 = undefined, // last committed find text
     find_len: usize = 0,
     // replace overlay: the replacement text + which of the two fields is
@@ -207,14 +208,6 @@ pub const Overlay = struct {
     replace_text: [256]u8 = undefined,
     replace_len: usize = 0,
     field: u8 = 0,
-    /// In-window list overlays (commands/files): the row the pointer went
-    /// down on, so a release over the SAME row commits it (focus dialog
-    /// semantics). Reset by openOverlay/closeOverlay.
-    mouse_press: ?usize = null,
-    /// Host hook (paint/overlay 单向化, architecture review 2026-09-26, A5):
-    /// the overlay executes a picked command through this instead of
-    /// importing actions.zig. main.zig points it at actions.executeCommand.
-    commit_command: ?*const fn (a: *App, cmd: commands_mod.Command) void = null,
     chord: enum { none, close_pane, move_editor, split, duplicate } = .none,
 };
 

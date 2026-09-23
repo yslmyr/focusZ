@@ -198,7 +198,6 @@ pub const CommandId = enum {
     rotate_panes_clockwise,
     rotate_panes_counterclockwise,
 
-    open_entry_in_explorer,
     toggle_case_sensitive,
     toggle_whole_word,
     toggle_regex_search,
@@ -398,7 +397,6 @@ pub const all_commands = [_]Command{
     .{ .id = .keep_editor, .name = "keep_editor", .hotkey = "" },
     .{ .id = .rotate_panes_clockwise, .name = "rotate_panes_clockwise", .hotkey = "" },
     .{ .id = .rotate_panes_counterclockwise, .name = "rotate_panes_counterclockwise", .hotkey = "" },
-    .{ .id = .open_entry_in_explorer, .name = "open_entry_in_explorer", .hotkey = "Shift+Enter" },
     .{ .id = .toggle_case_sensitive, .name = "toggle_case_sensitive", .hotkey = "Alt+C" },
     .{ .id = .toggle_whole_word, .name = "toggle_whole_word", .hotkey = "Alt+W" },
     .{ .id = .toggle_regex_search, .name = "toggle_regex_search", .hotkey = "Alt+R" },

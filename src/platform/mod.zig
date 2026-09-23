@@ -117,6 +117,7 @@ pub const releaseDC = impl.releaseDC;
 pub const gdiFlush = impl.gdiFlush;
 pub const moduleHandle = impl.moduleHandle;
 pub const registerClass = impl.registerClass;
+pub const clipboardAccessible = impl.clipboardAccessible;
 pub const registerToolWindowClass = impl.registerToolWindowClass;
 pub const exeDirPath = impl.exeDirPath;
 pub const createWindowEx = impl.createWindowEx;
