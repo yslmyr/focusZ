@@ -1,5 +1,49 @@
 # focusZ (Zig + GDI+)
 
+## 复审遗留清理 + A6 首批（2026-09-24）
+
+复审报告遗留清单续整（ebfe9c6 → 97531b3，三笔），构建戳保持 d2-scc-dag。
+
+**批次A 正确性残留九项**（ebfe9c6）：
+1. **#9 wrap 表越界**：rowToLineSeg/lineStartRow 以表长（非 lineCount）
+   为上界 + 空表兜底（realloc 失败的陈旧表此前可 panic/读脏）；
+   rowToLineSeg 非 wrap 短路（一次 PgDn 不再建全文档行表）；
+2. **#10 OVERLAPPED**：读循环 OVERLAPPED/缓冲提为函数级 + 取消后无限期
+   等待（此前取消完成晚于 2s 即写已死栈帧）；
+3. regex 解析改 arena：部分解析树泄漏（三类语法错误全中）整体消灭，
+   freeTree 删除；Class 数据保持长生命周期 alloc（双轨制）；
+4. **OOM 洞**：insertText/deleteRangeRecorded 改「先记账后变异」——
+   pushUndo 失败不再留「已改、无 undo、dirty=false」半应用态；
+5. splitPane panes.append 失败补 deinit 重复 Editor；6. openFile content
+   defer 全路径释放；7. delete/move_current_file 旧路径泄漏补 free；
+8. 折行滚动条几何改 totalVisualRows（thumb 4 倍偏差/拖动落点偏修）。
+
+**批次B 清场**（206d620）：
+9. **41 处零引用 import 扫描删除**（12 文件；首轮脚本 off-by-one 误删
+   邻行，按 git diff -U0 恢复后以修正扫描器收敛）；
+10. 退出资源补齐：themes.list/search.cache/closed_paths/wrap_first_row
+    释放 + palette/notify renderer shutdown；
+11. A8 代码内别名随文件名（build_run/translate）；palette 底栏
+    「self.results」文案修正；strips 注释 512；platform.dpiScale 死代码
+    删除；overlay commit_command 非空 assert。
+
+**批次C A6 首批**（97531b3）：
+12. **editor.zig 拆分**：1658→568 行；~60 操作方法以普通函数迁入
+    editor/{undo,multicursor,linops,motion,edit}.zig（1042 行），结构体
+    decl alias 接线、self.method() 跨组调用形式不变；组文件仅依赖
+    editor/buffer/std。抽取教训入册：fn 跨度的花括号配平会被字符字面量
+    `'{'/'}'` 干扰（autoindentRegion 尾部从 git 原文恢复）；留守项
+    cutToLineStart/End、selectWordAt 行为不变。
+
+**已核实但本轮不做**：双窗格异宽行表映射（App 级单表固有，需按窗格
+分表）；剪贴板 SkipZigTest 掩盖自身损坏（需平台探针）；重载后值型设置
+跨项目串味（需默认值追踪）；overlay .commands/.files 死机制整体摘除
+（与 paint/actions 交织，随 A6 paint 拆分轮处理）；palette/notify/render/
+main 拆分；Palette.host undefined 护栏；createForHdc GpGraphics 护栏。
+
+**验证**：zig build test 82/82；zig build test-render 119/119；zig build
+exe 通过；check_claims 39/39；根目录 exe 已同步。
+
 ## 复审整改：2026-09-26 整改复审报告的 22 项落地（2026-09-26）
 
 按 `docs/reviews/2026-09-26-rectification-re-review.md`（三轮多智能体复审，
