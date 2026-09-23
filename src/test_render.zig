@@ -68,6 +68,8 @@ const qpcNow = viewport.qpcNow;
 test {
     // Include main.zig (and its remaining input-frame test) in this root.
     _ = @import("main.zig");
+// main.zig's input-frame/integration tests (A6: moved out of main.zig).
+_ = @import("test_main.zig");
 }
 
 test "scroll frames match a clean repaint at fractional positions in both directions" {

@@ -1,0 +1,625 @@
+//! main.zig's embedded input-frame/integration tests, moved out in the A6
+//! round (architecture review A6: main = entry/wndProc/frame loop; tests
+//! live here). Still runs under "zig build test-render": this file is pulled
+//! in by test_render.zig (the tests need the Win32 message helpers and the
+//! real paint/IME paths test_render already exercises).
+//! main.zig's embedded input-frame/integration tests, moved out in the A6
+//! round (architecture review A6: main = entry/wndProc/frame loop; tests
+//! live here). Still runs under "zig build test-render": this file is pulled
+//! in by test_render.zig (the tests need the Win32 message helpers and the
+//! real paint/IME paths test_render already exercises).
+const std = @import("std");
+const Editor = @import("editor.zig").Editor;
+const keymap_mod = @import("input/keymap.zig");
+const wchar = @import("wchar.zig");
+const onKillFocus = main.onKillFocus;
+const app_mod_ = @import("app.zig");
+const ev = @import("input/event.zig");
+const main = @import("main.zig");
+const App = @import("app.zig").App;
+const Buffer = @import("buffer.zig").Buffer;
+const app_mod = @import("app.zig");
+const viewport = @import("viewport.zig");
+const paint = @import("paint.zig");
+const platform = @import("platform/mod.zig");
+const editor_manager = @import("editor_manager.zig");
+const dlg = @import("widgets/dialog.zig");
+const drainInputFrame = main.drainInputFrame;
+const clampScroll = viewport.clampScroll;
+const visibleRows = viewport.visibleRows;
+const qpcFreqCached = main.qpcFreqCached;
+
+
+test "one input frame drives the key table, the overlay and the buffer" {
+    // P2b-2 guard: the pump collects, runInputFrame drains and dispatches.
+    // This exercises the whole chain in-process - key table -> action ->
+    // in-window overlay -> committed find -> buffer - without a window, which
+    // is also the only way to prove the overlay path works, since the A6
+    // overlay scenario's driver input never reaches the app (FINDINGS #2b).
+    const alloc = std.testing.allocator;
+    const io = @import("input/input.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    // long enough that the wheel has somewhere to scroll (maxScrollPx > 0)
+    var buffer = try Buffer.init(alloc, "hello const world\n" ++ ("const again\n" ** 200));
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    // afterEdit -> editor_manager.updateTitle reads the active path, and the pane helpers
+    // read the layout: both exist exactly like they do after main()'s setup.
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Frame 1: Ctrl+F through the key table, then the messages Windows really
+    // sends for it - the control echo (0x06, dropped at collection but spending
+    // the key's text_input budget) and the typed filter characters.
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('F'),
+        .vk = 'F',
+        .mods = .{ .ctrl = true },
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x06, 0);
+    for ("const") |ch| a.input.collect(@import("c.zig").w.WM_CHAR, ch, 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
+    try std.testing.expectEqualStrings("const", a.overlay.text[0..a.overlay.len]);
+
+    // Frame 2: Enter commits the find through the key table and jumps to the
+    // first match in the buffer.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13 });
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, 11), a.workspace.editor.anchor);
+
+    // Frame 3: a wheel burst in one batch keeps every sub-notch delta, and the
+    // frame is drained exactly once (the table survives until beginFrame).
+    const fine = @as(usize, @as(u16, @bitCast(@as(i16, -8)))) << 16;
+    a.input.beginFrame();
+    a.input.collect(@import("c.zig").w.WM_MOUSEWHEEL, fine, 0);
+    a.input.collect(@import("c.zig").w.WM_MOUSEWHEEL, fine, 0);
+    const target_before = a.workspace.editor.viewport.scroll_px_target;
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 2), a.input.collected);
+    try std.testing.expectEqual(@as(?io.Event, null), a.input.next());
+    // wheel down (delta -8) twice: the sub-notch deltas accumulate (+16px)
+    try std.testing.expectEqual(target_before + 16.0, a.workspace.editor.viewport.scroll_px_target);
+
+    // Frame 4: the chord prefix must reach the key table while the EDITORS
+    // widget is active (P4 regression: the legacy fall-through switch ran
+    // before the key table and turned Ctrl+Alt+X - the split chord - into a
+    // cut, which A6's split scenario caught as a 27055 px difference).
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('X'),
+        .vk = 'X',
+        .mods = .{ .ctrl = true, .alt = true },
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(keymap_mod.ChordPrefix.split, a.keymap.chord);
+    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor); // untouched: no cut
+}
+
+test "plain characters typed in an overlay reach its field" {
+    // User report (2026-09-11): with the find overlay open, direct English
+    // typing never reached the field; IME commits did. overlay.handleKey
+    // claimed EVERY key press, so noteKeyboardOutcome armed the echo budget
+    // for each character key and Input.next() dropped the WM_CHAR that
+    // followed its keydown (within the 50 ms TTL). The IME path worked only
+    // because its commit lands after the TTL. The older "one input frame"
+    // test above collects bare WM_CHARs without the per-character keydowns -
+    // a sequence a real keyboard never produces - which is why it never
+    // caught this.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello const world\n" ** 40);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Frame 1: Ctrl+F opens the find overlay; its 0x06 echo spends the budget
+    // the keydown armed (the same message sequence as the test above).
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('F'),
+        .vk = 'F',
+        .mods = .{ .ctrl = true },
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x06, 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
+    // Opening the overlay must itself schedule the paint.paint(2026-09-22: the
+    // quit confirm armed by WM_CLOSE painted nothing on an idle window and
+    // the app looked unquittable - overlay.openOverlay is where the frame goes dirty).
+    try std.testing.expect(a.painter.invalidated);
+
+    // Frame 2: type "ok.@6" the way a real keyboard does - a KEYDOWN then its
+    // WM_CHAR per character. The '.' keydown carries an OEM vk (0xBE) whose
+    // KeyCode is not printable, covering the OEM half of the text-key test;
+    // '@' arrives from AltGr (Windows reports Ctrl+Alt - the dialog must
+    // decline it so the alt rule clears the budget), '6' from the numpad.
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('O'),
+        .vk = 'O',
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 'o', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('K'),
+        .vk = 'K',
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 'k', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = .oem_period,
+        .vk = 0xBE,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, '.', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('Q'),
+        .vk = 'Q',
+        .mods = .{ .ctrl = true, .alt = true }, // AltGr
+        .text_input_count = 1,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, '@', 0);
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = .numpad_6,
+        .vk = 0x66,
+    });
+    a.input.collect(@import("c.zig").w.WM_CHAR, '6', 0);
+    drainInputFrame(a);
+    try std.testing.expectEqualStrings("ok.@6", a.overlay.text[0..a.overlay.len]);
+
+    // Frame 3: Enter still commits (the overlay keeps consuming it) and its
+    // 0x0D echo never becomes field text. "ok.@6" is not in the buffer, so a
+    // correct commit finds no match and leaves the cursor untouched.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13, .text_input_count = 0 });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x0D, 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.anchor);
+}
+
+test "Enter in the editor breaks the line and inherits the auto-indent" {
+    // Adversarial review r2, 0.1 (P0-1): plain(.enter, .open_entry) in the
+    // EDITORS table consumed Enter before legacyKeySwitch's VK_RETURN branch
+    // (the only newline path) could run, and open_entry does nothing outside
+    // the files overlay - the editor could not break a line at all since the
+    // P2b-2 event-layer rework. Same class as FINDINGS #2's dead F8, which
+    // that batch fixed alone. focus's default table binds Enter to
+    // break_line (config/default.focus-config:234).
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "    aaa\nbbb\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Cursor at the end of "    aaa"; Enter arrives as the Windows pair
+    // WM_KEYDOWN VK_RETURN + WM_CHAR 0x0D.
+    editor.cursor = 7;
+    editor.anchor = 7;
+    const lines_before = buffer.lineCount();
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13, .text_input_count = 0 });
+    a.input.collect(@import("c.zig").w.WM_CHAR, 0x0D, 0);
+    drainInputFrame(a);
+
+    try std.testing.expectEqual(lines_before + 1, buffer.lineCount());
+    var out: [32]u8 = undefined;
+    const text = buffer.copyRange(0, buffer.len, &out);
+    try std.testing.expectEqualStrings("    aaa\n    \nbbb\n", text);
+}
+
+test "converting indentation to tabs emits tabs and keeps the tail honest" {
+    // Adversarial review r2, P0-2: the to_tabs branch appended '\n' instead
+    // of '\t' - "    a\n" became "\na\n" (indent erased into blank lines) -
+    // and every line got a trailing newline even when the source had none.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "    a\n        b\nno indent\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    @import("editor_manager.zig").convertIndentation(a, true);
+    var out: [64]u8 = undefined;
+    const text = buffer.copyRange(0, buffer.len, &out);
+    try std.testing.expectEqualStrings("\ta\n\t\tb\nno indent\n", text);
+
+    // No trailing newline in the source: the conversion must not add one.
+    var buffer2 = try Buffer.init(alloc, "    a");
+    defer buffer2.deinit();
+    var editor2 = Editor.init(alloc, &buffer2);
+    defer editor2.deinit();
+    app_local.workspace.buffer = &buffer2;
+    app_local.workspace.editor = &editor2;
+    @import("editor_manager.zig").convertIndentation(a, true);
+    var out2: [16]u8 = undefined;
+    const text2 = buffer2.copyRange(0, buffer2.len, &out2);
+    try std.testing.expectEqualStrings("\ta", text2);
+}
+
+test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
+    // Adversarial review r2, P0-6: neither exit path checked for unsaved
+    // buffers (X button: WM_CLOSE -> DefWindowProc -> DestroyWindow with no
+    // question; Alt+F4: raw PostQuitMessage that even skipped WM_DESTROY).
+    // requestQuit is the single choke point; the dirty case must confirm,
+    // and Cancel must withdraw the quit without touching the session.
+    // The confirm is focus's unsaved-buffers dialog (2026-09-22): buttons
+    // Save (Y/S/A) / Don't Save (D/N) / Cancel (Escape/C), Enter takes the
+    // FOCUSED button, and a stray letter answers nothing.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Dirty buffer: the quit turns into the dialog (no prompt bar anymore).
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_pending);
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
+    try std.testing.expectEqual(@as(usize, 0), a.quit_confirm.focused_button_index); // Enter = "Save", focus parity
+
+    // A stray letter answers NOTHING (a random 'x' must not save-and-quit).
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('X'), .vk = 'X' });
+    drainInputFrame(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expect(a.quit_pending);
+
+    // Escape answers Cancel: the quit is withdrawn, the session keeps running.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .escape, .vk = 0x1B });
+    drainInputFrame(a);
+    try std.testing.expect(!a.quit_pending);
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expectEqualStrings("hello\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+
+    // 'D' / 'N' answer Don't Save: the quit proceeds (headless finalQuit is
+    // inert with no window; the state says it went through).
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('N'), .vk = 'N' });
+    drainInputFrame(a);
+    try std.testing.expect(!a.quit_pending);
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expect(editor.dirty); // Don't Save discards in memory only
+
+    // Clean buffers never show the dialog (with no window in the test the
+    // destroy step is inert; the point is no confirm appears).
+    editor.dirty = false;
+    dlg.requestQuit(a);
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expect(!a.quit_pending);
+}
+
+test "confirm dialog buttons track mouse hover" {
+    // focus draw_button's hot state: the button under the pointer lights up.
+    // The dialog tracks hover through mouse_move events against the SAME
+    // shared layout the painter and the click hit-test use, change-gated so
+    // wandering the message line costs no repaint.
+    const alloc = std.testing.allocator;
+    const confirmDialogLayout = @import("paint.zig").confirmDialogLayout;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+    app_local.window.client_w = 1200;
+    app_local.window.client_h = 800;
+
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), a.confirm_hover); // armed clean
+
+    // Moving over buttons[1] lights exactly that button.
+    const lay = confirmDialogLayout(a).?;
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_move, .x = @intFromFloat(lay.buttons[1].x + 3), .y = @intFromFloat(lay.buttons[1].y + 3) });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), a.confirm_hover);
+
+    // Moving off the button row clears the hover.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_move, .x = 4, .y = 4 });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), a.confirm_hover);
+
+    // Hover rides on the shared layout: the point that lights buttons[1] is
+    // inside the rect the click hit-test would also resolve to buttons[1].
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_move, .x = @intFromFloat(lay.buttons[1].x + 3), .y = @intFromFloat(lay.buttons[1].y + 3) });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), a.confirm_hover);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .x = @intFromFloat(lay.buttons[1].x + 3), .y = @intFromFloat(lay.buttons[1].y + 3), .pressed = true });
+    drainInputFrame(a);
+    try std.testing.expect(!a.quit_confirm.isActive()); // same geometry answers the click
+}
+
+test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean" {
+    // focus's deferred quit: Save saves every dirty buffer and runs the quit
+    // gate again - all clean quits, a still-dirty buffer (cancelled
+    // save-as / failed save) re-arms the dialog instead of quitting.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "typed before quitting\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{
+        .buffer = &buffer,
+        .editor = &editor,
+        .path = try alloc.dupe(u8, "._quit_save_test.txt"),
+    });
+    defer {
+        alloc.free(app_local.workspace.slots.items[0].path.?);
+        _ = app_local.workspace.slots.pop();
+        app_local.workspace.slots.deinit(alloc);
+    }
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+    var wide: [24:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wide[0..], "._quit_save_test.txt") catch unreachable;
+    defer _ = platform.deleteFile(@ptrCast(&wide));
+
+    editor.dirty = true;
+    dlg.requestQuit(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    // 'Y' = Save: writes the buffer, then the re-run gate finds it clean.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('Y'), .vk = 'Y' });
+    drainInputFrame(a);
+    try std.testing.expect(!editor.dirty);
+    try std.testing.expect(!a.quit_pending); // gate passed through (headless finalQuit is inert)
+    const saved = try @import("file_io.zig").loadFile(alloc, @ptrCast(&wide));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("typed before quitting\n", saved);
+}
+
+test "a consumed chord does not eat the next typed character" {
+    // User report (2026-09-10): after Ctrl+Alt+X (split) the FIRST character
+    // typed in the new pane vanished, later ones were fine. The chord is
+    // consumed, which arms Input's TEXT_INPUT budget - but a real keyboard
+    // sends no WM_CHAR for Ctrl+Alt+<letter> (it arrives as WM_SYSKEYDOWN),
+    // so the budget stayed armed and swallowed the user's next character.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello const world\n" ** 40);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 27.5;
+    app_local.renderer.dpi_scale = 1.0;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Frame 1: the split chord, consumed by the key table (no WM_CHAR follows
+    // on a real keyboard, so nothing spends the budget).
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('X'),
+        .vk = 'X',
+        .mods = .{ .ctrl = true, .alt = true },
+        .text_input_count = 1,
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(keymap_mod.ChordPrefix.split, a.keymap.chord);
+    try std.testing.expectEqual(@as(u8, 1), a.input.suppress_text_input); // armed
+
+    // The user then types: the character is theirs, not an echo.
+    platform.sleepMs(80); // the chord and the typing are not one batch
+    const before = a.workspace.buffer.len;
+    a.input.beginFrame();
+    a.input.collect(@import("c.zig").w.WM_CHAR, 'c', 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(before + 1, a.workspace.buffer.len);
+}
+
+test "the cursor-follow tween lands on the last row and a focus loss leaves it there" {
+    // User report (2026-09-10): with the caret on the last line of the file,
+    // the editor window losing the focus hid that last line - only the
+    // second-to-last line stayed at the bottom. The focus loss itself never
+    // moved the viewport (focus only changes how the editor is DRAWN,
+    // draw.jai:915): it forced the next FULL repaint, and that repaint drew the
+    // truth. The truth was that the scroll tween's LANDING had left
+    // (scroll_line, scroll_px) one row apart:
+    //
+    //   @round(max_scroll * lineHeight) drops below the f32 product, so
+    //   floor(rounded / lineHeight) == max_scroll - 1, and only THEN was px
+    //   snapped to the target - which sits exactly ON the max_scroll row
+    //   boundary (activePaneYOff == 0, no partial row peeking in at the
+    //   bottom). The paint therefore covered rows
+    //   [max_scroll-1, max_scroll-1+rows-1] and never drew the last line; the
+    //   stale pixels the scroll fast path had left from the fractional tween
+    //   frames kept it "visible" until something repainted fully.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    // The geometry of the report: 200% DPI, real Consolas line height
+    // (55.138466px), 1529px client area -> 26 visible rows. The LAST line
+    // carries text, so a row that is not drawn is visible as missing pixels.
+    var buffer = try Buffer.init(alloc, ("line of text\n" ** 1110) ++ "THE LAST LINE");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.renderer.line_height = 55.138466;
+    app_local.renderer.dpi_scale = 2.0;
+    app_local.window.client_w = 700;
+    app_local.window.client_h = 1529;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor }); // editor_manager.updateTitle reads the path
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+    defer app_local.workspace.editor.viewport.scroll_anim_active = false;
+
+    const rows = viewport.visibleRows(a);
+    try std.testing.expectEqual(@as(usize, 26), rows);
+    try std.testing.expectEqual(@as(usize, 1111), buffer.lineCount());
+
+    // Ctrl+End: caret to the very end, then the cursor follow
+    // (afterEdit -> clampScroll -> ensureCursorVisible -> scrollToLineTarget)
+    // retargets the 0.1s chase tween - the same path a wheel burst to the
+    // bottom ends in.
+    editor.cursor = buffer.len;
+    editor.anchor = editor.cursor;
+    editor_manager.afterEdit(a, null);
+    try std.testing.expect(app_local.workspace.editor.viewport.scroll_anim_active);
+    // Land the tween (0.1s of qpc time in the app; jump the tween clock here).
+    app_local.workspace.editor.viewport.scroll_anim_t0 = viewport.qpcNow() -| (viewport.qpcFreqCached(a) / 4);
+    _ = viewport.updateScrollTween(a);
+    try std.testing.expect(!app_local.workspace.editor.viewport.scroll_anim_active);
+
+    const vp = &app_local.workspace.editor.viewport;
+    // 1) The landing sits ON max scroll: the last line is the bottom row.
+    try std.testing.expectEqual(buffer.lineCount() - rows, vp.scroll_line);
+    // 2) ... and row and pixel agree (floor(px/lh) == scroll_line). Breaking
+    //    this is what silently dropped the last line: pre-fix the landing left
+    //    scroll_line == 1084 with px == 1085*lineHeight.
+    try std.testing.expectEqual(vp.scroll_line, viewport.rowFromPx(a, vp.scroll_px));
+    // 3) The paint window reaches the last line and its row ends INSIDE the
+    //    pane (the P0 invariant of "last line is fully visible at max scroll").
+    try std.testing.expect(vp.scroll_line + rows >= buffer.lineCount());
+    const r = viewport.paneRect(a, 0);
+    try std.testing.expect(viewport.padTop(a) + @as(f32, @floatFromInt(rows)) * viewport.lineHeight(a) <= r.h + 0.01);
+    // ... and the caret's row is one of the rows that fit.
+    const lc = buffer.byteToLineCol(editor.cursor);
+    try std.testing.expectEqual(@as(usize, rows - 1), @import("paint.zig").caretRowOffset(a, lc));
+
+    // Losing the focus runs the REAL handler the window proc calls.
+    const sl = vp.scroll_line;
+    const px = vp.scroll_px;
+    const target = vp.scroll_px_target;
+    onKillFocus(a);
+    try std.testing.expectEqual(sl, vp.scroll_line);
+    try std.testing.expectEqual(px, vp.scroll_px);
+    try std.testing.expectEqual(target, vp.scroll_px_target);
+    try std.testing.expect(!vp.scroll_anim_active);
+    try std.testing.expect(!a.window.ime_composing); // the one thing it does do
+}
