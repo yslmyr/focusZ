@@ -12,6 +12,8 @@
 // (focus: build_mutex + stdout String_Builder + build_system_update).
 // - `parseErrors` extracts file:line[:col] references for jump navigation.
 const std = @import("std");
+
+const wchar = @import("wchar.zig");
 const Allocator = std.mem.Allocator;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
@@ -194,10 +196,9 @@ pub fn requestKill(work: *ThreadWork) void {
 var pipe_serial = std.atomic.Value(u64).init(0);
 
 fn utf8ToUtf16Z(comptime N: usize, buf: *[N:0]u16, s: []const u8) ?usize {
-    const n = std.unicode.utf8ToUtf16Le(buf[0..], s) catch return null;
-    if (n >= N) return null;
-    buf[n] = 0;
-    return n;
+    // wchar.toUtf16Z bounds-checks BEFORE writing (the raw conversion
+    // function does not) and writes the NUL itself.
+    return wchar.toUtf16Z(buf[0..], s) catch null;
 }
 
 const PipePair = struct {

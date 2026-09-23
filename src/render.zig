@@ -8,6 +8,8 @@ pub const Backend = enum { gdip, d2d };
 
 const std = @import("std");
 
+const wchar = @import("wchar.zig");
+
 pub const gdip = @import("c.zig").w;
 const Theme = @import("theme.zig").Theme;
 const highlight = @import("highlight.zig");
@@ -1141,8 +1143,7 @@ pub const Renderer = struct {
         // Family: "Fira Code" from the private collection; fallback to system font.
         var family: ?*gdip.GpFontFamily = null;
         var fira_name_buf: [64:0]u16 = @splat(0);
-        const fn_len = try std.unicode.utf8ToUtf16Le(fira_name_buf[0..], "Fira Code");
-        fira_name_buf[fn_len] = 0;
+        _ = try wchar.toUtf16Z(fira_name_buf[0..], "Fira Code");
         if (gdip.GdipCreateFontFamilyFromName(@ptrCast(&fira_name_buf), collection, &family) != gdip.Ok) {
             if (gdip.GdipCreateFontFamilyFromName(fallback_family, null, &family) != gdip.Ok)
                 return error.GdiplusFailed;

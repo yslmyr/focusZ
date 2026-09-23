@@ -25,8 +25,7 @@ const invalidate = @import("paint.zig").invalidate;
 /// font-size or theme change.
 pub fn rebuildRendererResources(a: *App) void {
     var font_name: [64:0]u16 = @splat(0);
-    const fl = std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas") catch return;
-    font_name[fl] = 0;
+    _ = wchar.toUtf16Z(font_name[0..], "Consolas") catch return;
     render.font_size_pt = a.window.font_size_pt;
     a.renderer.makeResources(@ptrCast(&font_name), a.theme) catch {};
     // The overlay windows paint with their own GDI+ renderers, so their brushes
@@ -75,8 +74,7 @@ pub fn refreshThemeList(a: *App) void {
         const dir = configFilePath(alloc, rel) orelse continue;
         defer alloc.free(dir);
         var wbuf: [1024:0]u16 = @splat(0);
-        const wn = std.unicode.utf8ToUtf16Le(wbuf[0..], dir) catch continue;
-        wbuf[wn] = 0;
+        _ = wchar.toUtf16Z(wbuf[0..], dir) catch continue;
         const found = file_io.listFilesRecursive(alloc, @ptrCast(&wbuf), 1) catch continue;
         for (found) |f| {
             if (std.mem.endsWith(u8, f, ".focus-theme")) {
@@ -103,8 +101,7 @@ pub fn applyDwmCaptionColor(a: *App, hwnd: w.HWND) void {
 /// Load and parse a .focus-theme file (null when unreadable/malformed).
 pub fn loadThemeFile(alloc: std.mem.Allocator, path: []const u8) ?theme.Theme {
     var wbuf: [1024:0]u16 = @splat(0);
-    const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return null;
-    wbuf[n] = 0;
+    _ = wchar.toUtf16Z(wbuf[0..], path) catch return null;
     const content = file_io.loadFile(alloc, @ptrCast(&wbuf)) catch return null;
     defer alloc.free(content);
     return theme.parse(content);
@@ -125,8 +122,7 @@ pub fn applyThemeFile(a: *App, path: []const u8) void {
 // (same exe/CWD-relative convention) and re-applied on startup.
 pub fn saveThemePref(path: []const u8) void {
     var wname: [64:0]u16 = @splat(0);
-    const wn = std.unicode.utf8ToUtf16Le(wname[0..], "focused.theme") catch return;
-    wname[wn] = 0;
+    _ = wchar.toUtf16Z(wname[0..], "focused.theme") catch return;
     const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
     if (handle == w.INVALID_HANDLE_VALUE) return;
     defer _ = platform.closeHandle(handle);
@@ -139,8 +135,7 @@ pub fn saveThemePref(path: []const u8) void {
 /// for the caption color. A missing/stale path silently keeps the default.
 pub fn loadSavedTheme(a: *App, allocator: std.mem.Allocator) void {
     var wname: [64:0]u16 = @splat(0);
-    const wn = std.unicode.utf8ToUtf16Le(wname[0..], "focused.theme") catch return;
-    wname[wn] = 0;
+    _ = wchar.toUtf16Z(wname[0..], "focused.theme") catch return;
     const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return;
     defer allocator.free(content);
     const path = std.mem.trim(u8, content, " \t\r\n");

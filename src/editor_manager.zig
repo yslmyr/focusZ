@@ -130,8 +130,7 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
     const title = std.fmt.bufPrint(&utf8buf, "{s}{s} • {s} • Focused [build {s}]", .{
         name, if (a.workspace.editor.dirty) " *" else "", dir, build_stamp,
     }) catch return;
-    const n = std.unicode.utf8ToUtf16Le(buf[0..], title) catch return;
-    buf[n] = 0;
+    _ = wchar.toUtf16Z(buf[0..], title) catch return;
     platform.setTitle(.{ .handle = hwnd }, @ptrCast(&buf));
 }
 
@@ -225,8 +224,7 @@ pub fn asyncLoadThread(a: *App) void {
 /// falls back to a synchronous load).
 pub fn startAsyncLoad(a: *App, path: []const u8) bool {
     if (a.loader.thread != null) return false;
-    const n = std.unicode.utf8ToUtf16Le(a.loader.path[0..], path) catch return false;
-    a.loader.path[n] = 0;
+    _ = wchar.toUtf16Z(a.loader.path[0..], path) catch return false;
     a.loader.content = null;
     a.loader.done.store(false, .release);
     a.loader.thread = std.Thread.spawn(.{}, asyncLoadThread, .{a}) catch return false;
@@ -304,8 +302,7 @@ pub fn openFile(a: *App, path: []const u8) !void {
     }
 
     var wbuf: [1024:0]u16 = @splat(0);
-    const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], path);
-    wbuf[n] = 0;
+    _ = try wchar.toUtf16Z(wbuf[0..], path);
     // Large files load on a background thread to keep the UI responsive;
     // when one is already in flight, load synchronously instead .
     if (fileSize(@ptrCast(&wbuf)) > async_load_threshold) {
@@ -495,8 +492,7 @@ pub fn checkDiskModification(a: *App) void {
         return;
     };
     var wbuf: [1024:0]u16 = @splat(0);
-    const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
-    wbuf[n] = 0;
+    _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
     const now_mtime = fileMtime(@ptrCast(&wbuf));
     const recorded = a.workspace.slots.items[a.workspace.active].mtime;
     const modified = (now_mtime != null and recorded != null and now_mtime.? != recorded.?);
@@ -642,8 +638,7 @@ pub fn saveSession(a: *App) void {
     const n = list.items.len;
     const buf = list.items;
     var wname: [64:0]u16 = @splat(0);
-    const wn = std.unicode.utf8ToUtf16Le(wname[0..], "focused.session") catch return;
-    wname[wn] = 0;
+    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return;
     const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
     if (handle == w.INVALID_HANDLE_VALUE) return;
     defer _ = platform.closeHandle(handle);
@@ -653,8 +648,7 @@ pub fn saveSession(a: *App) void {
 
 pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u8, active: usize } {
     var wname: [64:0]u16 = @splat(0);
-    const wn = std.unicode.utf8ToUtf16Le(wname[0..], "focused.session") catch return null;
-    wname[wn] = 0;
+    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
     const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
     defer allocator.free(content);
 
@@ -780,10 +774,9 @@ pub fn cleanupGlobals(a: *App) void {
 /// GetSaveFileNameW dialog; returns a heap path the caller owns, or null.
 pub fn promptSaveAs(a: *App) ?[]u8 {
     var file_buf: [1024]u16 = @splat(0);
-    const dn = std.unicode.utf8ToUtf16Le(file_buf[0..], "untitled.txt") catch return null;
-    file_buf[dn] = 0;
+    _ = wchar.toUtf16Z(file_buf[0..], "untitled.txt") catch return null;
     var filter: [64]u16 = @splat(0);
-    _ = std.unicode.utf8ToUtf16Le(filter[0..], "All Files (*.*)") catch return null;
+    _ = wchar.toUtf16Z(filter[0..], "All Files (*.*)") catch return null; // trailing zeros complete the double-NUL filter list
 
     var ofn = std.mem.zeroes(w.OPENFILENAMEW);
     ofn.lStructSize = @sizeOf(w.OPENFILENAMEW);
@@ -810,8 +803,7 @@ pub fn saveFile(a: *App) !void {
     }
     const path = a.workspace.slots.items[a.workspace.active].path.?;
     var wbuf: [1024:0]u16 = @splat(0);
-    const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], path);
-    wbuf[n] = 0;
+    _ = try wchar.toUtf16Z(wbuf[0..], path);
     const crlf = a.workspace.slots.items.len > a.workspace.active and a.workspace.slots.items[a.workspace.active].had_crlf;
     try file_io.saveBuffer(a.workspace.buffer, @ptrCast(&wbuf), crlf);
     a.workspace.editor.dirty = false;

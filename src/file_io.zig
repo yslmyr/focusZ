@@ -399,14 +399,12 @@ test "saveBuffer is byte-exact and CRLF round-trips" {
     const a = std.testing.allocator;
     const name: [16:0]u16 = blk: {
         var b: [16:0]u16 = @splat(0);
-        const n = std.unicode.utf8ToUtf16Le(b[0..], "zig_tst.tmp") catch unreachable;
-        b[n] = 0;
+        _ = wchar.toUtf16Z(b[0..], "zig_tst.tmp") catch unreachable;
         break :blk b;
     };
     const wide: [16:0]u16 = blk: {
         var b: [16:0]u16 = @splat(0);
-        const n = std.unicode.utf8ToUtf16Le(b[0..], "zig_tst.wide") catch unreachable;
-        b[n] = 0;
+        _ = wchar.toUtf16Z(b[0..], "zig_tst.wide") catch unreachable;
         break :blk b;
     };
     defer _ = platform.deleteFile(@ptrCast(&name));
@@ -428,8 +426,7 @@ test "saveBuffer is byte-exact and CRLF round-trips" {
     try std.testing.expectEqualStrings("a\r\nb\r\n", crlf);
     // no stray .tmp sibling from the atomic replace
     var tmpname: [24:0]u16 = @splat(0);
-    const tn = std.unicode.utf8ToUtf16Le(tmpname[0..], "zig_tst.wide.tmp") catch unreachable;
-    tmpname[tn] = 0;
+    _ = wchar.toUtf16Z(tmpname[0..], "zig_tst.wide.tmp") catch unreachable;
     const h = platform.createFileW(@ptrCast(&tmpname), w.GENERIC_READ, 0, null, w.OPEN_EXISTING, 0, null);
     try std.testing.expect(h == w.INVALID_HANDLE_VALUE); // must not exist
 }
@@ -441,8 +438,7 @@ test "H3 regression: >64KB CRLF save crosses chunk boundaries intact" {
     const a = std.testing.allocator;
     const name: [16:0]u16 = blk: {
         var b: [16:0]u16 = @splat(0);
-        const n = std.unicode.utf8ToUtf16Le(b[0..], "zig_big.tmp") catch unreachable;
-        b[n] = 0;
+        _ = wchar.toUtf16Z(b[0..], "zig_big.tmp") catch unreachable;
         break :blk b;
     };
     defer _ = platform.deleteFile(@ptrCast(&name));

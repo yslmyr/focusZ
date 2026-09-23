@@ -14,6 +14,8 @@
 // render.zig plus strips.zig both use them.
 const std = @import("std");
 
+const wchar = @import("../wchar.zig");
+
 const gdip = @import("../c.zig").w;
 
 // focus's default font, embedded into the binary (no external file dependency).
@@ -203,11 +205,10 @@ pub fn ensureGraphicsGlobals() bool {
         const candidates = [_][]const u8{ "Fira Code Retina", "Fira Code", "Consolas" };
         for (candidates) |name| {
             var wname: [64:0]u16 = @splat(0);
-            const n = std.unicode.utf8ToUtf16Le(wname[0..], name) catch continue;
-            wname[n] = 0;
+            const wlen = wchar.toUtf16Z(wname[0..], name) catch continue;
             var idx: u32 = 0;
             var exists: gdip.BOOL = 0;
-            if (coll.?.lpVtbl[0].FindFamilyName.?(coll.?, wname[0..n].ptr, &idx, &exists) == 0 and exists != 0) {
+            if (coll.?.lpVtbl[0].FindFamilyName.?(coll.?, wname[0..wlen].ptr, &idx, &exists) == 0 and exists != 0) {
                 dwrite_family = wname;
                 break;
             }

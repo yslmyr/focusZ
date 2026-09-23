@@ -189,8 +189,7 @@ pub const Palette = struct {
         try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
 
         var class_buf: [64:0]u16 = @splat(0);
-        const n = try std.unicode.utf8ToUtf16Le(class_buf[0..], "FocusedPalette");
-        class_buf[n] = 0;
+        _ = try wchar.toUtf16Z(class_buf[0..], "FocusedPalette");
 
         const wc = w.WNDCLASSW{
             .style = w.CS_HREDRAW | w.CS_VREDRAW,

@@ -82,8 +82,7 @@ pub fn buildSearchCache(a: *App) void {
         }
         if (already) continue;
         if (isBinaryExt(path)) continue;
-        const n16 = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch continue;
-        wbuf[n16] = 0;
+        _ = wchar.toUtf16Z(wbuf[0..], path) catch continue;
         if (fileSize(@ptrCast(&wbuf)) > 512 * 1024) continue; // skip huge files
         const content = file_io.loadFile(alloc, @ptrCast(&wbuf)) catch continue;
         if (looksBinary(content)) {
@@ -322,7 +321,7 @@ pub fn refreshFileList(a: *App) !void {
 
     // 0) explicit project root (switch_to_project) wins outright
     if (a.layout.project_root) |pr| {
-        root_len = std.unicode.utf8ToUtf16Le(root_w[0..], pr) catch return error.BadProjectRoot;
+        root_len = wchar.toUtf16Z(root_w[0..], pr) catch return error.BadProjectRoot;
     }
     if (root_len == 0) {
         // 1) current file's directory when available
@@ -461,7 +460,7 @@ pub fn openProjectPalette(a: *App) void {
     var root_w: [1024]u16 = @splat(0);
     var root_len: usize = 0;
     if (a.layout.project_root) |pr| {
-        root_len = std.unicode.utf8ToUtf16Le(root_w[0..], pr) catch 0;
+        root_len = wchar.toUtf16Z(root_w[0..], pr) catch 0;
     }
     if (root_len == 0) {
         if (a.workspace.slots.items.len > 0) {

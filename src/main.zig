@@ -607,8 +607,7 @@ pub fn main() !void {
 
     if (theme_arg) |tp| {
         var wbuf: [1024:0]u16 = @splat(0);
-        const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], tp);
-        wbuf[n] = 0;
+        _ = try wchar.toUtf16Z(wbuf[0..], tp);
         if (file_io.loadFile(allocator, @ptrCast(&wbuf))) |theme_content| {
             defer allocator.free(theme_content);
             if (theme.parse(theme_content)) |t| a.theme = t;
@@ -622,8 +621,7 @@ pub fn main() !void {
     var loaded_mtime: ?u64 = null;
     if (file_arg) |arg_path| {
         var wbuf: [1024:0]u16 = @splat(0);
-        const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], arg_path);
-        wbuf[n] = 0;
+        _ = try wchar.toUtf16Z(wbuf[0..], arg_path);
         initial = file_io.loadFile(allocator, @ptrCast(&wbuf)) catch null;
         if (initial != null) {
             loaded_path = try allocator.dupe(u8, arg_path);
@@ -702,8 +700,7 @@ pub fn main() !void {
     // frame (and every brush) already matches it.
     loadSavedTheme(a, allocator);
     var font_name: [64:0]u16 = @splat(0);
-    const font_len = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
-    font_name[font_len] = 0;
+    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
 
     // Window (platform layer owns class registration + creation)
@@ -1247,8 +1244,7 @@ test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     var wide: [24:0]u16 = @splat(0);
-    const wn = std.unicode.utf8ToUtf16Le(wide[0..], "._quit_save_test.txt") catch unreachable;
-    wide[wn] = 0;
+    _ = wchar.toUtf16Z(wide[0..], "._quit_save_test.txt") catch unreachable;
     defer _ = platform.deleteFile(@ptrCast(&wide));
 
     editor.dirty = true;

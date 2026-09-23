@@ -5,6 +5,8 @@
 // One OS window renders every active message as a row; a 10ms timer drives
 // the fade (the palette uses the same SetTimer + UpdateLayeredWindow model).
 const std = @import("std");
+
+const wchar = @import("wchar.zig");
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
@@ -41,8 +43,7 @@ pub const Notify = struct {
         try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
 
         var class_buf: [64:0]u16 = @splat(0);
-        const n = try std.unicode.utf8ToUtf16Le(class_buf[0..], "FocusedNotify");
-        class_buf[n] = 0;
+        _ = try wchar.toUtf16Z(class_buf[0..], "FocusedNotify");
 
         const wc = w.WNDCLASSW{
             .style = w.CS_HREDRAW | w.CS_VREDRAW,

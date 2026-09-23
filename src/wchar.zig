@@ -4,6 +4,43 @@
 // codepoint as UTF-8.
 const std = @import("std");
 
+/// UTF-8 -> NUL-terminated UTF-16, erroring instead of truncating
+/// (architecture review 2026-09-26, B4). The two-line
+/// `utf8ToUtf16Le + buf[n] = 0` boilerplate this replaces had two hazards:
+/// the NUL write went out of bounds on an exactly-full conversion, and
+/// std's utf8ToUtf16Le does NOT bounds-check its output slice at all (an
+/// over-long input wrote past the buffer). Counts the units first, so an
+/// over-long string fails BEFORE any write; returns the string length.
+pub fn toUtf16Z(buf: []u16, s: []const u8) !usize {
+    var units: usize = 0;
+    var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
+    while (it.nextCodepoint()) |cp| units += if (cp < 0x10000) @as(usize, 1) else 2;
+    if (units + 1 > buf.len) return error.NoSpaceLeft;
+    const n = try std.unicode.utf8ToUtf16Le(buf, s);
+    buf[n] = 0;
+    return n;
+}
+
+test "toUtf16Z errors before clobbering and always terminates" {
+    var buf: [4]u16 = undefined;
+    const n = try toUtf16Z(&buf, "ab");
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(u16, 0), buf[2]);
+    // exactly full: NUL still fits
+    const n2 = try toUtf16Z(&buf, "abc");
+    try std.testing.expectEqual(@as(usize, 3), n2);
+    try std.testing.expectEqual(@as(u16, 0), buf[3]);
+    // one unit over: rejected whole, nothing written
+    buf = @splat(0xAA);
+    try std.testing.expectError(error.NoSpaceLeft, toUtf16Z(&buf, "\u{1F600}xy"));
+    try std.testing.expectEqual(@as(u16, 0xAA), buf[0]); // untouched
+    // multi-byte content round-trips
+    var big: [8]u16 = undefined;
+    const n3 = try toUtf16Z(&big, "\u{1F600}");
+    try std.testing.expectEqual(@as(usize, 2), n3);
+    try std.testing.expectEqual(@as(u16, 0), big[2]);
+}
+
 /// Encode one codepoint as UTF-8; surrogate halves and other invalid
 /// codepoints become U+FFFD so the "text is valid UTF-8" invariant can never
 /// break. `out` must have room for 3 bytes (4 for astral). Returns bytes

@@ -9,6 +9,8 @@
 // the 205 commands. Contexts ([global]/[editors]/...) are collapsed into one
 // table (our keymap is single-context).
 const std = @import("std");
+
+const wchar = @import("wchar.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const build = @import("build_system.zig");
@@ -314,8 +316,7 @@ pub fn loadConfig(a: *App) void {
     const candidates: []const []const u8 = &.{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" };
     for (candidates) |rel| {
         var wbuf: [1024:0]u16 = @splat(0);
-        const n = std.unicode.utf8ToUtf16Le(wbuf[0..], rel) catch continue;
-        wbuf[n] = 0;
+        _ = wchar.toUtf16Z(wbuf[0..], rel) catch continue;
         const content = file_io.loadFile(alloc, @ptrCast(&wbuf)) catch continue;
         defer alloc.free(content);
         parse(content, &cfg, alloc);
@@ -327,9 +328,8 @@ pub fn loadConfig(a: *App) void {
         if (path) |p| {
             defer alloc.free(p);
             var wbuf: [1024:0]u16 = @splat(0);
-            const n = std.unicode.utf8ToUtf16Le(wbuf[0..], p) catch 0;
-            if (n > 0) {
-                wbuf[n] = 0;
+            const wlen = wchar.toUtf16Z(wbuf[0..], p) catch 0;
+            if (wlen > 0) {
                 if (file_io.loadFile(alloc, @ptrCast(&wbuf)) catch null) |cc| {
                     defer alloc.free(cc);
                     parse(cc, &cfg, alloc);

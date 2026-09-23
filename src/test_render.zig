@@ -19,6 +19,7 @@ const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
 const w = @import("c.zig").w;
 const app_mod = @import("app.zig");
+const wchar = @import("wchar.zig");
 const BufferSlot = app_mod.BufferSlot;
 const App = app_mod.App;
 const Pane = app_mod.Pane;
@@ -376,8 +377,7 @@ test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
     try r.beginBackFrame();
     try r.createMeasureContext(dc);
     var font_name: [64:0]u16 = @splat(0);
-    const fn_len = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
-    font_name[fn_len] = 0;
+    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
     try r.makeResources(@ptrCast(&font_name), th);
 
     // Fallback chain: CJK and emoji map to a system font that HAS the
@@ -435,8 +435,7 @@ test "d2d mixed CJK/Latin lines keep the line grid content-invariant" {
     try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
     defer r.destroyBackBuffer();
     var font_name: [64:0]u16 = @splat(0);
-    const fn_len = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
-    font_name[fn_len] = 0;
+    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
     try r.makeResources(@ptrCast(&font_name), th);
     const fmt = r.text_format orelse return error.SkipZigTest;
 
@@ -1165,8 +1164,7 @@ test "d2d windowed swapchain present path works" {
     const th = theme.Theme{};
     const inst = platform.moduleHandle();
     var cls_buf: [64:0]u16 = @splat(0);
-    const cl = try std.unicode.utf8ToUtf16Le(cls_buf[0..], "focusZ_present_test");
-    cls_buf[cl] = 0;
+    _ = try wchar.toUtf16Z(cls_buf[0..], "focusZ_present_test");
     const wc = w.WNDCLASSW{
         .style = 0,
         .lpfnWndProc = w.DefWindowProcW,
@@ -1196,8 +1194,7 @@ test "d2d windowed swapchain present path works" {
     try std.testing.expect(r.swapchain != null); // windowed means swapchain
     try r.createMeasureContext(dc);
     var font_name: [64:0]u16 = @splat(0);
-    const fl = try std.unicode.utf8ToUtf16Le(font_name[0..], "Consolas");
-    font_name[fl] = 0;
+    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
     try r.makeResources(@ptrCast(&font_name), th);
 
     // Two full cycles through the real present path (flip rotates the back
@@ -1432,8 +1429,7 @@ test "startup load path keeps the trailing empty row (real file)" {
     // fixed it — the two paths disagreed about the trailing empty row.
     const alloc = std.testing.allocator;
     var wbuf: [1024:0]u16 = @splat(0);
-    const n = try std.unicode.utf8ToUtf16Le(wbuf[0..], "src/paint.zig");
-    wbuf[n] = 0;
+    _ = try wchar.toUtf16Z(wbuf[0..], "src/paint.zig");
     const content = try file_io.loadFile(alloc, @ptrCast(&wbuf));
     defer alloc.free(content);
     try std.testing.expect(content.len > 0);
@@ -2358,8 +2354,7 @@ test "IME positioning no-ops without a window and survives a real HWND" {
 
     const inst = platform.moduleHandle();
     var cls_buf: [64:0]u16 = @splat(0);
-    const cl = try std.unicode.utf8ToUtf16Le(cls_buf[0..], "focusZ_ime_test");
-    cls_buf[cl] = 0;
+    _ = try wchar.toUtf16Z(cls_buf[0..], "focusZ_ime_test");
     const wc = w.WNDCLASSW{
         .style = 0,
         .lpfnWndProc = w.DefWindowProcW,

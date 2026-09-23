@@ -670,8 +670,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .reload_from_disk => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
-            const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
-            wbuf[n] = 0;
+            _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             const content = file_io.loadFile(a.allocator, @ptrCast(&wbuf)) catch return;
             defer a.allocator.free(content);
             const norm = stripCrlf(content);
@@ -722,8 +721,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             const dir = std.fs.path.dirname(path) orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
-            const n = std.unicode.utf8ToUtf16Le(wbuf[0..], dir) catch return;
-            wbuf[n] = 0;
+            _ = wchar.toUtf16Z(wbuf[0..], dir) catch return;
             _ = platform.shellExecute(hwnd, null, @ptrCast(&wbuf), null, null, 1);
         },
         .move_current_file => {
@@ -734,8 +732,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             defer a.allocator.free(picked);
             // save to the new path, then remove the old file
             var wbuf: [1024:0]u16 = @splat(0);
-            const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
-            wbuf[n] = 0;
+            _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             const saved_active = a.workspace.active;
             const saved_path = a.workspace.slots.items[a.workspace.active].path;
             a.workspace.slots.items[a.workspace.active].path = picked;
@@ -757,8 +754,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .delete_current_file => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
-            const n = std.unicode.utf8ToUtf16Le(wbuf[0..], path) catch return;
-            wbuf[n] = 0;
+            _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             _ = platform.deleteFile(@ptrCast(&wbuf));
             a.workspace.slots.items[a.workspace.active].path = null;
             updateTitle(a, hwnd);
@@ -796,8 +792,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                     a.allocator.dupe(u8, p) catch return;
                 defer a.allocator.free(full);
                 var wbuf: [1024:0]u16 = @splat(0);
-                const n = std.unicode.utf8ToUtf16Le(wbuf[0..], full) catch return;
-                wbuf[n] = 0;
+                _ = wchar.toUtf16Z(wbuf[0..], full) catch return;
                 platform.openPath(@ptrCast(&wbuf));
             }
         },
