@@ -128,7 +128,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
     // state into the command.
     const shift = a.input.mods.shift;
     switch (action) {
-        .do_nothing => {},
 
         // ---- app / workspace ----
         // The single quit choke point (adversarial review r2, P0-6): posting
@@ -220,7 +219,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.build.text = &.{};
             a.build.error_count = 0;
         },
-        .show_troubleshooting_info => {},
 
         // ---- palettes / dialogs ----
         .show_commands => a.palette.open(.commands),
@@ -515,7 +513,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .switch_to_pane_2 => activatePane(a, @min(1, a.layout.panes.items.len - 1)),
         .switch_to_pane_3 => activatePane(a, @min(2, a.layout.panes.items.len - 1)),
         .switch_to_pane_4 => activatePane(a, @min(3, a.layout.panes.items.len - 1)),
-        .switch_to_pane_5, .switch_to_pane_6, .switch_to_pane_7, .switch_to_pane_8, .switch_to_pane_9, .switch_to_pane_10 => {},
 
         // ---- multi-cursor / selection ----
         .select_word_or_create_another_cursor => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
@@ -657,7 +654,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .copy_current_file_path => {
             if (a.workspace.slots.items[a.workspace.active].path) |path| clipboardCopy(a, path);
         },
-        .indentation_detect_from_buffer_contents => {}, // the port always uses 4-space indent
         .indentation_use_defaults_for_buffer => {},
         .indentation_convert_to_tabs_for_buffer => convertIndentation(a, true),
         .indentation_convert_to_spaces_for_buffer => convertIndentation(a, false),
@@ -774,7 +770,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.layout.panes.items[0].editor_idx = a.layout.panes.items[1].editor_idx;
             a.layout.panes.items[1].editor_idx = first;
         },
-        .center_pane_splitter, .center_all_pane_splitters => {}, // the port always splits 50/50
 
         // ---- file dialog / search dialog aux actions ----
         .open_entry_in_explorer => {
@@ -790,7 +785,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 platform.openPath(@ptrCast(&wbuf));
             }
         },
-        .open_directory, .pop_directory => {}, // handled inside the palette itself
         .toggle_case_sensitive, .toggle_whole_word, .toggle_regex_search => {
             // These act on the open search dialog (focus). P4: a DIRECT call
             // instead of posting a synthetic WM_SYSKEYDOWN back into our own
