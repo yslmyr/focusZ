@@ -1,5 +1,41 @@
 # focusZ (Zig + GDI+)
 
+## 验收整改：fixes-acceptance 报告全项落地（2026-09-24）
+
+按 `docs/reviews/2026-09-24-fixes-acceptance.md`（对 6be6483 的全项验收：
+P1 3/3 过、P2 5 过 1 保留 1 退回、P3「清单全项」判不实）整改，一笔提交
+（ea8853b）。构建戳保持 d2-scc-dag。
+
+**退回项重修**：move_current_file 的 mtime=null 移到换 path 时
+（saveFile 之前）——原位置保存仍对照旧基线误报冲突，且踩掉 saveFile
+刚记录的正确新基线；保存失败回滚时 mtime 一并恢复。
+
+**验收新 P2×3**：
+- keep_editor/close_other 身份锚定：保留对象按 buffer 指针记录，
+  sweep 后按指针重定位——旧实现 closeBuffer 索引漂移会关掉用户当前
+  缓冲（[A,B,C] active=A 终态 [B]）；
+- insertAt 纳入 reserveUndo 原子化（第四条先变异后记账路径）；
+- save_conflict 应答链测试落地（双槽临时文件 + 伪 mtime → 武装记录
+  槽 1 → active 恢复 0 → Overwrite 落槽 1 + 背景槽不动断言）。
+
+**P3 兑现/补完（逐项对账）**：palette 标签 >512 截断回退落地（码点
+边界裁剪，不再整行丢）；reload_from_disk 记录 encoding；config 值型
+重置提前到 loaded_any 闸门前（无配置也回落默认值）；regex Class 全
+泄漏修（Parser.classes 追踪 + 失败统一释放，单 errdefer 只盖一个点）；
+dialog.zig 按钮序注释对齐事实；notifySaveFailure 错位修（后台槽
+Overwrite 失败报冲突槽文件名）；OOM 泄漏两处；insertText clearRedo
+移到 insert 成功后（OOM 不白丢 redo）；死 import 复扫；check_claims
+A1b 严格化（chrome==2 且 root strays==0）。
+
+**SCC 定性更正**：overlay↔editor_manager 为双向真调用行为互环（非
+「类型接线」），README 更正并列入待断边清单；「app 闭包无回指」经
+验收复核仍成立，继续作为不变量。
+
+**新增测试**：save_conflict 应答链测试（test_render，124/124）。
+
+**验证**：zig build test 85/85；zig build test-render 124/124；zig build
+exe 通过；check_claims 39/39；check_layers PASS；根目录 exe 已同步。
+
 ## 复核整改：fixes-recheck 报告全项落地（2026-09-24）
 
 按 `docs/reviews/2026-09-24-fixes-recheck.md`（5 代理对 22 项修复的再
