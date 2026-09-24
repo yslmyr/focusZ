@@ -2819,10 +2819,14 @@ test "undo group eviction never eats the open group's head" {
         try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "z") });
     }
     e.endUndoGroup();
-    // The whole ledger is one group; eviction skipped it while open, so the
-    // group may exceed the cap but its head survived — undo rewinds it all.
-    const groups = count_groups(e);
-    try std.testing.expectEqual(@as(u32, 1), groups);
+    // Distinguishing invariants (fixes-recheck r5 P2-10: the old
+    // `groups == 1` passed on the UNFIXED eviction code too): the open
+    // group is exempt while open, so the FULL 4500 survive--
+    try std.testing.expectEqual(@as(usize, 4500), e.undo_stack.items.len);
+    // --and undo rewinds the WHOLE group (a partially-eaten head would stop
+    // the loop early and leave records behind).
+    e.undo() catch {};
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
 }
 
 fn buffer_copy(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
@@ -2831,17 +2835,6 @@ fn buffer_copy(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
     return out;
 }
 
-fn count_groups(e: Editor) u32 {
-    var last: u32 = 0;
-    var groups: u32 = 0;
-    for (e.undo_stack.items) |ed| {
-        if (ed.group != last) {
-            groups += 1;
-            last = ed.group;
-        }
-    }
-    return groups;
-}
 
 test "armed save_conflict owns the keyboard like its siblings" {
     // fixes-recheck r2 P1 #1 follow-up: the acceptance round verified this

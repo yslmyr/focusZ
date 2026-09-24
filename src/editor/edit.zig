@@ -10,6 +10,7 @@ const Buffer = @import("../buffer.zig").Buffer;
 const CursorPos = Editor.CursorPos;
 const DeleteDir = Editor.DeleteDir;
     pub fn insertText(self: *Editor, text: []const u8) !void {
+        self.checkForeignDrift(); // r5 P1-2: foreign drift dies HERE, not on undo
         if (self.extra_cursors.items.len > 0) return self.insertTextMulti(text);
         if (self.hasSelection()) try self.deleteSelection();
         const pos = self.cursor;
@@ -59,6 +60,7 @@ const DeleteDir = Editor.DeleteDir;
 
     pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
         if (start >= end) return;
+        self.checkForeignDrift(); // r5 P1-2
         try self.reserveUndo(1); // first: a failed reserve cannot leak the copy below (fixes-recheck §五 P3)
         const alloc_len = end - start;
         const text = try self.allocator.alloc(u8, alloc_len);
@@ -77,6 +79,11 @@ const DeleteDir = Editor.DeleteDir;
         self.pushUndo(.{ .kind = .delete, .pos = start, .text = exact }) catch unreachable; // capacity reserved above
         self.clearRedo();
         self.buffer.deleteRange(start, end);
+        // pushUndo's tail resync observed the PRE-delete serial (this is the
+        // one push-before-mutate path); resync again post-delete or the next
+        // undo() treats our own deletion as foreign drift and burns the whole
+        // ledger (fixes-recheck r5 P0: backspace→Ctrl+Z destroyed history).
+        self.last_seen_serial = self.buffer.edit_serial;
         self.cursor = start;
         self.anchor = start;
         self.dirty = true;

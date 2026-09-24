@@ -117,14 +117,17 @@ pub const Buffer = struct {
     }
 
     pub fn replaceAll(self: *Buffer, content: []const u8) !void {
-        self.edit_serial +%= 1;
         // Allocate BEFORE freeing the old text: on failure the buffer stays
         // intact. The old order freed first, so a failed alloc left
         // self.text dangling and every later at()/copyRange read freed
         // memory while the callers' catch {} pretended nothing happened
-        // (adversarial review r2, P0-7).
+        // (adversarial review r2, P0-7). The serial bump also moves AFTER
+        // the alloc: bumping first poisoned the serial on OOM, and the
+        // drift guard then burned a perfectly valid ledger on the next
+        // undo (fixes-recheck r5 P2-6).
         const cap = @max(content.len, min_capacity);
         const new_text = try self.allocator.alloc(u8, cap);
+        self.edit_serial +%= 1;
         if (self.text.len > 0) self.allocator.free(self.text);
         self.text = new_text;
         self.line_lens.clearRetainingCapacity();

@@ -49,6 +49,7 @@ pub const Editor = struct {
     pub const endUndoGroup = @import("editor/undo.zig").endUndoGroup;
     pub const pushUndo = @import("editor/undo.zig").pushUndo;
     pub const reserveUndo = @import("editor/undo.zig").reserveUndo;
+    pub const checkForeignDrift = @import("editor/undo.zig").checkForeignDrift;
     pub const clearRedo = @import("editor/undo.zig").clearRedo;
     pub const clearUndoRedo = @import("editor/undo.zig").clearUndoRedo;
     pub const undo = @import("editor/undo.zig").undo;
@@ -142,11 +143,16 @@ pub const Editor = struct {
     /// Split panes share ONE buffer across several Editors, each with its own
     /// undo ledger: when a sibling editor (or reload/convert, which replace
     /// the buffer wholesale) mutates the shared buffer, every recorded
-    /// offset in OUR ledger goes stale. undo/redo/pushUndo compare this
-    /// against buffer.edit_serial and drop the stale ledger on drift
-    /// (fixes-recheck r3 P1: cross-pane Ctrl+Z replayed stale offsets and
-    /// silently corrupted the shared text).
+    /// offset in OUR ledger goes stale. Compared at EDIT-PRIMITIVE entry
+    /// and at undo()/redo() entry; the ledger is dropped on drift
+    /// (fixes-recheck r3 P1 + r5 P1-2: the r5 redesign — pushUndo only
+    /// WRITES the resync, it never compares).
     last_seen_serial: u64 = 0,
+    /// Set when the drift guard dropped a ledger (surfaces as a notify via
+    /// the action layer — the Editor has no UI access) and when the
+    /// 64-cursor fixed arrays truncated extras (r5 P1-5).
+    history_dropped: bool = false,
+    cursor_overflow: bool = false,
 
     pub fn init(allocator: Allocator, buffer: *Buffer) Editor {
         return .{ .allocator = allocator, .buffer = buffer, .last_seen_serial = buffer.edit_serial };
@@ -578,4 +584,9 @@ test "selectWordOrAddCursor selects a CJK word (Ctrl+D on 中文)" {
     try testing.expectEqual(@as(usize, 12), ed.cursor);
     // a second Ctrl+D with the selection alive adds the next occurrence
     // (single-cursor case stays an occurrence-add, unchanged by this fix)
+}
+
+test {
+    // pull the undo-group tests into zig build test (r5 §七-8)
+    _ = @import("editor/undo.zig");
 }

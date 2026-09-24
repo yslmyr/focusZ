@@ -314,6 +314,10 @@ pub fn replaceNext(a: *App) void {
         if (std.mem.eql(u8, probe[0..n], needle)) {
             a.workspace.editor.cursor = sel_start;
             a.workspace.editor.anchor = sel_start + sel_len;
+            // Same pre-clear as replaceAll (fixes-recheck r5 P2-7): a live
+            // extra-cursor set dispatches insertText to insertTextMulti —
+            // nested begin/end group + injection at every cursor.
+            a.workspace.editor.clearExtraCursors();
             a.workspace.editor.beginUndoGroup();
             a.workspace.editor.insertText(repl) catch {};
             a.workspace.editor.endUndoGroup();
@@ -336,6 +340,7 @@ pub fn replaceAll(a: *App) void {
 
     var starts: [1024]usize = undefined;
     var count: usize = 0;
+    var match_overflow = false; // set when the scan BREAKS on capacity, not when it exactly fills
     var line_buf: [8192]u8 = undefined;
     var line_i: usize = 0;
     outer: while (line_i < buf.lineCount()) : (line_i += 1) {
@@ -344,7 +349,10 @@ pub fn replaceAll(a: *App) void {
         const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
         var from: usize = 0;
         while (std.mem.indexOf(u8, content[from..], needle)) |idx| {
-            if (count >= starts.len) break :outer;
+            if (count >= starts.len) {
+                match_overflow = true;
+                break :outer;
+            }
             const abs = buf.lineColToByte(line_i, 0) + from + idx;
             starts[count] = abs;
             count += 1;
@@ -352,6 +360,7 @@ pub fn replaceAll(a: *App) void {
         }
     }
 
+    if (count == 0) return; // zero matches: NO content change, keep cursors + history (fixes-recheck r5 P2-12)
     // bottom-up: replacing later matches first keeps earlier offsets valid.
     // One undo group for the whole batch: a single Ctrl+Z reverts the
     // replace-all (focus groups multi-edits the same way).
@@ -377,10 +386,10 @@ pub fn replaceAll(a: *App) void {
         // silence would read as a full replace (fixes-recheck r3 P3 #10).
         a.notify.push("replace all: partially completed");
     }
-    if (count == starts.len and count > 0) {
-        // The fixed starts[] buffer filled (fixes-recheck r4 P1 #4): matches
-        // beyond the first 1024 were never collected. Say so — a silent
-        // partial replace is data loss on save.
+    if (match_overflow) {
+        // The fixed starts[] buffer filled AND the scan broke on capacity
+        // (fixes-recheck r5 P3: `count == starts.len` alone fired on exactly
+        // 1024 matches — no skip, false alarm).
         a.notify.push("replace all: match limit reached, later matches skipped");
     }
     if (count > 0) {

@@ -5,6 +5,7 @@
 
 const ed = @import("../editor.zig");
 const Editor = ed.Editor;
+const std = @import("std");
 const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
 const CursorPos = Editor.CursorPos;
@@ -24,6 +25,22 @@ const max_undo_entries = Editor.max_undo_entries;
     /// with the slot reserved, the post-mutation push cannot OOM, so the
     /// record and the mutation are effectively atomic (fixes-recheck P2 #7:
     /// the two orders each had a half-applied window).
+    /// Entry-point drift check for EDIT primitives (fixes-recheck r5
+    /// P1-2): call BEFORE the op's first own mutation. At that moment any
+    /// serial drift is FOREIGN (sibling pane / wholesale replace since our
+    /// last recorded op) — the whole ledger is stale, drop it and let the
+    /// new edit start a clean one. This closes the laundering window the
+    /// undo/redo-entry-only guard left: sibling mutates → we type → push
+    /// resynced blindly → Ctrl+Z replayed stale offsets.
+    /// NOT inside pushUndo: our own mutate→push sequences would self-trigger
+    /// (the r3 report's trap). At primitive entry no group of ours is open.
+    pub fn checkForeignDrift(self: *Editor) void {
+        if (self.last_seen_serial != self.buffer.edit_serial) {
+            self.clearUndoRedo();
+            self.history_dropped = true; // surfaced as a notify by the action layer
+        }
+    }
+
     pub fn reserveUndo(self: *Editor, count: usize) !void {
         try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + count);
     }
@@ -41,26 +58,27 @@ const max_undo_entries = Editor.max_undo_entries;
             }
         }
         try self.undo_stack.append(self.allocator, edit);
-        // Bound the stack : drop the oldest entry beyond the cap. Eviction
-        // must not eat the OPEN group's head (fixes-recheck r4 P2 #7): walk
-        // back to the start of the newest group and evict in whole-group
-        // slices so a Ctrl+Z never stops mid-group on a huge ledger.
-        while (self.undo_stack.items.len > max_undo_entries) {
-            var cut: ?usize = self.undo_stack.items.len - 1;
+        // Bound the stack: evict OLDEST entries beyond the cap as a rolling
+        // window — never the whole stack (fixes-recheck r5 P1-3: the r4
+        // rewrite made the 4097th standalone keystroke wipe everything,
+        // including the record just pushed). When a group is OPEN, the
+        // trailing run of open-group records is untouchable; only the
+        // prefix before it may shrink. Single prefix move = O(n), not
+        // orderedRemove(0) per entry (r5 P3: that was O(n^2)).
+        if (self.undo_stack.items.len > max_undo_entries) {
+            var evictable: usize = self.undo_stack.items.len; // standalone: everything is fair game (front-evicted, tail record survives)
             if (self.undo_group != 0) {
-                // Eviction must not eat the OPEN group's head: if everything
-                // up to the cut point belongs to the open group, evict
-                // nothing this round (the ledger keeps growing until the
-                // group closes — bounded by the single operation's size).
-                while (cut.? > 0 and self.undo_stack.items[cut.?].group == self.undo_group) cut.? -= 1;
-                if (self.undo_stack.items[cut.?].group == self.undo_group) cut = null;
+                // first index of the trailing open-group run
+                var g0 = self.undo_stack.items.len;
+                while (g0 > 0 and self.undo_stack.items[g0 - 1].group == self.undo_group) g0 -= 1;
+                evictable = g0;
             }
-            if (cut == null) break;
-            var i: usize = 0;
-            while (i <= cut.?) : (i += 1) {
-                var oldest = self.undo_stack.orderedRemove(0);
-                oldest.deinit(self.allocator);
-            }
+            // evict just enough from the front to return to the cap
+            const k = @min(self.undo_stack.items.len - max_undo_entries, evictable);
+            const items = self.undo_stack.items;
+            for (items[0..k]) |*oldest| oldest.deinit(self.allocator);
+            std.mem.copyForwards(@TypeOf(items[0]), items[0..], items[k..]);
+            self.undo_stack.items.len -= k;
         }
         // OUR mutation is now recorded: resync so the entry-level drift
         // check only fires on FOREIGN mutations (split-pane siblings on the
@@ -101,18 +119,20 @@ const max_undo_entries = Editor.max_undo_entries;
         // corrupted offsets.
         if (self.last_seen_serial != self.buffer.edit_serial) {
             self.clearUndoRedo();
+            self.history_dropped = true; // surfaced by the action layer (r5 P3)
             return;
         }
-        const first = self.undo_stack.pop() orelse return;
-        const group = first.group;
-        // Reserve redo capacity for the whole group up front (fixes-recheck
-        // r4 P2 #8: a mid-group redo append OOM used to strand the popped
-        // records).
-        var group_len: usize = 1;
+        if (self.undo_stack.items.len == 0) return;
+        // Reserve BEFORE the first pop (fixes-recheck r5 P2-9): a reserve
+        // OOM after the pop stranded the record — evaporated AND leaked.
+        const group0 = self.undo_stack.items[self.undo_stack.items.len - 1].group;
+        var group_len: usize = 0;
         for (self.undo_stack.items) |e| {
-            if (e.group == group) group_len += 1;
+            if (e.group == group0) group_len += 1;
         }
         try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + group_len);
+        const first = self.undo_stack.pop().?;
+        const group = first.group;
         try self.applyUndoOne(first);
         // Rewind the whole group in one Ctrl+Z .
         while (self.undo_stack.items.len > 0) {
@@ -137,6 +157,7 @@ const max_undo_entries = Editor.max_undo_entries;
         }
         self.cursor = edit.pos;
         self.anchor = edit.pos;
+        self.last_seen_serial = self.buffer.edit_serial; // per-step resync (r5 P2-8)
         try self.redo_stack.append(self.allocator, .{
             .kind = if (edit.kind == .insert) .delete else .insert,
             .pos = edit.pos,
@@ -149,15 +170,18 @@ const max_undo_entries = Editor.max_undo_entries;
         self.clearExtraCursors(); // same staleness argument as undo
         if (self.last_seen_serial != self.buffer.edit_serial) {
             self.clearUndoRedo();
+            self.history_dropped = true;
             return;
         }
-        const first = self.redo_stack.pop() orelse return;
-        const group = first.group;
-        var group_len: usize = 1;
+        if (self.redo_stack.items.len == 0) return;
+        const rgroup0 = self.redo_stack.items[self.redo_stack.items.len - 1].group;
+        var rgroup_len: usize = 0;
         for (self.redo_stack.items) |e| {
-            if (e.group == group) group_len += 1;
+            if (e.group == rgroup0) rgroup_len += 1;
         }
-        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + group_len);
+        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + rgroup_len);
+        const first = self.redo_stack.pop().?;
+        const group = first.group;
         try self.applyRedoOne(first);
         while (self.redo_stack.items.len > 0) {
             if (self.redo_stack.items[self.redo_stack.items.len - 1].group != group) break;
@@ -171,16 +195,144 @@ const max_undo_entries = Editor.max_undo_entries;
     pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
         var edit = edit_in;
         defer edit.deinit(self.allocator);
+        // Mirror the applyUndoOne fix (fixes-recheck r5 P2-9c): dupe BEFORE
+        // the mutation with an errdefer, or a redo-append OOM left the just-
+        // deleted text permanently lost with a missing ledger entry.
+        const mirror_text = try self.allocator.dupe(u8, edit.text);
+        errdefer self.allocator.free(mirror_text);
         switch (edit.kind) {
             .insert => try self.buffer.insert(edit.pos, edit.text),
             .delete => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
         }
         self.cursor = edit.pos + if (edit.kind == .insert) edit.text.len else 0;
         self.anchor = self.cursor;
+        // Resync per applied step (fixes-recheck r5 P2-8): a mid-group OOM
+        // used to skip the tail resync while the applied half already moved
+        // the serial — the retry then burned the remaining history.
+        self.last_seen_serial = self.buffer.edit_serial;
         try self.undo_stack.append(self.allocator, .{
             .kind = if (edit.kind == .insert) .delete else .insert,
             .pos = edit.pos,
-            .text = try self.allocator.dupe(u8, edit.text),
+            .text = mirror_text,
             .group = edit.group,
         });
     }
+
+test "delete then undo restores text (r5 P0 repro)" {
+    // The r4 guard resynced to the PRE-delete serial inside pushUndo; after
+    // every backspace the first Ctrl+Z burned the whole ledger instead of
+    // reverting the deletion. This exact sequence was absent from all 212
+    // tests.
+    const alloc = std.testing.allocator;
+    var buf = try @import("../buffer.zig").Buffer.init(alloc, "hello");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    e.cursor = 5; // insert at the tail
+    e.anchor = 5;
+    try e.insertText(" world");
+    try expectText("hello world", &buf);
+    try e.deleteRangeRecorded(5, 11);
+    try expectText("hello", &buf);
+    try e.undo();
+    try expectText("hello world", &buf); // deletion reverted, NOT history burned
+    try e.undo();
+    try expectText("hello", &buf); // the insert also still undoable
+}
+
+test "interleaved sibling edit does not replay stale offsets (r5 P1-2)" {
+    // A records -> sibling B mutates the shared buffer -> A types again ->
+    // A's undo must revert only A's LAST keystroke on the fresh offsets —
+    // the r4 guard laundled the drift via pushUndo's unconditional resync.
+    const alloc = std.testing.allocator;
+    var buf = try @import("../buffer.zig").Buffer.init(alloc, "abcd");
+    defer buf.deinit();
+    var a = Editor.init(alloc, &buf);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buf);
+    defer b.deinit();
+    a.cursor = 4;
+    a.anchor = 4;
+    try a.insertText("X"); // "abcdX", a's ledger: insert@4
+    b.cursor = 0;
+    b.anchor = 0;
+    try b.insertText("Y"); // "YabcdX" — a's offsets stale by 1
+    a.cursor = 6;
+    a.anchor = 6;
+    try a.insertText("Z"); // drift check fires: a's stale ledger dropped; fresh: insert@6
+    try a.undo();
+    try expectText("YabcdX", &buf); // only Z reverted; no byte-eating from stale replay
+    // SECOND undo: the pre-drift ledger (insert@4, stale by B's shift) must
+    // have been dropped by the entry check — replaying it here would eat a
+    // wrong byte ("YabcX"). This is the assertion that catches the r4
+    // laundering defect.
+    try a.undo();
+    try expectText("YabcdX", &buf);
+}
+
+test "redo guard drops ledger on drift (r5 P2-10)" {
+    const alloc = std.testing.allocator;
+    var buf = try @import("../buffer.zig").Buffer.init(alloc, "one");
+    defer buf.deinit();
+    var a = Editor.init(alloc, &buf);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buf);
+    defer b.deinit();
+    a.cursor = 3;
+    a.anchor = 3;
+    try a.insertText("!"); // redoable state after an undo below
+    try a.undo();
+    try expectText("one", &buf);
+    try std.testing.expect(a.redo_stack.items.len > 0);
+    b.cursor = 0;
+    b.anchor = 0;
+    try b.insertText(">>"); // drift: a's redo offsets stale
+    try a.redo(); // must no-op via the guard, not replay
+    try expectText(">>one", &buf);
+    try std.testing.expectEqual(@as(usize, 0), a.redo_stack.items.len);
+}
+
+test "4097th standalone keystroke keeps a rolling window (r5 P1-3)" {
+    // The r4 eviction rewrite wiped the WHOLE stack on the 4097th standalone
+    // push. Rolling window: len stays at cap and the just-pushed record
+    // survives at the tail.
+    const alloc = std.testing.allocator;
+    var buf = try @import("../buffer.zig").Buffer.init(alloc, "");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    var i: usize = 0;
+    const cap = max_undo_entries;
+    while (i < cap + 1) : (i += 1) {
+        try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "k") });
+    }
+    try std.testing.expectEqual(cap, e.undo_stack.items.len); // not 0, not 1
+    // the just-pushed record is the newest: undo rewinds it
+    try e.undo();
+    try std.testing.expectEqual(cap - 1, e.undo_stack.items.len);
+}
+
+test "closed huge group then keystroke is a rolling window, not a wipe (r5 P1-3)" {
+    const alloc = std.testing.allocator;
+    var buf = try @import("../buffer.zig").Buffer.init(alloc, "");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    const cap = max_undo_entries;
+    e.beginUndoGroup();
+    var i: usize = 0;
+    while (i < cap + 500) : (i += 1) {
+        try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "g") });
+    }
+    e.endUndoGroup();
+    // group closed: open-group exemption no longer applies, but eviction is
+    // still a front rolling window — the tail survives
+    try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "s") });
+    try std.testing.expectEqual(cap, e.undo_stack.items.len);
+}
+
+fn expectText(want: []const u8, b: *const @import("../buffer.zig").Buffer) !void {
+    var tmp: [128]u8 = undefined;
+    const got = b.copyRange(0, @min(b.len, tmp.len), &tmp);
+    try std.testing.expectEqualStrings(want, got);
+}

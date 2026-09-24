@@ -102,6 +102,8 @@ const DeleteDir = Editor.DeleteDir;
     /// Insert at EVERY cursor (typed with multi-cursors). Applies
     /// bottom-up so earlier positions stay valid.
     pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
+        self.checkForeignDrift(); // r5 P1-2: before the group opens
+        if (self.totalCursorCount() > 64) self.cursor_overflow = true; // r5 P1-5: notice sinks to the truncation site
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);
         sortDescByCursor(all[0..n]);
@@ -406,6 +408,8 @@ const DeleteDir = Editor.DeleteDir;
     /// cursors line up in the same column.
     pub fn alignCursors(self: *Editor, buf: *Buffer) !void {
         if (self.extra_cursors.items.len == 0) return;
+        if (self.totalCursorCount() > 64) self.cursor_overflow = true; // r5 P1-5
+        self.checkForeignDrift(); // r5 P1-2: before the group opens
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);
         // column of each cursor on its line

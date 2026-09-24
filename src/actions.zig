@@ -55,6 +55,19 @@ pub fn paletteOpenFile(a: *App, path: []const u8) void {
 /// Case-insensitive path equality with a simple Unicode BMP fold (ASCII +
 /// Latin-1; full NTFS upcase tables are out of scope) — approximates the
 /// filesystem's case-insensitive lookup for the same-file guard.
+/// Surface the Editor's silent state flags as notifies (r5 P3/P1-5):
+/// ledger dropped by the drift guard, cursors truncated by the 64 cap.
+fn selfReportFlags(a: *App) void {
+    if (a.workspace.editor.history_dropped) {
+        a.workspace.editor.history_dropped = false;
+        a.notify.push("undo history dropped: the shared file changed elsewhere");
+    }
+    if (a.workspace.editor.cursor_overflow) {
+        a.workspace.editor.cursor_overflow = false;
+        a.notify.push("cursor limit: only the first 64 cursors respond");
+    }
+}
+
 fn utf16UnitUpper(u: u16) u16 {
     if (u >= 'a' and u <= 'z') return u - 32;
     if (u >= 0xE0 and u <= 0xFE and u != 0xF7) return u - 32;
@@ -234,8 +247,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .cut => editor_manager.doCut(a, hwnd),
         .paste => editor_manager.doPaste(a, hwnd),
-        .undo => a.workspace.editor.undo() catch {},
-        .redo => a.workspace.editor.redo() catch {},
+        .undo => {
+            a.workspace.editor.undo() catch {};
+            selfReportFlags(a); // r5 P3: drift burn / cursor overflow must not be silent
+        },
+        .redo => {
+            a.workspace.editor.redo() catch {};
+            selfReportFlags(a);
+        },
         .select_word => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
         .select_all => a.workspace.editor.selectAll(),
         .swap_selections => a.workspace.editor.swapSelections(),
@@ -573,13 +592,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
         },
         .align_cursors => {
-            // 64-cap notice (fixes-recheck r4 P1 #3): the fixed CursorPos
-            // arrays silently truncate beyond 63 extras — tell the user
-            // instead of letting edits hit only a subset.
-            if (a.workspace.editor.totalCursorCount() > 64) {
-                a.notify.push("cursor limit: only the first 64 cursors respond");
-            }
             a.workspace.editor.alignCursors(a.workspace.buffer) catch {};
+            selfReportFlags(a); // overflow notice fires at the primitive (r5 P1-5)
         },
         .change_case_to_upper => a.workspace.editor.changeCase(a.workspace.buffer, .upper) catch {},
         .change_case_to_lower => a.workspace.editor.changeCase(a.workspace.buffer, .lower) catch {},
@@ -610,10 +624,19 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .autoindent_region => a.workspace.editor.autoindentRegion(a.workspace.buffer) catch {},
         .toggle_comment => a.workspace.editor.toggleComment(a.workspace.buffer) catch {},
         .toggle_block_comment => {
-            // wrap the selection (or word) in /* */ like focus
+            // wrap the selection (or word) in /* */ like focus. The scratch
+            // buffer caps at 32000 bytes of selection: a longer selection
+            // used to be TRUNCATED-copied, then insertText's deleteSelection
+            // removed the WHOLE selection and re-inserted only the prefix —
+            // everything past 32000 bytes silently vanished (fixes-recheck
+            // r5 P1-4, data-loss grade). Refuse + notify instead.
             const sel = a.workspace.editor.selection();
+            if (sel.end - sel.start > 32000) {
+                a.notify.push("block comment: selection too large (32000 byte limit)");
+                return;
+            }
             var out_buf: [33000]u8 = undefined;
-            const text = a.workspace.buffer.copyRange(sel.start, sel.end, out_buf[2 .. 2 + @min(sel.end - sel.start, 32000)]);
+            const text = a.workspace.buffer.copyRange(sel.start, sel.end, out_buf[2..]);
             const total = 4 + text.len;
             if (total >= out_buf.len) return;
             out_buf[0] = '/';
