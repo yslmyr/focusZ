@@ -1,5 +1,47 @@
 # focusZ (Zig + GDI+)
 
+## 第五轮整改：acceptance-r4 报告全项落地（2026-09-24）
+
+按 `docs/reviews/2026-09-24-fixes-acceptance-r4.md`（对 4f5ee55 的复核：
+**整改不通过**——P0 假修 + P1×4 + P2×5 + P3×11）整改，一笔提交（fde3c31）。
+构建戳保持 d2-scc-dag。
+
+**P0 承认与修正**：r3 声称的 edit_serial 漂移守卫是**假修**——
+last_seen_serial 全库 3 处全为写入、零读取，undo/redo 入口无漂移检查，
+commit message/README/字段文档三处失实。本轮把守卫真正写进去：
+undo()/redo() 入口比较漂移即 clearUndoRedo 并 return；pushUndo 尾部/
+undo·redo 尾部重同步；读取点 grep = 2（此前 0）。
+
+**行为测试（注入缺陷自证变红）**：共享 buffer 三态测试（A 记账→B 变异
+→A.undo 清账本且文本无损——**注入缺陷移除守卫后实红验证后恢复**）；
+reload 替换→兄弟窗格守卫 no-op；4500 条单组驱逐豁免。这批测试是本批
+修复的门——r4 报告指出三道门对本批断言数为零正是 P0 共存的原因。
+
+**P1 截断族**：多光标 64 上限→totalCursorCount>64 通知；replaceAll
+1024 匹配→count==starts.len 通知「later matches skipped」。全库 [N]T
+定长缓冲清点：256 文本字段已被 field 码点边界保护、路径/工作缓冲有
+明确容量语义，两个静默截断（64/1024）已收口。
+
+**P2×5**：replaceAll 前清 extra_cursors（begin 嵌套+多光标文本损坏
+双修）；容量驱逐整组豁免；回放路径组容量预留+dupe errdefer；
+alignCursors 零垫早退。
+
+**P3**：reload/convert 改 catch return（失败保账本/元数据/dirty——
+r3 的「清栈后移」语义 no-op 修正为真语义）；reload 复位 dirty；缩短后
+夹紧游标；move 守卫 Unicode BMP 折叠+大小写改名改写槽内 path；元数据
+随成功门控。
+
+**遗留（如实列出）**：P2-9 alignCursors 视觉列/同行冲突/游标回写三
+语义缺陷（本轮只修了零垫门控——完整重写需要视觉列模型，独立批次）；
+P2-10 alignCursors 批内 OOM 的 caller 侧通知；P3-d 完整 NTFS upcase
+表（BMP 折叠为近似）；P3-i next_group u32 绕回（理论性）；P3-j undo
+UX 不对称；P3-k 新通知的无头断言（FOCUSZ_TRACE 场景层）；check_claims
+对本批声明的断言绑定（读取点正则而非计数）。
+
+**验证**：zig build test 85/85；zig build test-render 127/127（+3 行为
+测试，注入缺陷自证）；zig build exe 通过；check_claims 39/39；
+check_layers PASS；根目录 exe 已同步。
+
 ## 第四轮整改：acceptance-r3 报告全项落地（2026-09-24）
 
 按 `docs/reviews/2026-09-24-fixes-acceptance-r3.md`（对 eb92029+b19b5da
