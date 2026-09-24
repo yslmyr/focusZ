@@ -401,6 +401,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // buffer that was supposed to be closed (fixes-recheck 新P2-2:
             // [A,B,C] active=A closed A and kept B).
             const keep_buf = a.workspace.slots.items[a.workspace.active].buffer;
+            var closed_any = false;
             var progressed = true;
             while (progressed) {
                 progressed = false;
@@ -409,6 +410,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                     if (slot.editor.dirty) continue;
                     a.workspace.active = i;
                     editor_manager.closeBuffer(a, hwnd);
+                    closed_any = true;
                     progressed = true;
                     break;
                 }
@@ -427,6 +429,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (!kept and a.workspace.slots.items.len > 0) {
                 a.workspace.active = 0;
                 editor_manager.activateBuffer(a, 0);
+            }
+            // Symmetric with close_all (fixes-recheck r2 P3): tell the user
+            // when the sweep closed nothing because every other buffer is
+            // dirty — otherwise the command reads as a no-op failure.
+            if (!closed_any and a.workspace.slots.items.len > 1) {
+                a.notify.push("close others: buffers with unsaved changes were kept open");
             }
         },
         .close_all_editors => {
@@ -681,6 +689,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const content = file_io.loadFileEnc(a.allocator, @ptrCast(&wbuf), &enc) catch return;
             defer a.allocator.free(content);
             const norm = editor_manager.stripCrlf(content);
+            // Whole-buffer replacement that is NOT an edit: drop the undo
+            // history first, or Ctrl+Z replays stale offsets over the fresh
+            // content and silently corrupts it (fixes-recheck r2 P3).
+            a.workspace.editor.clearUndoRedo();
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
             a.workspace.slots.items[a.workspace.active].encoding = enc; // keep the conversion notice honest after reload (fixes-recheck P3)
@@ -746,6 +758,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a,
             ) orelse return;
             defer a.allocator.free(picked);
+            // Same path = plain save: without this guard the flow fell
+            // through to deleteFile and destroyed the file it had just
+            // saved — silently, because the clean slot kept dirty=false
+            // (fixes-recheck r2 新发现 P3).
+            if (std.mem.eql(u8, picked, path)) {
+                editor_manager.saveFileNotify(a);
+                return;
+            }
             // save to the new path, then remove the old file
             var wbuf: [1024:0]u16 = @splat(0);
             _ = wchar.toUtf16Z(wbuf[0..], path) catch return;

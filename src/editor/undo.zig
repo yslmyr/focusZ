@@ -48,6 +48,17 @@ const max_undo_entries = Editor.max_undo_entries;
         }
     }
 
+    /// Drop ALL undo/redo history. For whole-buffer replacements that are
+    /// not edits (reload from disk, indentation conversion): stale records
+    /// would replay against offsets that no longer exist and silently
+    /// corrupt the text (fixes-recheck r2 P3, same family as alignCursors).
+    pub fn clearUndoRedo(self: *Editor) void {
+        for (self.undo_stack.items) |*edit| edit.deinit(self.allocator);
+        self.undo_stack.clearRetainingCapacity();
+        self.clearRedo();
+        self.undo_group = 0;
+    }
+
     pub fn clearRedo(self: *Editor) void {
         for (self.redo_stack.items) |*e| e.deinit(self.allocator);
         self.redo_stack.clearRetainingCapacity();

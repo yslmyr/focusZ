@@ -437,8 +437,7 @@ pub fn activateBuffer(a: *App, idx: usize) void {
     a.layout.wrap_key = 0;
     // the active pane now shows this buffer; its scroll rides on the editor
     if (a.layout.panes.items.len > 0) a.layout.panes.items[a.layout.active_pane].editor_idx = idx;
-    a.overlay.kind = .none;
-    a.overlay.len = 0;
+    app_mod.closeOverlay(a); // canonical state-root reset (fixes-recheck r2 P3: 4 inline copies)
     a.workspace.disk_modified = false;
     clampScroll(
         a,
@@ -551,6 +550,10 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
         // a file without a trailing newline does not gain one.
         if (line + 1 < total_lines) out.append(alloc, '\n') catch return;
     }
+    // Whole-buffer replacement that is NOT an edit: drop stale undo
+    // history (same replay-corruption family as reload_from_disk,
+    // fixes-recheck r2 P3).
+    a.workspace.editor.clearUndoRedo();
     a.workspace.buffer.replaceAll(out.items) catch {};
     a.workspace.editor.dirty = true;
 }

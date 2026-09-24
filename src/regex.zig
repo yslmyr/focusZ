@@ -228,6 +228,13 @@ const Parser = struct {
                 switch (e) {
                     'd', 'D', 'w', 'W', 's', 'S' => {
                         const cl = try self.alloc.create(Class);
+                        // Track shortcut classes too: the fixes-recheck r2
+                        // P2 probe showed \d( \w( \s( leaking — only
+                        // parseClass-side boxes were tracked.
+                        self.classes.append(self.alloc, cl) catch {
+                            self.alloc.destroy(cl);
+                            return error.OutOfMemory;
+                        };
                         cl.* = .{};
                         fillClass(cl, std.ascii.toLower(e));
                         if (std.ascii.isUpper(e)) cl.negate = true;
@@ -412,10 +419,11 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
     try E.gen(tree);
     _ = try E.emit(.match);
 
+    const owned_prog = try prog.toOwnedSlice(allocator); // last fallible step: classes belong to owned_prog from here
     succeeded = true;
     return .{
         .allocator = allocator,
-        .prog = try prog.toOwnedSlice(allocator),
+        .prog = owned_prog,
         .case_fold = case_fold,
     };
 }

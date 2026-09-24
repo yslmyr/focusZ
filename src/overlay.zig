@@ -246,7 +246,7 @@ pub fn overlayCommit(a: *App, hwnd: w.HWND) void {
             // Enter defaults to the SAFE choice (the dialog's focused button):
             // cancel the close and take the confirm down.
             a.confirm.close(.cancel);
-            a.overlay.kind = .none;
+            app_mod.closeOverlay(a); // canonical reset — this copy forgot the len reset (fixes-recheck r2 P3)
             invalidate(a, hwnd);
         },
         .find => {

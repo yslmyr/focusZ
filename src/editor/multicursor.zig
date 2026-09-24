@@ -120,8 +120,8 @@ const DeleteDir = Editor.DeleteDir;
                 pos = s;
             }
             // Atomic record+mutation per cursor (fixes-recheck P2 #7).
+            try self.reserveUndo(); // before dupe: a failed reserve cannot leak the copy
             const record_text = try self.allocator.dupe(u8, text);
-            try self.reserveUndo();
             self.buffer.insert(pos, text) catch |e| {
                 self.allocator.free(record_text); // insert OOM used to leak the record copy (fixes-recheck §五 P3)
                 return e;
@@ -417,6 +417,18 @@ const DeleteDir = Editor.DeleteDir;
                 return list[a].cursor > list[b].cursor;
             }
         }.lt);
+        // Atomic record+mutation per cursor (fixes-recheck r2 P1 #1: this
+        // was the FIFTH unrecorded write path — align then Ctrl+Z replayed
+        // stale offsets, silently corrupting text). One undo group so the
+        // whole alignment rewinds as a single step, mirroring
+        // insertTextMulti; reserve covers the pushes (max one per cursor).
+        self.beginUndoGroup();
+        defer self.endUndoGroup();
+        var idx_count: usize = 0;
+        for (idx[0..n]) |i| {
+            if (max_col > cols[i]) idx_count += 1;
+        }
+        try self.reserveUndo(); // one slot per padding cursor, reserved up front
         for (idx[0..n]) |i| {
             const pad = max_col - cols[i];
             if (pad == 0) continue;
@@ -424,7 +436,13 @@ const DeleteDir = Editor.DeleteDir;
             defer self.allocator.free(spaces);
             @memset(spaces, ' ');
             try self.buffer.insert(all[i].cursor, spaces);
+            const record_text = try self.allocator.dupe(u8, spaces);
+            self.pushUndo(.{ .kind = .insert, .pos = all[i].cursor, .text = record_text }) catch {
+                self.allocator.free(record_text);
+                unreachable; // capacity reserved above (one slot per cursor)
+            };
         }
+        self.clearRedo();
         self.dirty = true;
     }
 

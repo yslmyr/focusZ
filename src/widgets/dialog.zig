@@ -126,7 +126,7 @@ fn resolve(a: *App, which: ActiveDialog, result: ?Result) void {
 /// The save-conflict dialog's answer (rectification re-review #11):
 /// Overwrite re-runs the save past the mtime guard; Cancel drops back with
 /// the buffer untouched (still dirty — a pending quit gate simply re-asks).
-fn saveConflictAnswered(a: *App, result: ?Result) void {
+pub fn saveConflictAnswered(a: *App, result: ?Result) void {
     if (result == null or result.? == .pending) return;
     const r = result.?;
     a.save_conflict.close(r);
@@ -145,8 +145,8 @@ fn quitAnswered(a: *App, result: ?Result) void {
     const r = result.?;
     a.quit_confirm.close(r);
     a.quit_pending = false;
-    a.overlay.kind = .none;
-    a.overlay.len = 0;
+    @import("../app.zig").closeOverlay(a); // canonical reset (fixes-recheck r2 P3)
+
     switch (r) {
         .ok, .ok_to_all => saveAllDirtyForQuit(a),
         .no_to_all => finalQuit(a),
@@ -216,8 +216,7 @@ fn answer(a: *App, result: ?Result) void {
     const r = result.?;
     const hwnd = a.window.hwnd;
     a.confirm.close(r);
-    a.overlay.kind = .none;
-    a.overlay.len = 0;
+    @import("../app.zig").closeOverlay(a);
     a.confirm_hover = std.math.maxInt(usize);
     const em = @import("../editor_manager.zig");
     switch (r) {

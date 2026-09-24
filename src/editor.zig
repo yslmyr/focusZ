@@ -50,6 +50,7 @@ pub const Editor = struct {
     pub const pushUndo = @import("editor/undo.zig").pushUndo;
     pub const reserveUndo = @import("editor/undo.zig").reserveUndo;
     pub const clearRedo = @import("editor/undo.zig").clearRedo;
+    pub const clearUndoRedo = @import("editor/undo.zig").clearUndoRedo;
     pub const undo = @import("editor/undo.zig").undo;
     pub const redo = @import("editor/undo.zig").redo;
     pub const applyUndoOne = @import("editor/undo.zig").applyUndoOne;

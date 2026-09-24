@@ -14,7 +14,7 @@ const paint_mod = @import("paint/primitives.zig");
 pub const max_msgs = 3;
 pub const msg_cap = 96;
 
-/// Longest prefix of `text``text` no longer than `cap` that ends on a CODE POINT
+/// Longest prefix of `text` no longer than `cap` that ends on a CODE POINT
 /// boundary (fixes-recheck P1 #2 — pure so the boundary rule is
 /// unit-tested: the first version of this cut produced invalid UTF-8 for
 /// ANY notification merely ending in a multi-byte character).

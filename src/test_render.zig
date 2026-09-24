@@ -2738,6 +2738,22 @@ test "wrap table key changes with the font metric" {
     try std.testing.expect(k1 != k2);
 }
 
+test "armed save_conflict owns the keyboard like its siblings" {
+    // fixes-recheck r2 P1 #1 follow-up: the acceptance round verified this
+    // gate survives the closeOverlay move to the app state root.
+    var app_local: App = .{};
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try std.testing.expectEqual(widgets.ActiveWidget.editors, widgets.activeWidget(a));
+    a.save_conflict.show();
+    try std.testing.expectEqual(widgets.ActiveWidget.dialog, widgets.activeWidget(a));
+    a.save_conflict.close(.cancel);
+    try std.testing.expectEqual(widgets.ActiveWidget.editors, widgets.activeWidget(a));
+}
+
 test "save conflict arms on the edited slot and Overwrite lands there" {
     // fixes-recheck 验收 §六-2: the answer chain had zero coverage — the
     // overwrite used to target the ACTIVE slot instead of the recorded one.
@@ -2758,12 +2774,17 @@ test "save conflict arms on the edited slot and Overwrite lands there" {
     }
     // slot 0: a.txt (will stay background); slot 1: b.txt (the conflicted one)
     var paths: [2][]u8 = undefined;
-    const contents: [2][]const u8 = .{ "aaa\n", "external\n" };
+    // contents CROSSED on purpose: slot 1's BUFFER holds "modified\n"
+    // (the dirty edit) while its DISK file holds "external\n" -- identical
+    // contents made the overwrite content assertion pass under ANY routing
+    // (fixes-recheck r2 P2: the assertion was spinning idle).
+    const modified: []const u8 = "modified\n";
     for (0..2) |i| {
         paths[i] = try std.fmt.allocPrint(alloc, "._sconf_{d}.txt", .{i});
         var wbuf: [64:0]u16 = @splat(0);
         _ = try wchar.toUtf16Z(wbuf[0..], paths[i]);
-        if (!platform.writeFile(@ptrCast(&wbuf), contents[i])) return error.WriteFailed;
+        const disk_init: []const u8 = if (i == 1) "external\n" else "aaa\n";
+        if (!platform.writeFile(@ptrCast(&wbuf), disk_init)) return error.WriteFailed;
     }
     defer for (paths) |pp| {
         var wbuf: [64:0]u16 = @splat(0);
@@ -2772,7 +2793,7 @@ test "save conflict arms on the edited slot and Overwrite lands there" {
     };
     for (0..2) |i| {
         const b = try alloc.create(Buffer);
-        b.* = try Buffer.init(alloc, contents[i]);
+        b.* = try Buffer.init(alloc, if (i == 1) modified else "aaa\n");
         const e = try alloc.create(Editor);
         e.* = Editor.init(alloc, b);
         try a.workspace.slots.append(alloc, .{ .buffer = b, .editor = e, .path = paths[i] });
@@ -2786,38 +2807,44 @@ test "save conflict arms on the edited slot and Overwrite lands there" {
     a.workspace.slots.items[1].mtime = 12345;
 
     // quit save-all equivalent: activate slot 1, save (arms conflict on 1),
-    // then restore active to slot 0 — the exact sequence that used to
-    // misroute the Overwrite answer
+    // then restore active to slot 0 -- the exact sequence that used to
+    // misroute the Overwrite answer (fixes-recheck r2 P2: the asserts
+    // spun idle because buffer and disk contents were identical).
     em.activateBuffer(a, 1);
     em.saveFileNotify(a);
     try std.testing.expect(a.save_conflict.isActive());
     try std.testing.expectEqual(@as(usize, 1), a.save_conflict_slot);
     em.activateBuffer(a, 0);
 
-    // Overwrite lands on slot 1: file gets the buffer text, slot not dirty
+    // Overwrite lands on slot 1: disk must receive the BUFFER text
+    // ("modified"), the slot must be clean, and slot 0 untouched.
     em.saveFileOverwrite(a);
+    try std.testing.expect(!a.workspace.slots.items[1].editor.dirty); // sharp: misrouting leaves slot 1 dirty
     var wp1: [64:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(wp1[0..], paths[1]);
     const saved = try file_io.loadFile(alloc, @ptrCast(&wp1));
     defer alloc.free(saved);
-    try std.testing.expectEqualStrings("external\n", saved);
+    try std.testing.expectEqualStrings("modified\n", saved);
     var wp0: [64:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(wp0[0..], paths[0]);
     const untouched = try file_io.loadFile(alloc, @ptrCast(&wp0));
     defer alloc.free(untouched);
     try std.testing.expectEqualStrings("aaa\n", untouched);
-}
 
-test "armed save_conflict owns the keyboard like its siblings" {
-    // fixes-recheck P1 #1: the conflict dialog painted but activeWidget
-    // kept handing events to the editors — unanswerable modal. The gate
-    // must treat an armed save_conflict as a dialog.
-    var app_local: App = .{};
-    const a: *App = &app_local;
-    defer {
-        app_local.workspace.buffer = undefined;
-        app_local.workspace.editor = undefined;
-    }
+    // Cancel branch (zero coverage in 6be6483): re-arm with a stale
+    // mtime, answer Cancel -- Cancel WRITES NOTHING, so the disk keeps
+    // the content the earlier Overwrite left ("modified") and the slot
+    // stays dirty (a pending quit gate would re-ask).
+    a.workspace.slots.items[1].editor.dirty = true;
+    a.workspace.slots.items[1].mtime = 12345;
+    em.activateBuffer(a, 1);
+    em.saveFileNotify(a);
+    try std.testing.expect(a.save_conflict.isActive());
+    @import("widgets/dialog.zig").saveConflictAnswered(a, .cancel);
+    try std.testing.expect(a.workspace.slots.items[1].editor.dirty);
+    const still_modified = try file_io.loadFile(alloc, @ptrCast(&wp1));
+    defer alloc.free(still_modified);
+    try std.testing.expectEqualStrings("modified\n", still_modified);
     try std.testing.expectEqual(widgets.ActiveWidget.editors, widgets.activeWidget(a));
     a.save_conflict.show();
     try std.testing.expectEqual(widgets.ActiveWidget.dialog, widgets.activeWidget(a));

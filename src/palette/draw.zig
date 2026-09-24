@@ -177,12 +177,15 @@ const list_cap = Palette.list_cap;
                 // truncation): clip r.text on a code-point boundary instead
                 // of dropping the whole row's text.
                 const label = std.fmt.bufPrint(&num, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch blk: {
+                    // Reuse notify.truncateCodepoint: the hand-rolled bound
+                    // check here inspected the INCLUDED byte (the same bug
+                    // shape notify already fixed) and could emit an invalid
+                    // UTF-8 tail into the renderer's unreachable walker.
                     const plen = (std.fmt.bufPrint(&num, "{s}:{d}: ", .{ pathTail(r.file), r.line }) catch continue).len;
-                    var end = @min(plen + r.text.len, num.len);
-                    while (end > plen and (r.text[end - plen - 1] & 0xC0) == 0x80) end -= 1;
-                    if (end <= plen) continue;
-                    @memcpy(num[plen..end], r.text[0 .. end - plen]);
-                    break :blk num[0..end];
+                    const tlen = @import("../notify.zig").truncateCodepoint(r.text, num.len - plen);
+                    if (tlen == 0) continue;
+                    @memcpy(num[plen..][0..tlen], r.text[0..tlen]);
+                    break :blk num[0..plen + tlen];
                 };
                 paint_mod.drawText(&self.renderer, label, pad * 2, y + ty, self.renderer.white_brush);
             }
