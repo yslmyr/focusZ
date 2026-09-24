@@ -458,6 +458,12 @@ pub const App = struct {
     /// Save-conflict variant: armed when a save would replace a file that
     /// changed on disk since it was loaded (rectification re-review #11).
     save_conflict: confirm_mod.SaveConflictDialog = .{},
+    /// The slot the armed save-conflict belongs to: the quit save-all loop
+    /// restores the ORIGINAL active slot afterwards, so the Overwrite answer
+    /// must target this index — not whatever is active when answered
+    /// (fixes-recheck P2 #4: the wrong-slot overwrite ping-ponged forever
+    /// and could clobber a THIRD file's external changes).
+    save_conflict_slot: usize = 0,
     /// A quit is waiting on the quit_confirm answer (drawn as the confirm
     /// overlay with the quit wording, withdrawn by Cancel).
     quit_pending: bool = false,

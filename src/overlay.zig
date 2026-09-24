@@ -65,7 +65,10 @@ pub fn handleEvent(a: *App, ev: input.Event) bool {
             // focus dialogs dismiss on an OUTSIDE click; a click inside the
             // input bar is consumed (the old in-window list selection is
             // gone with the .commands/.files kinds)
-            if (!contains(a, ev.x, ev.y)) closeOverlay(a);
+            if (!contains(a, ev.x, ev.y)) {
+                closeOverlay(a);
+                invalidate(a, a.window.hwnd); // without this the bar stayed painted until the next event (fixes-recheck P3)
+            }
             break :blk true;
         },
         .mouse_dblclick => true, // double clicks never reach the editor below

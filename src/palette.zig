@@ -11,16 +11,11 @@
 // snapshot of the workspace instead of re-reading files per keystroke.
 const std = @import("std");
 const w = @import("c.zig").w;
-const platform = @import("platform/mod.zig");
-const field = @import("field.zig");
 const render = @import("render.zig");
-const paint_mod = @import("paint/primitives.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
-const file_io = @import("file_io.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
-const commands_mod = @import("commands.zig");
 
 
 pub const Mode = enum { commands, files, search, projects, themes, languages };

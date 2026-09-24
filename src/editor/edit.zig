@@ -3,7 +3,6 @@
 //! as decl aliases by editor.zig. Cross-group calls go through
 //! self.method() and keep working regardless of home file.
 
-const std = @import("std");
 const ed = @import("../editor.zig");
 const Editor = ed.Editor;
 const Edit = ed.Edit;
@@ -14,12 +13,15 @@ const DeleteDir = Editor.DeleteDir;
         if (self.extra_cursors.items.len > 0) return self.insertTextMulti(text);
         if (self.hasSelection()) try self.deleteSelection();
         const pos = self.cursor;
-        // Record BEFORE the mutation (same OOM hole as deleteRangeRecorded):
-        // dupe + push first, so a failed allocation cannot leave inserted
-        // text without an undo entry.
-        try self.pushUndo(.{ .kind = .insert, .pos = pos, .text = try self.allocator.dupe(u8, text) });
+        // Atomic record+mutation (fixes-recheck P2 #7): dupe and reserve the
+        // undo slot BEFORE the mutation — every fallible step either runs
+        // before anything changed, or cannot fail afterwards.
+        const record_text = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(record_text);
+        try self.reserveUndo();
         self.clearRedo();
         try self.buffer.insert(pos, text);
+        self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
         self.cursor = pos + text.len;
         self.anchor = self.cursor;
         self.dirty = true;
@@ -66,11 +68,10 @@ const DeleteDir = Editor.DeleteDir;
             shrunk
         else |_|
             text[0..copied.len]; // realloc failed: keep full alloc, free matches
-        // Record BEFORE the mutation: a failed pushUndo after deleteRange
-        // used to leave the text deleted with NO undo entry and dirty false
-        // (rectification re-review §六 OOM hole). The record is data — the
-        // undo replay does not depend on ordering with the mutation.
-        try self.pushUndo(.{ .kind = .delete, .pos = start, .text = exact });
+        // Atomic record+mutation (fixes-recheck P2 #7): reserve first so the
+        // push cannot fail; deleteRange itself is infallible.
+        try self.reserveUndo();
+        self.pushUndo(.{ .kind = .delete, .pos = start, .text = exact }) catch unreachable; // capacity reserved above
         self.clearRedo();
         self.buffer.deleteRange(start, end);
         self.cursor = start;

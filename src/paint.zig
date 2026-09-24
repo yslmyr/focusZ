@@ -4,12 +4,9 @@ const std = @import("std");
 
 const render = @import("render.zig");
 const Editor = @import("editor.zig").Editor;
-const commands = @import("commands.zig");
 const build = @import("build_system.zig");
-const regex = @import("regex.zig");
 const theme = @import("theme.zig");
 const app_mod = @import("app.zig");
-const highlight = @import("highlight.zig");
 
 const App = app_mod.App;
 const w = @import("c.zig").w;
@@ -22,7 +19,6 @@ const pane = @import("paint/pane.zig");
 const chrome = @import("paint/chrome.zig");
 // Pure confirm-dialog state (A5): paint reads the dialog TYPES without
 // importing the App-coupled orchestration in widgets/dialog.zig.
-const confirm_mod = @import("widgets/confirm.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -31,10 +27,6 @@ const activePaneYOff = @import("viewport.zig").activePaneYOff;
 const buildPanelHeight = @import("viewport.zig").buildPanelHeight;
 const cursorWidth = @import("viewport.zig").cursorWidth;
 const displayPath = app_mod.displayPath;
-const filteredCommands = @import("overlay.zig").filteredCommands;
-const widgets_build_panel = @import("widgets/build_panel.zig");
-const filteredFiles = @import("overlay.zig").filteredFiles;
-const overlay_mod = @import("overlay.zig");
 const gutterWidth = @import("viewport.zig").gutterWidth;
 const lineHeight = @import("viewport.zig").lineHeight;
 const updateScrollTween = @import("viewport.zig").updateScrollTween;

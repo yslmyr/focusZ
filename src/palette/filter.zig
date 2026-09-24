@@ -12,7 +12,6 @@ const file_io = @import("../file_io.zig");
 const render = @import("../render.zig");
 const platform = @import("../platform/mod.zig");
 const commands_mod = @import("../commands.zig");
-const wchar = @import("../wchar.zig");
 const max_results = pal.max_results;
 const list_cap = Palette.list_cap;
 const draw = @import("draw.zig");

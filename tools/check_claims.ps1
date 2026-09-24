@@ -37,12 +37,14 @@ function CountMatches([string]$text, [string]$pattern) { return ([regex]::Matche
 # ---- A1: the F8-hide wording is gone, the Ctrl+B wording is in place ------
 # README "P2b-1" section + commit 467a5a1: paint.zig must not advertise F8 as
 # the panel toggle; both the running and the complete title say Ctrl+B.
+# A6: the build-panel title strings moved to paint/chrome.zig (395d291).
 $paint = ReadText (Join-Path $SrcDir 'paint.zig')
 $f8 = CountMatches $paint 'F8 hide'
 Check 'A1a src has no (F8 hide) wording' ($f8 -eq 0) ('paint.zig (F8 hide) count=' + $f8)
-$ctrlb = CountMatches $paint 'Ctrl\+B hide'
-Check 'A1b paint.zig carries both Ctrl+B labels' ($ctrlb -eq 2) ('paint.zig Ctrl+B hide count=' + $ctrlb + ' (running + complete title)')
-$f4hint = CountMatches $paint 'F4 next / Shift-F4 prev / Ctrl\+B hide'
+$chromeSrc = ReadText (Join-Path $SrcDir 'paint\chrome.zig')
+$ctrlb = (CountMatches $paint 'Ctrl\+B hide') + (CountMatches $chromeSrc 'Ctrl\+B hide')
+Check 'A1b paint carries both Ctrl+B labels' ($ctrlb -eq 2) ('paint+chrome Ctrl+B hide count=' + $ctrlb + ' (running + complete title)')
+$f4hint = CountMatches $chromeSrc 'F4 next / Shift-F4 prev / Ctrl\+B hide'
 Check 'A1c complete title keeps the reachable F4/Shift-F4 hint' ($f4hint -eq 1) ('complete-title hint count=' + $f4hint)
 
 # ---- A2: layering hard checks all zero, whitelist empty ------------------
@@ -120,10 +122,12 @@ $imeOk = ($platWin -match 'pub fn setImeCompositionPos') -and ($platWin -match '
          ($platWin -match 'ImmSetCandidateWindow') -and ($platWin -match 'CFS_FORCE_POSITION') -and
          ($platWin -match 'CFS_CANDIDATEPOS') -and ($platWin -match 'ImmGetContext')
 Check 'A10a platform pins composition + candidate window' $imeOk 'setImeCompositionPos: ImmGetContext guard + CFS_FORCE_POSITION + CFS_CANDIDATEPOS'
+# A6: caret geometry moved to paint/caret.zig (395d291); paint.zig re-exports.
 $paintSrc = ReadText (Join-Path $SrcDir 'paint.zig')
-$anchorOk = ($paintSrc -match 'pub fn caretClientPos') -and ($paintSrc -match 'pub fn caretOrigin') -and
-            ($paintSrc -match 'pub fn syncImePos') -and ($paintSrc -match '@floor\(p\.x\)')
-Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint.zig: caretRowOffset/caretOrigin/caretClientPos/syncImePos'
+$caretSrc = ReadText (Join-Path $SrcDir 'paint\caret.zig')
+$anchorOk = ($caretSrc -match 'pub fn caretClientPos') -and ($caretSrc -match 'pub fn caretOrigin') -and
+            ($caretSrc -match 'pub fn syncImePos') -and ($caretSrc -match '@floor\(p\.x\)')
+Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint/caret.zig: caretRowOffset/caretOrigin/caretClientPos/syncImePos (paint re-exports)'
 $cSrc = ReadText (Join-Path $SrcDir 'c.zig')
 Check 'A10c c.zig includes imm.h' ($cSrc -match '@cInclude\("imm\.h"\)') 'imm.h import present'
 $buildSrc = ReadText (Join-Path $root 'build.zig')
@@ -141,14 +145,15 @@ $inpSrc = ReadText (Join-Path $SrcDir 'input\input.zig')
 $ttlOk = ($inpSrc -match 'suppress_ttl_ms') -and ($inpSrc -match 'suppress_armed_tick')
 Check 'A10h text-input budget expires (no eaten character)' $ttlOk 'input.zig: suppress_ttl_ms + suppress_armed_tick'
 $appSrc = ReadText (Join-Path $SrcDir 'app.zig')
-$gateOk = ($paintSrc -match 'ime_composing') -and ($appSrc -match 'ime_composing')
+$gateOk = ($caretSrc -match 'ime_composing') -and ($appSrc -match 'ime_composing')
 Check 'A10i IME syncs are gated on a live composition' $gateOk 'paint.syncImePos returns early unless ime_composing'
-$palSrc = ReadText (Join-Path $SrcDir 'palette.zig')
-$palOk = ($palSrc -match 'WM_IME_STARTCOMPOSITION') -and ($palSrc -match 'pub fn inputCaretPos') -and ($palSrc -match 'setImeCompositionFont')
-Check 'A10j palette pins the IME to its own input row' $palOk 'palette.zig: WM_IME_* + inputCaretPos + composition font'
-$ovOk = ($paintSrc -match 'pub fn overlayInputCaretPos') -and ($paintSrc -match 'pub fn overlayPrompt')
+# A6: the palette wndProc moved to palette/win.zig (dc7bba7).
+$palWin = ReadText (Join-Path $SrcDir 'palette\win.zig')
+$palOk = ($palWin -match 'WM_IME_STARTCOMPOSITION') -and ($palWin -match 'pub fn inputCaretPos') -and ($palWin -match 'setImeCompositionFont')
+Check 'A10j palette pins the IME to its own input row' $palOk 'palette/win.zig: WM_IME_* + inputCaretPos + composition font (palette re-exports)'
+$ovOk = ($caretSrc -match 'pub fn overlayInputCaretPos') -and ($caretSrc -match 'pub fn overlayPrompt')
 Check 'A10k overlay input row is an IME anchor' $ovOk 'paint.zig: overlayInputCaretPos/caretClientPos share the prompt table'
-$perfOk = ($paintSrc -match 'const animated') -and ((ReadText (Join-Path $SrcDir 'render.zig')) -match 'if \(animated\) 0 else 1')
+$perfOk = ($paintSrc -match 'const animated') -and ((ReadText (Join-Path $SrcDir 'render\d2d.zig')) -match 'if \(animated\) 0 else 1')
 Check 'A10l interactive frames present without a vblank wait' $perfOk 'paint passes animated; render picks sync interval 0/1'
 $vpSrc = ReadText (Join-Path $SrcDir 'viewport.zig')
 $holdOk = ($vpSrc -match 'pub fn sbPaintNeeded') -and ((ReadText (Join-Path $SrcDir 'widgets\mod.zig')) -match 'sbPaintNeeded')

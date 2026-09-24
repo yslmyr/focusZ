@@ -2,7 +2,6 @@
 //! caret positions, wrap-aware prefix measurement and the per-frame IME
 //! composition sync. Plain fns on App, re-exported by paint.zig.
 
-const std = @import("std");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const viewport = @import("../viewport.zig");

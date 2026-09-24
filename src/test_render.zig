@@ -2738,7 +2738,24 @@ test "wrap table key changes with the font metric" {
     try std.testing.expect(k1 != k2);
 }
 
-test "overlay replace-field edit resets the list selection" {
+test "armed save_conflict owns the keyboard like its siblings" {
+    // fixes-recheck P1 #1: the conflict dialog painted but activeWidget
+    // kept handing events to the editors — unanswerable modal. The gate
+    // must treat an armed save_conflict as a dialog.
+    var app_local: App = .{};
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try std.testing.expectEqual(widgets.ActiveWidget.editors, widgets.activeWidget(a));
+    a.save_conflict.show();
+    try std.testing.expectEqual(widgets.ActiveWidget.dialog, widgets.activeWidget(a));
+    a.save_conflict.close(.cancel);
+    try std.testing.expectEqual(widgets.ActiveWidget.editors, widgets.activeWidget(a));
+}
+
+test "overlay replace-field backspace keeps the pattern consistent" {
     // B3 follow-up (rectification re-review §四): the replace field used to
     // keep a stale `select` while the main field reset it.
     var app_local: App = .{};

@@ -4,16 +4,12 @@
 //! as decl aliases by palette.zig.
 
 const std = @import("std");
-const paint_mod = @import("../paint/primitives.zig");
-const render = @import("../render.zig");
-const commands_mod = @import("../commands.zig");
 const commands = @import("../commands.zig");
 const pal = @import("../palette.zig");
 const Palette = pal.Palette;
 const w = @import("../c.zig").w;
 const platform = @import("../platform/mod.zig");
 const input_mod = @import("../input/input.zig");
-const keymap_mod = @import("../input/keymap.zig");
 const field = @import("../field.zig");
 const Mode = pal.Mode;
 const list_cap = Palette.list_cap;

@@ -119,8 +119,11 @@ const DeleteDir = Editor.DeleteDir;
                 watermark = @min(watermark, s);
                 pos = s;
             }
+            // Atomic record+mutation per cursor (fixes-recheck P2 #7).
+            const record_text = try self.allocator.dupe(u8, text);
+            try self.reserveUndo();
             try self.buffer.insert(pos, text);
-            try self.pushUndo(.{ .kind = .insert, .pos = pos, .text = try self.allocator.dupe(u8, text) });
+            self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
             self.clearRedo();
             new_pos[i] = pos + text.len;
             new_anchor[i] = pos + text.len;

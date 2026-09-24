@@ -14,6 +14,22 @@ const paint_mod = @import("paint/primitives.zig");
 pub const max_msgs = 3;
 pub const msg_cap = 96;
 
+/// Longest prefix of `text``text` no longer than `cap` that ends on a CODE POINT
+/// boundary (fixes-recheck P1 #2 — pure so the boundary rule is
+/// unit-tested: the first version of this cut produced invalid UTF-8 for
+/// ANY notification merely ending in a multi-byte character).
+pub fn truncateCodepoint(text: []const u8, cap: usize) usize {
+    var n = @min(text.len, cap);
+    if (n < text.len) {
+        // A real cut happened: back off continuation bytes AT the cut until
+        // n sits on a lead byte (or 0) — that position is a clean boundary
+        // (the char starting there lies wholly after the cut).
+        while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
+    }
+    return n;
+}
+
+
 /// A message lives hold_ms, then fades over fade_ms.
 const hold_ms: u64 = 2500;
 const fade_ms: u64 = 350;
@@ -75,16 +91,7 @@ pub const Notify = struct {
             self.count -= 1;
         }
         const i = self.count;
-        var n = @min(text.len, msg_cap);
-        // Truncate on a CODE POINT boundary: a raw byte cut can leave a
-        // dangling leading/continuation byte at the tail, and the renderer's
-        // catch-unreachable UTF-8 walker then panicked on the notification
-        // (re-review #4; CJK messages reach 96 bytes easily).
-        while (n > 0 and (text[n - 1] & 0xC0) == 0x80) n -= 1;
-        if (n > 0) {
-            const lead = std.unicode.utf8ByteSequenceLength(text[n - 1]) catch 1;
-            if (lead > text.len - (n - 1)) n -= 1; // leading byte's char extends past the cut: drop it
-        }
+        const n = truncateCodepoint(text, msg_cap);
         @memcpy(self.texts[i][0..n], text[0..n]);
         self.lens[i] = n;
         self.shown_at[i] = platform.nowTicks();
@@ -242,3 +249,23 @@ pub const Notify = struct {
         return platform.defaultProc(h, msg, wparam, lparam);
     }
 };
+
+test "truncateCodepoint keeps a whole multi-byte tail when nothing is cut" {
+    const t = "已保存"; // 9 bytes
+    try std.testing.expectEqual(t.len, truncateCodepoint(t, 96));
+    try std.testing.expectEqual(t.len, truncateCodepoint(t, t.len));
+}
+
+test "truncateCodepoint cuts before a straddling code point" {
+    const t = "已保存abc"; // 12 bytes; cap 8 lands inside 存 (bytes 6..8)
+    const n = truncateCodepoint(t, 8);
+    try std.testing.expect(n <= 8);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(t[0..n]));
+    try std.testing.expectEqualStrings("已保", t[0..n]); // 存 straddles the cut: dropped whole
+}
+
+test "truncateCodepoint honors ASCII boundaries and empty text" {
+    try std.testing.expectEqual(@as(usize, 3), truncateCodepoint("abc", 3));
+    try std.testing.expectEqual(@as(usize, 3), truncateCodepoint("abcdef", 3));
+    try std.testing.expectEqual(@as(usize, 0), truncateCodepoint("", 96));
+}

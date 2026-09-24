@@ -3,17 +3,11 @@
 //! live here). Still runs under "zig build test-render": this file is pulled
 //! in by test_render.zig (the tests need the Win32 message helpers and the
 //! real paint/IME paths test_render already exercises).
-//! main.zig's embedded input-frame/integration tests, moved out in the A6
-//! round (architecture review A6: main = entry/wndProc/frame loop; tests
-//! live here). Still runs under "zig build test-render": this file is pulled
-//! in by test_render.zig (the tests need the Win32 message helpers and the
-//! real paint/IME paths test_render already exercises).
 const std = @import("std");
 const Editor = @import("editor.zig").Editor;
 const keymap_mod = @import("input/keymap.zig");
 const wchar = @import("wchar.zig");
 const onKillFocus = main.onKillFocus;
-const app_mod_ = @import("app.zig");
 const ev = @import("input/event.zig");
 const main = @import("main.zig");
 const App = @import("app.zig").App;

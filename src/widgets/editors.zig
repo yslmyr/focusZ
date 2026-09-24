@@ -316,7 +316,9 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
         // Both fy2 and sc2.ty are ABSOLUTE client-space y.
         const fr = paneRect(a, a.layout.active_pane);
         const fy2 = @as(f32, @floatFromInt(y));
-        const content_h2 = @as(f32, @floatFromInt(a.workspace.buffer.lineCount())) * lineHeight(
+        // VISUAL rows (fixes-recheck P3: third scrollbar site still on the
+        // logical-line count)
+        const content_h2 = @as(f32, @floatFromInt(viewport.totalVisualRows(a))) * lineHeight(
             a,
         );
         if (content_h2 > fr.h and fr.h > 0) {

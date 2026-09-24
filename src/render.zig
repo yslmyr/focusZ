@@ -562,6 +562,10 @@ pub const Renderer = struct {
     }
 
     pub fn shutdown(self: *Renderer) void {
+        // the present fast-path scratch buffer is page-owned and outlived
+        // every previous exit (re-review §6, carried through two rounds)
+        if (self.present_pixels.len > 0) self.present_alloc.free(self.present_pixels);
+        self.present_pixels = &.{};
         self.releaseResources();
         self.destroyBackBuffer();
         strips.releaseAll(self);

@@ -170,9 +170,12 @@ pub const QuitDialog = GenericConfirmDialog(QuitDetails);
 pub const SaveConflictDetails = struct {
     pub const question = "File changed on disk. Overwrite?";
     pub const message = "Saving replaces the external changes with this buffer.";
+    // Cancel FIRST: focused_button_index starts at 0, so Enter must
+    // reflexively answer the SAFE option — mirroring unsaved_buttons, where
+    // the destructive tone is never the default (fixes-recheck P2 #10).
     pub const buttons = &[_]Button{
-        .{ .label = "Overwrite", .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
         .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
+        .{ .label = "Overwrite", .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
     };
 };
 pub const SaveConflictDialog = GenericConfirmDialog(SaveConflictDetails);

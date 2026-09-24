@@ -71,6 +71,12 @@ pub const Regex = struct {
         var s = from;
         while (s <= text.len) : (s += 1) {
             if (self.run(0, text, s, &budget, 0)) |e| {
+                // A FOUND match means this find() delivered a complete
+                // result: clear the flag a depth-pruned EARLIER start
+                // position may have set, or the status bar reports
+                // "budget exceeded" for perfectly good matches
+                // (fixes-recheck P2 #5: .*y on a 9000-byte line).
+                self.last_exhausted = false;
                 // M10: a match may END inside a multi-byte codepoint (the
                 // engine is byte-oriented); snap forward to the boundary so
                 // highlighted/jumped ranges are always valid UTF-8.
@@ -89,13 +95,14 @@ pub const Regex = struct {
 
     fn run(self: *Regex, pc: u32, text: []const u8, pos: usize, budget: *usize, depth: u32) ?usize {
         if (depth > max_depth) {
-        // Pathological patterns can blow the depth budget without draining
-        // the step budget — returning null silently made the search UI
-        // report "no results" with matches on screen (re-review #13, same
-        // reporting channel as the step budget: H6c no silent misses).
-        self.last_exhausted = true;
-        return null;
-    }
+            // Pathological patterns can blow the depth budget without
+            // draining the step budget — returning null silently made the
+            // search UI report "no results" with matches on screen
+            // (re-review #13, same reporting channel as the step budget:
+            // H6c no silent misses).
+            self.last_exhausted = true;
+            return null;
+        }
         var p = pc;
         var at = pos;
         while (true) {
@@ -273,6 +280,7 @@ const Parser = struct {
     fn parseClass(self: *Parser) anyerror!*Node {
         self.i += 1;
         const cl = try self.alloc.create(Class);
+        errdefer self.alloc.destroy(cl); // parse-error paths orphaned the bitmap (fixes-recheck P3)
         cl.* = .{};
         if (self.peek() == '^') {
             cl.negate = true;

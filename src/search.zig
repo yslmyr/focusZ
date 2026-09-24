@@ -533,8 +533,8 @@ pub fn onProjectPick(a: *App, dir: []const u8) void {
     // BEFORE the session restored the root, so project focus-config settings
     // (keymap/build commands) never applied to a restored/switched project
     // (architecture review 2026-09-23, P2 项目配置启动顺序). The reload
-    // replaces the keymap/build-command slices; the replaced slices' strings
-    // are known to leak once per switch (documented, low frequency).
+    // replaces the keymap/build-command slices; the reload deep-frees the
+    // replaced slices including their strings (config.loadConfig swap).
     @import("config.zig").loadConfig(a);
     refreshFileList(
         a,

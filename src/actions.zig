@@ -393,12 +393,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
         .close_other_editors_in_pane, .keep_editor => {
-            // close every other buffer shown in the panes
-            var i: usize = a.workspace.slots.items.len - 1;
-            while (i > 0) : (i -= 1) {
-                if (i != a.workspace.active) {
+            // Close every other CLEAN buffer; dirty ones stay open instead
+            // of being silently destroyed (fixes-recheck P1 #3 — the P0 fix
+            // only covered single-buffer Ctrl+W).
+            var progressed = true;
+            while (progressed) {
+                progressed = false;
+                var i: usize = a.workspace.slots.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (i == a.workspace.active) continue;
+                    if (a.workspace.slots.items[i].editor.dirty) continue;
                     a.workspace.active = i;
                     editor_manager.closeBuffer(a, hwnd);
+                    progressed = true;
+                    break;
                 }
             }
             if (a.workspace.active != 0) {
@@ -407,12 +416,27 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
         .close_all_editors => {
-            while (a.workspace.slots.items.len > 1) {
-                a.workspace.active = 1;
-                editor_manager.closeBuffer(a, hwnd);
+            // Same clean-only rule as close_other (fixes-recheck P1 #3):
+            // whatever remains after the sweep is dirty and STAYS open.
+            var progressed = true;
+            while (a.workspace.slots.items.len > 1 and progressed) {
+                progressed = false;
+                for (a.workspace.slots.items[1..], 1..) |slot, i| {
+                    if (!slot.editor.dirty) {
+                        a.workspace.active = i;
+                        editor_manager.closeBuffer(a, hwnd);
+                        progressed = true;
+                        break;
+                    }
+                }
             }
-            a.workspace.active = 0;
-            editor_manager.closeBuffer(a, hwnd); // drops to a fresh untitled buffer
+            if (a.workspace.slots.items.len == 1 and !a.workspace.slots.items[0].editor.dirty) {
+                a.workspace.active = 0;
+                editor_manager.closeBuffer(a, hwnd); // drops to a fresh untitled buffer
+            } else if (a.workspace.slots.items.len > 0) {
+                a.workspace.active = 0;
+                editor_manager.activateBuffer(a, 0);
+            }
         },
         .reopen_closed_editor => {
             if (a.workspace.closed_len == 0) return;
@@ -659,6 +683,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             ) orelse return;
             if (a.workspace.slots.items[a.workspace.active].path) |old| a.allocator.free(old);
             a.workspace.slots.items[a.workspace.active].path = picked;
+            // the recorded mtime belongs to the OLD file: keeping it made
+            // Save As over an existing file arm a bogus conflict dialog
+            // (fixes-recheck P2 #9)
+            a.workspace.slots.items[a.workspace.active].mtime = null;
             editor_manager.updateTitle(a, hwnd);
             editor_manager.saveFileNotify(
                 a,
@@ -718,6 +746,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.allocator.dupe(u8, picked)) |fresh| {
                 if (saved_path) |old_path| a.allocator.free(old_path);
                 a.workspace.slots.items[a.workspace.active].path = fresh;
+                a.workspace.slots.items[a.workspace.active].mtime = null; // new file: no stale mtime (fixes-recheck P2 #9)
             } else |_| {
                 a.workspace.slots.items[a.workspace.active].path = saved_path; // dupe failed: keep the old
             }

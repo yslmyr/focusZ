@@ -631,17 +631,6 @@ pub fn main() !void {
         initial = txt[0..norm.len];
     }
 
-    try setupFirstSlot(a, allocator, initial, first_had_crlf, loaded_mtime);
-    if (loaded_path) |lp| {
-        a.workspace.slots.items[0].path = lp;
-        a.workspace.slots.items[0].encoding = loaded_encoding;
-        highlight.active_lang = langs_data.detect(lp);
-        a.workspace.slots.items[a.workspace.active].buffer.lang = highlight.active_lang;
-    }
-    a.workspace.active = 0;
-    try a.layout.panes.append(allocator, .{ .editor_idx = 0 });
-    a.layout.active_pane = 0;
-
     defer {
         for (a.workspace.slots.items, 0..) |slot, i| {
             // split panes append the SAME *Buffer into several slots: free
@@ -677,6 +666,17 @@ pub fn main() !void {
         a.palette.renderer.shutdown();
         a.notify.renderer.shutdown();
     }
+    try setupFirstSlot(a, allocator, initial, first_had_crlf, loaded_mtime);
+    if (loaded_path) |lp| {
+        a.workspace.slots.items[0].path = lp;
+        a.workspace.slots.items[0].encoding = loaded_encoding;
+        highlight.active_lang = langs_data.detect(lp);
+        a.workspace.slots.items[a.workspace.active].buffer.lang = highlight.active_lang;
+    }
+    a.workspace.active = 0;
+    try a.layout.panes.append(allocator, .{ .editor_idx = 0 });
+    a.layout.active_pane = 0;
+
 
     // GDI+ init, then upgrade the window renderer to D2D/DWrite when available.
     // The overlay windows (palette/notify) get their own GDI+ renderers in

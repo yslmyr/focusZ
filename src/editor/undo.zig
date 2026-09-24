@@ -3,7 +3,6 @@
 //! as decl aliases by editor.zig. Cross-group calls go through
 //! self.method() and keep working regardless of home file.
 
-const std = @import("std");
 const ed = @import("../editor.zig");
 const Editor = ed.Editor;
 const Edit = ed.Edit;
@@ -19,6 +18,14 @@ const max_undo_entries = Editor.max_undo_entries;
 
     pub fn endUndoGroup(self: *Editor) void {
         self.undo_group = 0;
+    }
+
+    /// Reserve capacity for exactly one more undo record BEFORE a mutation:
+    /// with the slot reserved, the post-mutation push cannot OOM, so the
+    /// record and the mutation are effectively atomic (fixes-recheck P2 #7:
+    /// the two orders each had a half-applied window).
+    pub fn reserveUndo(self: *Editor) !void {
+        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + 1);
     }
 
     pub fn pushUndo(self: *Editor, edit_in: Edit) !void {

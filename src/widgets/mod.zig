@@ -27,7 +27,11 @@ pub const ActiveWidget = enum { editors, overlay, dialog, build_panel };
 /// editors and build_panel to the same handler - the panel is a view of the
 /// editors, not a separate focus owner).
 pub fn activeWidget(a: *const App) ActiveWidget {
-    if (a.confirm.isActive() or a.quit_confirm.isActive()) return .dialog;
+    // save_conflict MUST own the keyboard/mouse like its siblings: without
+    // this check the conflict dialog painted on screen while every event
+    // kept flowing into the editors — unanswerable, and typing continued
+    // "under" the modal (fixes-recheck P1 #1).
+    if (a.save_conflict.isActive() or a.confirm.isActive() or a.quit_confirm.isActive()) return .dialog;
     if (a.overlay.kind != .none) return .overlay;
     return .editors;
 }

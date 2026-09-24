@@ -75,6 +75,7 @@ pub fn splitPane(a: *App, rows: bool) void {
         if (path_dupe) |pd| alloc.free(pd);
         return;
     };
+    a.workspace.slots.items[new_idx].encoding = a.workspace.slots.items[old_idx].encoding; // duplicate shares the encoding (fixes-recheck P3)
     a.layout.panes.append(alloc, .{ .editor_idx = new_idx }) catch {
         // pane append failed: roll the slot back (the shared Buffer is not
         // destroyed — the original slot still references it). The duplicate
@@ -791,36 +792,40 @@ pub fn promptSaveAs(a: *App) ?[]u8 {
 const SaveConflict = enum { check, overwrite };
 
 pub fn saveFile(a: *App) !void {
-    return saveFileImpl(a, .check);
+    return saveFileImpl(a, a.workspace.active, .check);
 }
 
-/// The save-conflict dialog's Overwrite answer.
+/// The save-conflict dialog's Overwrite answer: targets the RECORDED
+/// conflict slot (a.save_conflict_slot), which the quit save-all loop may
+/// have left in the background (fixes-recheck P2 #4).
 pub fn saveFileOverwrite(a: *App) void {
-    saveFileImpl(a, .overwrite) catch |e| notifySaveFailure(a, e);
+    saveFileImpl(a, a.save_conflict_slot, .overwrite) catch |e| notifySaveFailure(a, e);
 }
 
-fn saveFileImpl(a: *App, mode: SaveConflict) !void {
+fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
+    const slot = &a.workspace.slots.items[idx];
     // Unnamed buffer: prompt for a path instead of silently doing nothing
     // (the old `orelse return` made users believe the file was saved).
-    if (a.workspace.slots.items[a.workspace.active].path == null) {
+    if (slot.path == null) {
         const picked = promptSaveAs(
             a,
         ) orelse return;
-        a.workspace.slots.items[a.workspace.active].path = picked;
-        updateTitle(a, a.window.hwnd);
+        slot.path = picked;
+        if (idx == a.workspace.active) updateTitle(a, a.window.hwnd);
     }
-    const path = a.workspace.slots.items[a.workspace.active].path.?;
+    const path = slot.path.?;
     var wbuf: [1024:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(wbuf[0..], path);
     // External-change guard (rectification re-review #11): a save REPLACES
     // the whole file — without this check Ctrl+S silently destroyed external
     // edits and the mtime refresh then hid the warning. Withheld saves arm
-    // the save_conflict dialog; the answer re-enters via saveFileOverwrite.
+    // the save_conflict dialog and RECORD the slot; the answer re-enters via
+    // saveFileOverwrite targeting that slot.
     if (mode == .check) {
-        const slot = &a.workspace.slots.items[a.workspace.active];
         const now = fileMtime(@ptrCast(&wbuf));
         if (now != null and slot.mtime != null and now.? != slot.mtime.?) {
             a.save_conflict.show();
+            a.save_conflict_slot = idx;
             a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
             @import("overlay.zig").closeOverlay(a);
             a.window.last_input_tick = platform.nowTicks();
@@ -828,17 +833,13 @@ fn saveFileImpl(a: *App, mode: SaveConflict) !void {
             return;
         }
     }
-    const crlf = a.workspace.slots.items.len > a.workspace.active and a.workspace.slots.items[a.workspace.active].had_crlf;
-    try file_io.saveBuffer(a.workspace.buffer, @ptrCast(&wbuf), crlf);
-    a.workspace.editor.dirty = false;
-    a.workspace.slots.items[a.workspace.active].mtime = fileMtime(@ptrCast(&wbuf));
+    try file_io.saveBuffer(slot.buffer, @ptrCast(&wbuf), slot.had_crlf);
+    slot.editor.dirty = false;
+    slot.mtime = fileMtime(@ptrCast(&wbuf));
     // Encoding awareness (re-review #12): a save is always UTF-8 — when the
     // file was NOT loaded as UTF-8 this is a conversion, and it must not be
     // silent.
-    const enc = if (a.workspace.slots.items.len > a.workspace.active)
-        a.workspace.slots.items[a.workspace.active].encoding
-    else
-        file_io.Encoding.utf8;
+    const enc = slot.encoding;
     var msg: [160]u8 = undefined;
     const note = if (enc != .utf8)
         std.fmt.bufPrint(&msg, "Saved {s} as UTF-8 (source: {s})", .{ std.fs.path.basename(path), @tagName(enc) }) catch "Saved as UTF-8"
