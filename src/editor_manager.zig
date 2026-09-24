@@ -551,10 +551,10 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
         if (line + 1 < total_lines) out.append(alloc, '\n') catch return;
     }
     // Whole-buffer replacement that is NOT an edit: drop stale undo
-    // history (same replay-corruption family as reload_from_disk,
-    // fixes-recheck r2 P3).
-    a.workspace.editor.clearUndoRedo();
+    // history AFTER a successful replace (fixes-recheck r3 P3 #9 — same
+    // burn-history-on-OOM ordering bug as reload).
     a.workspace.buffer.replaceAll(out.items) catch {};
+    a.workspace.editor.clearUndoRedo();
     a.workspace.editor.dirty = true;
 }
 

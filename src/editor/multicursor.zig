@@ -120,7 +120,7 @@ const DeleteDir = Editor.DeleteDir;
                 pos = s;
             }
             // Atomic record+mutation per cursor (fixes-recheck P2 #7).
-            try self.reserveUndo(); // before dupe: a failed reserve cannot leak the copy
+            try self.reserveUndo(1); // before dupe: a failed reserve cannot leak the copy
             const record_text = try self.allocator.dupe(u8, text);
             self.buffer.insert(pos, text) catch |e| {
                 self.allocator.free(record_text); // insert OOM used to leak the record copy (fixes-recheck §五 P3)
@@ -428,19 +428,19 @@ const DeleteDir = Editor.DeleteDir;
         for (idx[0..n]) |i| {
             if (max_col > cols[i]) idx_count += 1;
         }
-        try self.reserveUndo(); // one slot per padding cursor, reserved up front
+        try self.reserveUndo(idx_count); // exactly one push per padding cursor (fixes-recheck r3 P3 #4)
         for (idx[0..n]) |i| {
             const pad = max_col - cols[i];
             if (pad == 0) continue;
             const spaces = try self.allocator.alloc(u8, pad);
             defer self.allocator.free(spaces);
             @memset(spaces, ' ');
-            try self.buffer.insert(all[i].cursor, spaces);
+            // dupe BEFORE the mutation (fixes-recheck r3 P2 #2: the old
+            // order left an applied-but-unrecorded insert on dupe OOM)
             const record_text = try self.allocator.dupe(u8, spaces);
-            self.pushUndo(.{ .kind = .insert, .pos = all[i].cursor, .text = record_text }) catch {
-                self.allocator.free(record_text);
-                unreachable; // capacity reserved above (one slot per cursor)
-            };
+            errdefer self.allocator.free(record_text);
+            try self.buffer.insert(all[i].cursor, spaces);
+            self.pushUndo(.{ .kind = .insert, .pos = all[i].cursor, .text = record_text }) catch unreachable; // capacity reserved above
         }
         self.clearRedo();
         self.dirty = true;

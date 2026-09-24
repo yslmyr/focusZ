@@ -137,8 +137,18 @@ pub const Editor = struct {
     undo_group: u32 = 0,
     next_group: u32 = 1,
 
+    /// The buffer's edit_serial as of our last recorded/observed interaction.
+    /// Split panes share ONE buffer across several Editors, each with its own
+    /// undo ledger: when a sibling editor (or reload/convert, which replace
+    /// the buffer wholesale) mutates the shared buffer, every recorded
+    /// offset in OUR ledger goes stale. undo/redo/pushUndo compare this
+    /// against buffer.edit_serial and drop the stale ledger on drift
+    /// (fixes-recheck r3 P1: cross-pane Ctrl+Z replayed stale offsets and
+    /// silently corrupted the shared text).
+    last_seen_serial: u64 = 0,
+
     pub fn init(allocator: Allocator, buffer: *Buffer) Editor {
-        return .{ .allocator = allocator, .buffer = buffer };
+        return .{ .allocator = allocator, .buffer = buffer, .last_seen_serial = buffer.edit_serial };
     }
 
     pub fn deinit(self: *Editor) void {

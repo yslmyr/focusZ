@@ -18,7 +18,7 @@ const DeleteDir = Editor.DeleteDir;
         // before anything changed, or cannot fail afterwards.
         const record_text = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(record_text);
-        try self.reserveUndo();
+        try self.reserveUndo(1);
         // clearRedo only AFTER the mutation succeeds: clearing it first
         // meant an insert-OOM threw away the user's redo history for
         // nothing (fixes-recheck §五 P3 redo-loss).
@@ -59,7 +59,7 @@ const DeleteDir = Editor.DeleteDir;
 
     pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
         if (start >= end) return;
-        try self.reserveUndo(); // first: a failed reserve cannot leak the copy below (fixes-recheck §五 P3)
+        try self.reserveUndo(1); // first: a failed reserve cannot leak the copy below (fixes-recheck §五 P3)
         const alloc_len = end - start;
         const text = try self.allocator.alloc(u8, alloc_len);
         const copied = self.buffer.copyRange(start, end, text);

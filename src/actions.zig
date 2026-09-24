@@ -401,16 +401,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // buffer that was supposed to be closed (fixes-recheck 新P2-2:
             // [A,B,C] active=A closed A and kept B).
             const keep_buf = a.workspace.slots.items[a.workspace.active].buffer;
-            var closed_any = false;
+            var skipped_dirty = false;
             var progressed = true;
             while (progressed) {
                 progressed = false;
                 for (a.workspace.slots.items, 0..) |slot, i| {
                     if (slot.buffer == keep_buf) continue;
-                    if (slot.editor.dirty) continue;
+                    if (slot.editor.dirty) {
+                        // Report the REAL reason a slot survived (fixes-recheck
+                        // r3 P3 #6: a split sibling of the kept buffer made the
+                        // old !closed_any condition fire a false warning).
+                        skipped_dirty = true;
+                        continue;
+                    }
                     a.workspace.active = i;
                     editor_manager.closeBuffer(a, hwnd);
-                    closed_any = true;
                     progressed = true;
                     break;
                 }
@@ -430,10 +435,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a.workspace.active = 0;
                 editor_manager.activateBuffer(a, 0);
             }
-            // Symmetric with close_all (fixes-recheck r2 P3): tell the user
-            // when the sweep closed nothing because every other buffer is
-            // dirty — otherwise the command reads as a no-op failure.
-            if (!closed_any and a.workspace.slots.items.len > 1) {
+            // Condition = "skipped a dirty slot" (fixes-recheck r3 P3 #6):
+            // !closed_any fired a FALSE warning when the only "other" slot
+            // was a split sibling of the kept buffer (nothing closed,
+            // nothing dirty either).
+            if (skipped_dirty) {
                 a.notify.push("close others: buffers with unsaved changes were kept open");
             }
         },
@@ -690,10 +696,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             defer a.allocator.free(content);
             const norm = editor_manager.stripCrlf(content);
             // Whole-buffer replacement that is NOT an edit: drop the undo
-            // history first, or Ctrl+Z replays stale offsets over the fresh
-            // content and silently corrupts it (fixes-recheck r2 P3).
-            a.workspace.editor.clearUndoRedo();
+            // history AFTER a successful replace — clearing first burned the
+            // history even when replaceAll OOM'd and changed nothing
+            // (fixes-recheck r3 P3 #9). replaceAll is atomic: on failure the
+            // buffer is untouched and the ledger stays valid.
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
+            a.workspace.editor.clearUndoRedo();
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
             a.workspace.slots.items[a.workspace.active].encoding = enc; // keep the conversion notice honest after reload (fixes-recheck P3)
             // Refresh the recorded mtime: without this the next Ctrl+S saw
@@ -761,8 +769,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // Same path = plain save: without this guard the flow fell
             // through to deleteFile and destroyed the file it had just
             // saved — silently, because the clean slot kept dirty=false
-            // (fixes-recheck r2 新发现 P3).
-            if (std.mem.eql(u8, picked, path)) {
+            // (fixes-recheck r2 新发现 P3). Windows filesystems are
+            // case-insensitive: "README.txt" vs "readme.txt" is the SAME
+            // file, so the comparison ignores case (fixes-recheck r3 P3 #5).
+            if (std.ascii.eqlIgnoreCase(picked, path)) {
                 editor_manager.saveFileNotify(a);
                 return;
             }

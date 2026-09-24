@@ -1,5 +1,56 @@
 # focusZ (Zig + GDI+)
 
+## 第四轮整改：acceptance-r3 报告全项落地（2026-09-24）
+
+按 `docs/reviews/2026-09-24-fixes-acceptance-r3.md`（对 eb92029+b19b5da
+的复核：P1×1 + P2×2 + P3×7，全部主审亲验）整改，一笔提交。构建戳保持
+d2-scc-dag。
+
+**P1×1 共享 buffer 的 undo 分账（历轮全部漏掉）**：splitPane 的分屏
+副本与原编辑器共享同一 *Buffer，而 undo 账本是 Editor 字段——跨窗格
+Ctrl+Z 按过期 offset 回放、静默篡改共享文本，Ctrl+S 即落盘持久化。
+落地报告推荐的 **Buffer.edit_serial 漂移守卫**：Editor 记录
+last_seen_serial（pushUndo 尾部/undo·redo 尾部/clearUndoRedo/init 四
+处刷新）；undo/redo 入口发现漂移即 clearUndoRedo 丢弃陈旧账本；
+pushUndo 尾部重同步使自身变异不误触发。一处守卫同时封死三条路径：
+跨窗格编辑、reload 只清活动侧、convertIndentation 只清活动侧——
+**反向审计枚举单位随之升级为 buffer × 持有它的全部编辑器**。
+
+**P2×2**：
+- alignCursors：record dupe 提前到 buffer.insert 之前（r2 修复在
+  OOM 路径留有「已应用未记录」活口）；reserveUndo 加 count 参数，
+  按 idx_count 预留 N 槽（旧 `reserve()` 只预留 1 槽却 push 最多
+  N-1 次，第 2 条起 OOM 命中 unreachable；idx_count 化石转正）；
+- clearUndoRedo 只清活动编辑器——由 P1 守卫一并覆盖，无需逐槽遍历。
+
+**P3×7**：
+- move 同路径守卫改大小写无关（std.ascii.eqlIgnoreCase——NTFS 下
+  "README.txt" vs "readme.txt" 是同一文件，旧守卫可绕过后删除唯一
+  副本）；
+- clearUndoRedo 补 clearExtraCursors（陈旧 offset 游标与陈旧账本
+  同生命周期）；
+- reload/convertIndentation 的 clearUndoRedo 后移到 replaceAll 成功
+  之后（原先清后换在 OOM 时白焚历史——replaceAll 本身是原子替换，
+  失败时缓冲原样，账本仍有效）；
+- overlay.replaceAll 批内 OOM 补通知「partially completed」+ 批后
+  clearExtraCursors（count>0 门控）；
+- overlay.replaceAll 函数头文档对齐实现（整批一组，非「每替换一步」
+ ——旧文档是化石）；
+- close_other 提示条件改「跳过了脏槽」（原 !closed_any 在分屏兄弟
+ 场景误报）；
+- notify doc 笔误（\`text\`\`text\`)已在上轮修正（r3 观察滞后）。
+
+**反向审计（矩阵枚举）**：buffer.insert/deleteRange/replaceAll 全部
+调用点反向枚举——actions reload ✓（清栈+后移）、editor_manager
+convertIndentation ✓（清栈+后移）、editor 五组内部 ✓（reserveUndo
+原子化+last_seen 刷新）、undo.zig 回放 ✓（合法——undo/redo 本身就
+是账本消费）、overlay/palette/paint ✓（只读或经 editor 方法）——
+单编辑器视角无遗漏；跨编辑器维度由 serial 守卫结构性收口。
+
+**验证**：zig build test 85/85；zig build test-render 124/124；zig
+build exe 通过；check_claims 39/39；check_layers PASS；根目录 exe
+已同步。
+
 ## 第三轮整改：acceptance-r2 报告全项落地（2026-09-24）
 
 按 `docs/reviews/2026-09-24-fixes-acceptance-r2.md`（对 ea8853b+b19b5da

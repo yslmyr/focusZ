@@ -24,8 +24,8 @@ const max_undo_entries = Editor.max_undo_entries;
     /// with the slot reserved, the post-mutation push cannot OOM, so the
     /// record and the mutation are effectively atomic (fixes-recheck P2 #7:
     /// the two orders each had a half-applied window).
-    pub fn reserveUndo(self: *Editor) !void {
-        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + 1);
+    pub fn reserveUndo(self: *Editor, count: usize) !void {
+        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + count);
     }
 
     pub fn pushUndo(self: *Editor, edit_in: Edit) !void {
@@ -57,6 +57,10 @@ const max_undo_entries = Editor.max_undo_entries;
         self.undo_stack.clearRetainingCapacity();
         self.clearRedo();
         self.undo_group = 0;
+        // Extra cursors hold absolute offsets that are just as stale as the
+        // dropped ledger (fixes-recheck r3 P3 #7).
+        self.clearExtraCursors();
+        self.last_seen_serial = self.buffer.edit_serial; // resync: the fresh state is the observed state
     }
 
     pub fn clearRedo(self: *Editor) void {

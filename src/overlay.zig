@@ -325,8 +325,10 @@ pub fn replaceNext(a: *App) void {
 }
 
 /// Replace every occurrence in the buffer. Matches are collected first and
-/// applied bottom-up so earlier offsets stay valid; each replacement is its
-/// own undo step (undo steps through them one by one).
+/// applied bottom-up so earlier offsets stay valid; the whole batch shares
+/// ONE undo group (a single Ctrl+Z reverts the replace-all -- the function
+/// doc used to claim per-step undo, the opposite of the implementation;
+/// fixes-recheck r3 P3 #8).
 pub fn replaceAll(a: *App) void {
     if (a.overlay.find_len == 0) return;
     const needle = a.overlay.find_text[0..a.overlay.find_len];
@@ -355,13 +357,26 @@ pub fn replaceAll(a: *App) void {
     // replace-all (focus groups multi-edits the same way).
     a.workspace.editor.beginUndoGroup();
     var i = count;
+    var applied: usize = 0;
     while (i > 0) {
         i -= 1;
         a.workspace.editor.cursor = starts[i];
         a.workspace.editor.anchor = starts[i] + needle.len;
         a.workspace.editor.insertText(a.overlay.replace_text[0..a.overlay.replace_len]) catch break;
+        applied += 1;
     }
     a.workspace.editor.endUndoGroup();
+    if (count > 0) {
+        // Whole-buffer content change: extra cursors hold stale absolute
+        // offsets (fixes-recheck r3 P3 #7 同族). Skipped when nothing was
+        // replaced -- content unchanged, cursors still valid.
+        a.workspace.editor.clearExtraCursors();
+    }
+    if (applied < count) {
+        // OOM mid-batch: the completed prefix stays (one undo group), but
+        // silence would read as a full replace (fixes-recheck r3 P3 #10).
+        a.notify.push("replace all: partially completed");
+    }
     if (count > 0) {
         a.workspace.editor.cursor = 0;
         a.workspace.editor.anchor = 0;

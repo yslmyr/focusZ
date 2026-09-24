@@ -71,7 +71,7 @@ const indent_unit = Editor.indent_unit;
     pub fn insertAt(self: *Editor, pos: usize, text: []const u8) !void {
         const record_text = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(record_text);
-        try self.reserveUndo();
+        try self.reserveUndo(1);
         try self.buffer.insert(pos, text);
         self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
         self.clearRedo();
