@@ -1,5 +1,50 @@
 # focusZ (Zig + GDI+)
 
+## 第六轮整改：acceptance-r5 报告全项落地（2026-09-24）
+
+按 `docs/reviews/2026-09-24-fixes-acceptance-r5.md`（对 fde3c31 的复核：
+**整改不通过**——守卫写入但两头失效：P0 删除假阳性 + P1 洗白；P1×4 +
+P2×8 + P3×11）整改，一笔提交（0daab4f）。构建戳保持 d2-scc-dag。
+
+**P0 删除假阳性**：deleteRangeRecorded 是全库唯一「先记账后变异」的
+pushUndo 调用点——pushUndo 尾部重同步记下删除**前**的 serial，每次
+退格/删除/剪切后第一次 Ctrl+Z 焚毁全部 undo 历史且不回滚。一行修
+（deleteRange 后补重同步）+ 删除→undo 行为测试（r5 主审 repro 原文），
+注入缺陷实红。
+
+**P1-2 洗白**：pushUndo 尾部重同步无条件——兄弟变异后本侧再敲一键，
+漂移被覆盖，Ctrl+Z 按陈旧 offset 回放（r3 P1 原始损坏路径换形态存活）。
+**守卫重设计**：漂移检查下沉到五个编辑原语入口（insertText/
+deleteRangeRecorded/insertAt/insertTextMulti/alignCursors，变异之前），
+外来漂移在下次自身编辑前焚陈账本、新账干净开始；pushUndo 保持只写
+不读。交错序列测试含**第二次 undo 断言**（陈旧记录不得回放——正是
+r4 遗漏的断言），注入缺陷实红。
+
+**P1-3 驱逐全清回归**：r4 重写使 standalone 第 4097 次击键整栈清空。
+改回前缀滚动窗口（O(n) 单次搬移）：standalone 逐最旧、刚 push 的记录
+存活尾部；打开组豁免保留（尾部 run 不动）。4097 击键与关闭大组后
+击键两场景测试钉住 len==cap 与整组回退。
+
+**P1-4/5 截断补漏**：toggle_block_comment 选区 >32000 改拒绝+notify
+（原截断拷贝接 deleteSelection 整删=数据丢失级，[N]T 清点漏项）；
+64 光标通知从 align_cursos 动作下沉到 insertTextMulti/alignCursors
+原语（cursor_overflow 标志）——打字/退格/移动主场景全覆盖。
+
+**P2×8**：buffer.replaceAll 自增后移（OOM 不毒化 serial）；replaceNext
+前清游标；回放 per-step 重同步+组容量预留移到 pop 前+applyRedoOne 对称
+mirror；replaceAll 零命中早退（保游标与历史——r4 修复删掉 count 门控
+造成回归）；守卫命中置 history_dropped 标志经动作层 notify。
+
+**P3**：1024 off-by-one 改 match_overflow 标志；字段文档对齐（pushUndo
+只写不读）；**测试门效修复**——2780 删手动 clearUndoRedo（守卫自己
+干活）、2808 改断言 len==4500+整组回退（旧断言在未修代码上同样通过）。
+
+**新行为测试全部进 zig build test**（r5 §七-8 流程要求）：91/91
+（+6），两处注入缺陷（P0 resync 行、P1-2 入口检查）分别实红验证。
+
+**验证**：zig build test 91/91；test-render 133/133；exe 通过；
+check_claims 39/39；check_layers PASS；根目录 exe 已同步。
+
 ## 第五轮整改：acceptance-r4 报告全项落地（2026-09-24）
 
 按 `docs/reviews/2026-09-24-fixes-acceptance-r4.md`（对 4f5ee55 的复核：
