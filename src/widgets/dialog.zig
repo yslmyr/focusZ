@@ -5,8 +5,9 @@
 //!
 //! focus's contract is kept: Enter activates the FOCUSED button (index 0), Tab
 //! / Shift-Tab move the focus, and a button's key codes answer directly. The
-//! close-unsaved-changes confirm lists Cancel FIRST, so Enter still takes the
-//! safe choice, and the Ctrl+W echo (a control character) never answers.
+//! close-unsaved-changes confirm lists Save FIRST (saving is the safe choice
+//! when closing), so Enter takes the non-destructive option, and the Ctrl+W
+//! echo (a control character) never answers.
 const std = @import("std");
 const input = @import("../input/input.zig");
 const app_mod = @import("../app.zig");

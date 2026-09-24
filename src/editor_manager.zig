@@ -799,7 +799,19 @@ pub fn saveFile(a: *App) !void {
 /// conflict slot (a.save_conflict_slot), which the quit save-all loop may
 /// have left in the background (fixes-recheck P2 #4).
 pub fn saveFileOverwrite(a: *App) void {
-    saveFileImpl(a, a.save_conflict_slot, .overwrite) catch |e| notifySaveFailure(a, e);
+    saveFileImpl(a, a.save_conflict_slot, .overwrite) catch |e| {
+        // report the CONFLICT slot's file: the quit save-all loop may have
+        // left a different slot active, and notifySaveFailure reads the
+        // active path — the background overwrite failure used to name the
+        // wrong file (fixes-recheck 验收 §五 P3).
+        const path = a.workspace.slots.items[a.save_conflict_slot].path;
+        var msg: [160]u8 = undefined;
+        const note = std.fmt.bufPrint(&msg, "Save failed ({s}): {s}", .{
+            @errorName(e),
+            if (path) |pp| std.fs.path.basename(pp) else "untitled",
+        }) catch "Save failed";
+        a.notify.push(note);
+    };
 }
 
 fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {

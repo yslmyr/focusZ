@@ -2738,6 +2738,76 @@ test "wrap table key changes with the font metric" {
     try std.testing.expect(k1 != k2);
 }
 
+test "save conflict arms on the edited slot and Overwrite lands there" {
+    // fixes-recheck 验收 §六-2: the answer chain had zero coverage — the
+    // overwrite used to target the ACTIVE slot instead of the recorded one.
+    const em = @import("editor_manager.zig");
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        for (a.workspace.slots.items) |slot| {
+            slot.editor.deinit();
+            alloc.destroy(slot.editor);
+            slot.buffer.deinit();
+            alloc.destroy(slot.buffer);
+            if (slot.path) |pp| alloc.free(pp);
+        }
+        a.workspace.slots.deinit(alloc);
+    }
+    // slot 0: a.txt (will stay background); slot 1: b.txt (the conflicted one)
+    var paths: [2][]u8 = undefined;
+    const contents: [2][]const u8 = .{ "aaa\n", "external\n" };
+    for (0..2) |i| {
+        paths[i] = try std.fmt.allocPrint(alloc, "._sconf_{d}.txt", .{i});
+        var wbuf: [64:0]u16 = @splat(0);
+        _ = try wchar.toUtf16Z(wbuf[0..], paths[i]);
+        if (!platform.writeFile(@ptrCast(&wbuf), contents[i])) return error.WriteFailed;
+    }
+    defer for (paths) |pp| {
+        var wbuf: [64:0]u16 = @splat(0);
+        _ = wchar.toUtf16Z(wbuf[0..], pp) catch continue;
+        _ = platform.deleteFile(@ptrCast(&wbuf));
+    };
+    for (0..2) |i| {
+        const b = try alloc.create(Buffer);
+        b.* = try Buffer.init(alloc, contents[i]);
+        const e = try alloc.create(Editor);
+        e.* = Editor.init(alloc, b);
+        try a.workspace.slots.append(alloc, .{ .buffer = b, .editor = e, .path = paths[i] });
+    }
+    a.workspace.active = 0;
+    a.workspace.buffer = a.workspace.slots.items[0].buffer;
+    a.workspace.editor = a.workspace.slots.items[0].editor;
+
+    // mark slot 1 dirty, give it a STALE mtime so saveFile arms the conflict
+    a.workspace.slots.items[1].editor.dirty = true;
+    a.workspace.slots.items[1].mtime = 12345;
+
+    // quit save-all equivalent: activate slot 1, save (arms conflict on 1),
+    // then restore active to slot 0 — the exact sequence that used to
+    // misroute the Overwrite answer
+    em.activateBuffer(a, 1);
+    em.saveFileNotify(a);
+    try std.testing.expect(a.save_conflict.isActive());
+    try std.testing.expectEqual(@as(usize, 1), a.save_conflict_slot);
+    em.activateBuffer(a, 0);
+
+    // Overwrite lands on slot 1: file gets the buffer text, slot not dirty
+    em.saveFileOverwrite(a);
+    var wp1: [64:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(wp1[0..], paths[1]);
+    const saved = try file_io.loadFile(alloc, @ptrCast(&wp1));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("external\n", saved);
+    var wp0: [64:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(wp0[0..], paths[0]);
+    const untouched = try file_io.loadFile(alloc, @ptrCast(&wp0));
+    defer alloc.free(untouched);
+    try std.testing.expectEqualStrings("aaa\n", untouched);
+}
+
 test "armed save_conflict owns the keyboard like its siblings" {
     // fixes-recheck P1 #1: the conflict dialog painted but activeWidget
     // kept handing events to the editors — unanswerable modal. The gate

@@ -42,8 +42,9 @@ $paint = ReadText (Join-Path $SrcDir 'paint.zig')
 $f8 = CountMatches $paint 'F8 hide'
 Check 'A1a src has no (F8 hide) wording' ($f8 -eq 0) ('paint.zig (F8 hide) count=' + $f8)
 $chromeSrc = ReadText (Join-Path $SrcDir 'paint\chrome.zig')
-$ctrlb = (CountMatches $paint 'Ctrl\+B hide') + (CountMatches $chromeSrc 'Ctrl\+B hide')
-Check 'A1b paint carries both Ctrl+B labels' ($ctrlb -eq 2) ('paint+chrome Ctrl+B hide count=' + $ctrlb + ' (running + complete title)')
+$ctrlbRoot = CountMatches $paint 'Ctrl\+B hide'
+$ctrlb = CountMatches $chromeSrc 'Ctrl\+B hide'
+Check 'A1b chrome carries both Ctrl+B labels' (($ctrlb -eq 2) -and ($ctrlbRoot -eq 0)) ('chrome Ctrl+B hide count=' + $ctrlb + ', root strays=' + $ctrlbRoot + ' (running + complete title)')
 $f4hint = CountMatches $chromeSrc 'F4 next / Shift-F4 prev / Ctrl\+B hide'
 Check 'A1c complete title keeps the reachable F4/Shift-F4 hint' ($f4hint -eq 1) ('complete-title hint count=' + $f4hint)
 

@@ -396,28 +396,45 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // Close every other CLEAN buffer; dirty ones stay open instead
             // of being silently destroyed (fixes-recheck P1 #3 — the P0 fix
             // only covered single-buffer Ctrl+W).
+            // The KEPT buffer is anchored by POINTER, not index: closeBuffer
+            // shifts indices, and the old active INDEX can drift onto a
+            // buffer that was supposed to be closed (fixes-recheck 新P2-2:
+            // [A,B,C] active=A closed A and kept B).
+            const keep_buf = a.workspace.slots.items[a.workspace.active].buffer;
             var progressed = true;
             while (progressed) {
                 progressed = false;
-                var i: usize = a.workspace.slots.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (i == a.workspace.active) continue;
-                    if (a.workspace.slots.items[i].editor.dirty) continue;
+                for (a.workspace.slots.items, 0..) |slot, i| {
+                    if (slot.buffer == keep_buf) continue;
+                    if (slot.editor.dirty) continue;
                     a.workspace.active = i;
                     editor_manager.closeBuffer(a, hwnd);
                     progressed = true;
                     break;
                 }
             }
-            if (a.workspace.active != 0) {
+            // re-locate the kept buffer by identity; fall back to 0 if the
+            // sweep could not keep it (it was dirty — still open somewhere)
+            var kept = false;
+            for (a.workspace.slots.items, 0..) |slot, i| {
+                if (slot.buffer == keep_buf) {
+                    a.workspace.active = i;
+                    editor_manager.activateBuffer(a, i);
+                    kept = true;
+                    break;
+                }
+            }
+            if (!kept and a.workspace.slots.items.len > 0) {
                 a.workspace.active = 0;
                 editor_manager.activateBuffer(a, 0);
             }
         },
         .close_all_editors => {
-            // Same clean-only rule as close_other (fixes-recheck P1 #3):
-            // whatever remains after the sweep is dirty and STAYS open.
+            // Clean-only sweep (fixes-recheck P1 #3): every buffer whose
+            // editor is clean closes; the sweep stops when only dirty ones
+            // remain — they STAY open (data-loss guard), and the user is
+            // told why the command apparently did nothing.
+            var closed_any = false;
             var progressed = true;
             while (a.workspace.slots.items.len > 1 and progressed) {
                 progressed = false;
@@ -425,6 +442,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                     if (!slot.editor.dirty) {
                         a.workspace.active = i;
                         editor_manager.closeBuffer(a, hwnd);
+                        closed_any = true;
                         progressed = true;
                         break;
                     }
@@ -433,9 +451,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.workspace.slots.items.len == 1 and !a.workspace.slots.items[0].editor.dirty) {
                 a.workspace.active = 0;
                 editor_manager.closeBuffer(a, hwnd); // drops to a fresh untitled buffer
-            } else if (a.workspace.slots.items.len > 0) {
-                a.workspace.active = 0;
-                editor_manager.activateBuffer(a, 0);
+            } else {
+                if (!closed_any) a.notify.push("close all: buffers with unsaved changes were kept open");
+                if (a.workspace.slots.items.len > 0) {
+                    a.workspace.active = 0;
+                    editor_manager.activateBuffer(a, 0);
+                }
             }
         },
         .reopen_closed_editor => {
@@ -656,11 +677,13 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
             var wbuf: [1024:0]u16 = @splat(0);
             _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
-            const content = file_io.loadFile(a.allocator, @ptrCast(&wbuf)) catch return;
+            var enc: file_io.Encoding = .utf8;
+            const content = file_io.loadFileEnc(a.allocator, @ptrCast(&wbuf), &enc) catch return;
             defer a.allocator.free(content);
             const norm = editor_manager.stripCrlf(content);
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
+            a.workspace.slots.items[a.workspace.active].encoding = enc; // keep the conversion notice honest after reload (fixes-recheck P3)
             // Refresh the recorded mtime: without this the next Ctrl+S saw
             // a stale recorded time and armed a bogus save-conflict dialog
             // for the file we JUST reloaded (re-review #11).
@@ -728,7 +751,15 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
             const saved_active = a.workspace.active;
             const saved_path = a.workspace.slots.items[a.workspace.active].path;
+            const saved_mtime = a.workspace.slots.items[a.workspace.active].mtime;
             a.workspace.slots.items[a.workspace.active].path = picked;
+            // The recorded mtime belongs to the OLD file: moving it here (at
+            // the swap, BEFORE saveFile) is what kills the false conflict
+            // dialog. The previous round put this AFTER saveFile, where (a)
+            // the save still compared against the stale baseline and (b) it
+            // clobbered the fresh baseline saveFile had just recorded
+            // (fixes-acceptance 退回#1).
+            a.workspace.slots.items[a.workspace.active].mtime = null;
             editor_manager.saveFile(
                 a,
             ) catch |e| {
@@ -737,18 +768,20 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                     e,
                 );
                 a.workspace.slots.items[a.workspace.active].path = saved_path;
+                a.workspace.slots.items[a.workspace.active].mtime = saved_mtime;
                 _ = saved_active;
                 return;
             };
             _ = platform.deleteFile(@ptrCast(&wbuf));
             // swap ownership: free the OLD path instead of orphaning it
-            // (re-review §六 move_current_file)
+            // (re-review §六 move_current_file). mtime stays as saveFile
+            // recorded it — the FRESH baseline of the new file.
             if (a.allocator.dupe(u8, picked)) |fresh| {
                 if (saved_path) |old_path| a.allocator.free(old_path);
                 a.workspace.slots.items[a.workspace.active].path = fresh;
-                a.workspace.slots.items[a.workspace.active].mtime = null; // new file: no stale mtime (fixes-recheck P2 #9)
             } else |_| {
-                a.workspace.slots.items[a.workspace.active].path = saved_path; // dupe failed: keep the old
+                a.workspace.slots.items[a.workspace.active].path = saved_path;
+                a.workspace.slots.items[a.workspace.active].mtime = saved_mtime; // dupe failed: keep the old
             }
             editor_manager.updateTitle(a, hwnd);
         },

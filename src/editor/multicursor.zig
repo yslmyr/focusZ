@@ -122,7 +122,10 @@ const DeleteDir = Editor.DeleteDir;
             // Atomic record+mutation per cursor (fixes-recheck P2 #7).
             const record_text = try self.allocator.dupe(u8, text);
             try self.reserveUndo();
-            try self.buffer.insert(pos, text);
+            self.buffer.insert(pos, text) catch |e| {
+                self.allocator.free(record_text); // insert OOM used to leak the record copy (fixes-recheck §五 P3)
+                return e;
+            };
             self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
             self.clearRedo();
             new_pos[i] = pos + text.len;

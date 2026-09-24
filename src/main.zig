@@ -30,7 +30,6 @@ const config = @import("config.zig");
 
 const actions = @import("actions.zig");
 const widgets = @import("widgets/mod.zig");
-const keymap_mod = @import("input/keymap.zig");
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.

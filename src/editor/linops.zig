@@ -65,9 +65,15 @@ const indent_unit = Editor.indent_unit;
     }
 
     /// Insert text at an arbitrary position (not the cursor).
+    /// Atomic record+mutation (fixes-recheck 新P2-3): this is the FOURTH
+    /// write path the reserve pattern covers — the old order left a mutated
+    /// buffer with an undo record whose offset replayed wrongly on OOM.
     pub fn insertAt(self: *Editor, pos: usize, text: []const u8) !void {
+        const record_text = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(record_text);
+        try self.reserveUndo();
         try self.buffer.insert(pos, text);
-        try self.pushUndo(.{ .kind = .insert, .pos = pos, .text = try self.allocator.dupe(u8, text) });
+        self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
         self.clearRedo();
         self.dirty = true;
     }

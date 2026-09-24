@@ -4,7 +4,6 @@
 //! as decl aliases by palette.zig.
 
 const std = @import("std");
-const commands = @import("../commands.zig");
 const pal = @import("../palette.zig");
 const Palette = pal.Palette;
 const w = @import("../c.zig").w;

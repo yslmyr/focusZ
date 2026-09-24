@@ -396,6 +396,15 @@ pub fn loadConfig(a: *App) void {
             }
         }
     }
+    // Value settings reset BEFORE the loaded_any gate too (fixes-recheck
+    // P3): a reload that finds NO config must still drop the previous
+    // project's values — "no config" means focus defaults, and keeping the
+    // old project's tab_size/wrap alive here was the same 串味 as before.
+    a.window.show_line_numbers = true;
+    a.window.show_indent_guides = false;
+    a.painter.tab_size = 4;
+    a.layout.line_wrap = false;
+
     if (!loaded_any) return;
 
     // SWAP point: a pass parsed successfully — release the previous tables

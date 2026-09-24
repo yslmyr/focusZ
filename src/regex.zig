@@ -154,6 +154,7 @@ pub const Regex = struct {
 
 const Parser = struct {
     alloc: Allocator,
+    classes: std.ArrayList(*Class) = .empty,
         arena: std.heap.ArenaAllocator,
     pat: []const u8,
     i: usize = 0,
@@ -280,7 +281,14 @@ const Parser = struct {
     fn parseClass(self: *Parser) anyerror!*Node {
         self.i += 1;
         const cl = try self.alloc.create(Class);
-        errdefer self.alloc.destroy(cl); // parse-error paths orphaned the bitmap (fixes-recheck P3)
+        // Track EVERY class the parse creates: the single-errdefer only
+        // covered the class alive at the error point — earlier classes of
+        // the same broken pattern still leaked (fixes-recheck P3 probe:
+        // "[a](", "[a]b)", "\d(").
+        self.classes.append(self.alloc, cl) catch {
+            self.alloc.destroy(cl);
+            return error.OutOfMemory;
+        };
         cl.* = .{};
         if (self.peek() == '^') {
             cl.negate = true;
@@ -328,7 +336,16 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
     // errors. Arena memory dies wholesale on every path; the generated
     // program copies what it needs into its own allocations.
     var parser = Parser{ .alloc = allocator, .arena = std.heap.ArenaAllocator.init(allocator), .pat = pattern };
-    defer parser.arena.deinit();
+    // Classes are heap boxes that normally move into the compiled program
+    // (Regex.deinit frees them); on ANY failure below they must be freed
+    // here, or every broken pattern containing a class leaked (fixes-recheck
+    // P3 — the single errdefer only covered one of several error points).
+    var succeeded = false;
+    defer {
+        parser.arena.deinit();
+        if (!succeeded) for (parser.classes.items) |cl| allocator.destroy(cl);
+        parser.classes.deinit(allocator);
+    }
     const tree = try parser.parseAlt();
     if (parser.i != pattern.len) return error.TrailingGarbage;
 
@@ -395,6 +412,7 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
     try E.gen(tree);
     _ = try E.emit(.match);
 
+    succeeded = true;
     return .{
         .allocator = allocator,
         .prog = try prog.toOwnedSlice(allocator),

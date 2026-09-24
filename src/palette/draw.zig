@@ -173,7 +173,17 @@ const list_cap = Palette.list_cap;
                 // dropped results (re-review #palette label).
                 var num: [512]u8 = undefined;
                 const r = self.results[idx];
-                const label = std.fmt.bufPrint(&num, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch continue;
+                // Overflow fallback (fixes-recheck P3: 兑现 the promised
+                // truncation): clip r.text on a code-point boundary instead
+                // of dropping the whole row's text.
+                const label = std.fmt.bufPrint(&num, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch blk: {
+                    const plen = (std.fmt.bufPrint(&num, "{s}:{d}: ", .{ pathTail(r.file), r.line }) catch continue).len;
+                    var end = @min(plen + r.text.len, num.len);
+                    while (end > plen and (r.text[end - plen - 1] & 0xC0) == 0x80) end -= 1;
+                    if (end <= plen) continue;
+                    @memcpy(num[plen..end], r.text[0 .. end - plen]);
+                    break :blk num[0..end];
+                };
                 paint_mod.drawText(&self.renderer, label, pad * 2, y + ty, self.renderer.white_brush);
             }
             // options footer (focus-style toggle indicators)
