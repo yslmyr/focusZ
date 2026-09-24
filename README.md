@@ -1,5 +1,45 @@
 # focusZ (Zig + GDI+)
 
+## 第三轮整改：acceptance-r2 报告全项落地（2026-09-24）
+
+按 `docs/reviews/2026-09-24-fixes-acceptance-r2.md`（对 ea8853b+b19b5da
+的复核：P1×1 + P2×3 + P3×11 + 流程批评）整改，一笔提交（eb92029）。
+构建戳保持 d2-scc-dag。
+
+**P1×1**：alignCursors 是**第五条**无记账变异路径（Alt+A 对齐后
+Ctrl+Z 按过期 offset 回放、静默篡改文本）——beginUndoGroup + reserve
+Undo + 逐光标 push 补记账，一次 Ctrl+Z 整步撤销。
+
+**P2×3**：
+- regex \d/\w/\s 捷径分支纳入 Parser.classes 追踪（此前只追
+  parseClass 侧，\d( 等失败模式泄漏）；succeeded 标志移到最后一笔
+  try 之后（toOwnedSlice OOM 时已追踪 classes 反而不释放）；
+- palette 标签截断改调 notify.truncateCodepoint（原手写边界检查查的
+  是被包含字节——notify 上上轮修掉的同一 bug 形态复刻）；
+- 应答链测试补强：内容交叉错开（buffer=modified / disk=external）使
+  内容断言咬合；补 dirty 位断言（验证员注入历史 bug 仍全绿的失明
+  断言）；补 Cancel 分支（不写盘、槽保持 dirty）。
+
+**P3**：move_current_file 补 picked==path 守卫（同路径=纯保存，不再
+deleteFile 删掉刚保存的文件）；reload_from_disk 清 undo/redo 栈
+（clearUndoRedo 新 API）；convertIndentation 同病同修；multicursor
+reserveUndo 前移到 dupe 之前；closeOverlay 四份内联拷贝收敛到状态根
+（含漏清 len 的第 5 份变体）；close_other/keep_editor 全脏时 notify
+提示（与 close_all 对称）；notify doc 笔误；死 import 复扫清除。
+
+**反向审计（终结「第 N 条路径」发现模式）**：从 buffer.insert/
+deleteRange/replaceAll 全部调用点反向枚举——actions reload ✓（清栈）、
+editor_manager convertIndentation ✓（清栈）、editor 五组内部 ✓
+（reserveUndo 原子化）、undo.zig 回放 ✓（合法）、overlay ✓（经
+editor 方法）、palette ✓、paint ✓（只读）——无遗漏路径。
+
+**SCC**：overlay↔editor_manager 行为互环已于 b19b5da 断开；Tarjan
+剩余 4 环全为组↔根/兄弟 decl-alias 类型环（README 修订后的认可形态）。
+
+**验证**：zig build test 85/85；zig build test-render 122 过 + 2 环境
+跳过（剪贴板探针）；zig build exe 通过；check_claims 39/39；
+check_layers PASS；根目录 exe 已同步。
+
 ## 验收整改：fixes-acceptance 报告全项落地（2026-09-24）
 
 按 `docs/reviews/2026-09-24-fixes-acceptance.md`（对 6be6483 的全项验收：
