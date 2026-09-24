@@ -4,6 +4,7 @@ const std = @import("std");
 const field = @import("field.zig");
 const render = @import("render.zig");
 const commands = @import("commands.zig");
+const file_io = @import("file_io.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
@@ -20,7 +21,6 @@ const clampScroll = @import("viewport.zig").clampScroll;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const input = @import("input/input.zig");
 const invalidate = app_mod.invalidate;
-const openFile = @import("editor_manager.zig").openFile;
 const visibleRows = @import("viewport.zig").visibleRows;
 
 // ---- overlay widget events (P4) ----------------
@@ -172,10 +172,9 @@ pub fn openOverlay(a: *App, kind: OverlayKind) void {
     invalidate(a, a.window.hwnd);
 }
 
-pub fn closeOverlay(a: *App) void {
-    a.overlay.kind = .none;
-    a.overlay.len = 0;
-}
+/// Moved to the app state root (fixes-acceptance §六-4: breaks the last
+/// overlay←editor_manager import edge); re-exported for call sites.
+pub const closeOverlay = app_mod.closeOverlay;
 
 pub fn overlayBackspace(a: *App) void {
     if (a.overlay.kind == .replace and a.overlay.field == 1) {
@@ -194,7 +193,7 @@ pub fn overlayPaste(a: *App) void {
         .none, .confirm => return,
         else => {},
     }
-    const text = @import("editor_manager.zig").clipboardReadText(null, a.allocator) orelse return;
+    const text = file_io.clipboardReadText(null, a.allocator) orelse return;
     defer a.allocator.free(text);
     const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
     const buf = if (into_replace) &a.overlay.replace_text else &a.overlay.text;

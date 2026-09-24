@@ -370,6 +370,15 @@ pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
     platform.invalidate(.{ .handle = hwnd });
 }
 
+/// Take the overlay down (pure state reset). Lives on the state root so the
+/// editor manager can close it without importing the overlay widget
+/// (breaks the last behavioral edge of the overlay↔editor_manager
+/// 互环, fixes-acceptance §六-4).
+pub fn closeOverlay(a: *App) void {
+    a.overlay.kind = .none;
+    a.overlay.len = 0;
+}
+
 /// Which confirm dialog is armed (pure state read — the one shared copy;
 /// paint and the dialog orchestration both carried identical clones,
 /// rectification re-review DRY note on paint.zig).

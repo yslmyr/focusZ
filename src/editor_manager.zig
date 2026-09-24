@@ -839,7 +839,7 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
             a.save_conflict.show();
             a.save_conflict_slot = idx;
             a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
-            @import("overlay.zig").closeOverlay(a);
+            app_mod.closeOverlay(a);
             a.window.last_input_tick = platform.nowTicks();
             app_mod.invalidateNow(a, a.window.hwnd);
             return;

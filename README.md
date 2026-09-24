@@ -67,6 +67,12 @@ palette 标签截断回退、present_pixels 释放、无配置时值型重置、
 归零」字面不成立——README 明文修订为「app.zig 闭包无回指（纯汇点）」
 仍成立，环为类型接线非行为耦合，不再以 SCC 计数作门禁。
 
+**行为互环断边（验收整改续）**：overlay↔editor_manager 行为互环已断——
+closeOverlay 移入 app 状态根（与 invalidate 同款），editor_manager 不再
+import overlay.zig；overlay 侧 clipboardReadText 改走 file_io、死亡的
+openFile import 删除。Tarjan 实测剩余 4 个环全部为组文件↔根/兄弟的
+decl-alias 类型环；app 闭包 34 文件无回指，纯汇点成立。
+
 **新增测试**：truncateCodepoint 三态单测（test_all，85/85）；
 save_conflict 门测试（test_render，123/123）。流程教训照单全收：本轮
 三条 P1 全部源于「新写代码无测试」，本轮修复全部带测试落地。
