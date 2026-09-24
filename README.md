@@ -1,5 +1,43 @@
 # focusZ (Zig + GDI+)
 
+## 复核整改：fixes-recheck 报告全项落地（2026-09-24）
+
+按 `docs/reviews/2026-09-24-fixes-recheck.md`（5 代理对 22 项修复的再
+复核，报告 3 P1/7 P2/P3 清单 + 两条不变量声明失真）整改，一笔提交
+（6be6483）。构建戳保持 d2-scc-dag。
+
+**P1×3**：① SaveConflictDialog 死对话框——activeWidget 补
+save_conflict 判定（此前画在屏上但事件全进 editors，不可应答）；
+② notify 截断算法写反（首版查切点前字节、对照全文长度——任何以
+多字节结尾的通知都被切碎）——重写为查切点处回退，抽纯函数
+truncateCodepoint + 三单测；③ 批量关闭静默销毁——close_other/close_all
+改「只关干净缓冲，脏缓冲保持打开」。
+
+**P2×7**：④ Overwrite 记录冲突槽（App.save_conflict_slot，
+saveFileImpl 参数化 (idx, mode)——修无限乒乓与误毁第三文件）；⑤
+regex 命中即清 last_exhausted（消正常匹配误报 budget exceeded）；
+⑦ undo 记账-变异原子化（reserveUndo 先于变异，三写入路径，双半应用
+窗口同关）；⑧ check_claims 七断言随 A6 新路径同步（39/39 恢复）；
+⑨ save_as/move 换路径置 mtime=null；⑩ SaveConflict 的 Cancel 放首位
+（Enter 默认安全项）。
+
+**P3 报告清单全项**：paint 悬空 import、死 import 重扫 21 处、main
+清理 defer 前移（OOM 窗口期 slot 0 泄漏）、splitPane/reload 传编码、
+palette 标签截断回退、present_pixels 释放、无配置时值型重置、overlay
+外部点击 invalidate、regex Class errdefer、滚动条第三处 totalVisualRows、
+测试名/注释腐化四处。
+
+**SCC 不变量修订**：decl-alias 接线天然构成组↔根类型环，原「SCC>1
+归零」字面不成立——README 明文修订为「app.zig 闭包无回指（纯汇点）」
+仍成立，环为类型接线非行为耦合，不再以 SCC 计数作门禁。
+
+**新增测试**：truncateCodepoint 三态单测（test_all，85/85）；
+save_conflict 门测试（test_render，123/123）。流程教训照单全收：本轮
+三条 P1 全部源于「新写代码无测试」，本轮修复全部带测试落地。
+
+**验证**：zig build test 85/85；zig build test-render 123/123；zig build
+exe 通过；check_claims 39/39；check_layers PASS；根目录 exe 已同步。
+
 ## A6 完成篇：render 与 palette 拆分（2026-09-24）
 
 复审点名的五大文件拆分**全部完成**（ec83d92 → dc7bba7，两笔），构建戳
