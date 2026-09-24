@@ -355,6 +355,12 @@ pub fn replaceAll(a: *App) void {
     // bottom-up: replacing later matches first keeps earlier offsets valid.
     // One undo group for the whole batch: a single Ctrl+Z reverts the
     // replace-all (focus groups multi-edits the same way).
+    // Extra cursors MUST go first (fixes-recheck r4 P2 #6): insertText
+    // dispatches to insertTextMulti while they live, whose own
+    // begin/endUndoGroup pair breaks this batch's group AND injects the
+    // replacement at every extra cursor — text corruption, not just a
+    // broken undo contract.
+    a.workspace.editor.clearExtraCursors();
     a.workspace.editor.beginUndoGroup();
     var i = count;
     var applied: usize = 0;
@@ -366,16 +372,16 @@ pub fn replaceAll(a: *App) void {
         applied += 1;
     }
     a.workspace.editor.endUndoGroup();
-    if (count > 0) {
-        // Whole-buffer content change: extra cursors hold stale absolute
-        // offsets (fixes-recheck r3 P3 #7 同族). Skipped when nothing was
-        // replaced -- content unchanged, cursors still valid.
-        a.workspace.editor.clearExtraCursors();
-    }
     if (applied < count) {
         // OOM mid-batch: the completed prefix stays (one undo group), but
         // silence would read as a full replace (fixes-recheck r3 P3 #10).
         a.notify.push("replace all: partially completed");
+    }
+    if (count == starts.len and count > 0) {
+        // The fixed starts[] buffer filled (fixes-recheck r4 P1 #4): matches
+        // beyond the first 1024 were never collected. Say so — a silent
+        // partial replace is data loss on save.
+        a.notify.push("replace all: match limit reached, later matches skipped");
     }
     if (count > 0) {
         a.workspace.editor.cursor = 0;

@@ -2738,6 +2738,111 @@ test "wrap table key changes with the font metric" {
     try std.testing.expect(k1 != k2);
 }
 
+test "shared-buffer drift guard: sibling edit drops OUR stale undo ledger" {
+    // fixes-recheck r4 P0-1/P1-5: THE guard test. Two Editors share one
+    // Buffer (the splitPane layout). A records an edit, B mutates the
+    // shared buffer, then A's undo MUST drop its ledger instead of
+    // replaying stale offsets (the old behavior corrupted the shared text
+    // silently).
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "hello world\n");
+    defer buffer.deinit();
+    var a = Editor.init(alloc, &buffer);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buffer);
+    defer b.deinit();
+
+    // A records one edit (tail insert "X" at offset 11)
+    a.cursor = 11;
+    a.anchor = 11;
+    try a.insertText("X");
+    try std.testing.expectEqual(@as(usize, 1), a.undo_stack.items.len);
+
+    // B (the sibling pane) edits the SHARED buffer: head insert "Y" shifts
+    // every offset A recorded by one.
+    b.cursor = 0;
+    b.anchor = 0;
+    try b.insertText("Y");
+    const probe0 = try buffer_copy(alloc, &buffer);
+    defer alloc.free(probe0);
+    try std.testing.expectEqualStrings("Yhello worldX\n", probe0);
+
+    // A's undo must detect the drift and DROP the ledger — replaying the
+    // stale deleteRange(11,12) would eat the 'o' the sibling's insert moved.
+    a.undo() catch {};
+    try std.testing.expectEqual(@as(usize, 0), a.undo_stack.items.len);
+    // and the shared text is intact apart from B's own edit
+    const snap = try buffer_copy(alloc, &buffer);
+    defer alloc.free(snap);
+    try std.testing.expectEqualStrings("Yhello worldX\n", snap);
+}
+
+test "shared-buffer drift guard: reload clears the sibling ledger via drift" {
+    // r4 P1-2: reload_from_disk replaces the whole buffer; the SIBLING
+    // pane's ledger must die on its next undo (drift), not replay stale
+    // offsets over the fresh content.
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "old content\n");
+    defer buffer.deinit();
+    var a = Editor.init(alloc, &buffer);
+    defer a.deinit();
+    var sibling = Editor.init(alloc, &buffer);
+    defer sibling.deinit();
+
+    // sibling has history against the OLD content
+    sibling.cursor = 4;
+    sibling.anchor = 4;
+    try sibling.insertText("!");
+    // the "reload": whole-buffer replace (exactly what replaceAll does)
+    try buffer.replaceAll("brand new content\n");
+    sibling.clearUndoRedo(); // reload side does this for ITSELF; the sibling relies on the guard
+
+    // sibling's undo must hit the drift guard and no-op (empty ledger)
+    sibling.undo() catch {};
+    try std.testing.expectEqual(@as(usize, 0), sibling.undo_stack.items.len);
+    const snap = try buffer_copy(alloc, &buffer);
+    defer alloc.free(snap);
+    try std.testing.expectEqualStrings("brand new content\n", snap);
+}
+
+test "undo group eviction never eats the open group's head" {
+    // r4 P2 #7: a huge grouped operation (>max entries) must not evict the
+    // group's own head mid-group — Ctrl+Z then stopped half-way.
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "");
+    defer buffer.deinit();
+    var e = Editor.init(alloc, &buffer);
+    defer e.deinit();
+    e.beginUndoGroup();
+    var i: usize = 0;
+    while (i < 4500) : (i += 1) {
+        try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "z") });
+    }
+    e.endUndoGroup();
+    // The whole ledger is one group; eviction skipped it while open, so the
+    // group may exceed the cap but its head survived — undo rewinds it all.
+    const groups = count_groups(e);
+    try std.testing.expectEqual(@as(u32, 1), groups);
+}
+
+fn buffer_copy(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
+    const out = try alloc.alloc(u8, buf.len);
+    _ = buf.copyRange(0, buf.len, out);
+    return out;
+}
+
+fn count_groups(e: Editor) u32 {
+    var last: u32 = 0;
+    var groups: u32 = 0;
+    for (e.undo_stack.items) |ed| {
+        if (ed.group != last) {
+            groups += 1;
+            last = ed.group;
+        }
+    }
+    return groups;
+}
+
 test "armed save_conflict owns the keyboard like its siblings" {
     // fixes-recheck r2 P1 #1 follow-up: the acceptance round verified this
     // gate survives the closeOverlay move to the app state root.

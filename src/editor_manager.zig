@@ -550,12 +550,16 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
         // a file without a trailing newline does not gain one.
         if (line + 1 < total_lines) out.append(alloc, '\n') catch return;
     }
-    // Whole-buffer replacement that is NOT an edit: drop stale undo
-    // history AFTER a successful replace (fixes-recheck r3 P3 #9 — same
-    // burn-history-on-OOM ordering bug as reload).
-    a.workspace.buffer.replaceAll(out.items) catch {};
-    a.workspace.editor.clearUndoRedo();
-    a.workspace.editor.dirty = true;
+    // Whole-buffer replacement that is NOT an edit. On OOM the buffer is
+    // untouched — RETURN, keeping the ledger and flags as they were
+    // (fixes-recheck r4 P3 #a: the previous `catch {}` burned history on a
+    // no-op failure). A conversion IS a content change: dirty follows.
+    if (a.workspace.buffer.replaceAll(out.items)) |_| {
+        a.workspace.editor.clearUndoRedo();
+        a.workspace.editor.dirty = true;
+        a.workspace.editor.cursor = @min(a.workspace.editor.cursor, a.workspace.buffer.len);
+        a.workspace.editor.anchor = @min(a.workspace.editor.anchor, a.workspace.buffer.len);
+    } else |_| {}
 }
 
 // ---- copy/cut/paste (focus: no selection copies/cuts the whole line) ----

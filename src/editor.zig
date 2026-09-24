@@ -57,6 +57,7 @@ pub const Editor = struct {
     pub const applyRedoOne = @import("editor/undo.zig").applyRedoOne;
     // --- multicursor ---
     pub const cursorCount = @import("editor/multicursor.zig").cursorCount;
+    pub const totalCursorCount = @import("editor/multicursor.zig").totalCursorCount;
     pub const clearExtraCursors = @import("editor/multicursor.zig").clearExtraCursors;
     pub const getAllCursors = @import("editor/multicursor.zig").getAllCursors;
     pub const writeBackCursors = @import("editor/multicursor.zig").writeBackCursors;

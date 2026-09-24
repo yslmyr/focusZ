@@ -52,6 +52,23 @@ pub fn paletteOpenFile(a: *App, path: []const u8) void {
     editor_manager.afterEdit(a, a.window.hwnd);
 }
 
+/// Case-insensitive path equality with a simple Unicode BMP fold (ASCII +
+/// Latin-1; full NTFS upcase tables are out of scope) — approximates the
+/// filesystem's case-insensitive lookup for the same-file guard.
+fn utf16UnitUpper(u: u16) u16 {
+    if (u >= 'a' and u <= 'z') return u - 32;
+    if (u >= 0xE0 and u <= 0xFE and u != 0xF7) return u - 32;
+    return u;
+}
+
+fn pathsEqualCaseInsensitive(a_path: []const u8, b_path: []const u8) bool {
+    if (a_path.len != b_path.len) return false;
+    for (a_path, b_path) |ca, cb| {
+        if (utf16UnitUpper(ca) != utf16UnitUpper(cb)) return false;
+    }
+    return true;
+}
+
 pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
     // iterate by POINTER into the const global: `|l|` copies each element
     // onto the stack, and the `&l` stored below was a dangling frame
@@ -555,7 +572,15 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
             a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
         },
-        .align_cursors => a.workspace.editor.alignCursors(a.workspace.buffer) catch {},
+        .align_cursors => {
+            // 64-cap notice (fixes-recheck r4 P1 #3): the fixed CursorPos
+            // arrays silently truncate beyond 63 extras — tell the user
+            // instead of letting edits hit only a subset.
+            if (a.workspace.editor.totalCursorCount() > 64) {
+                a.notify.push("cursor limit: only the first 64 cursors respond");
+            }
+            a.workspace.editor.alignCursors(a.workspace.buffer) catch {};
+        },
         .change_case_to_upper => a.workspace.editor.changeCase(a.workspace.buffer, .upper) catch {},
         .change_case_to_lower => a.workspace.editor.changeCase(a.workspace.buffer, .lower) catch {},
         .change_case_to_caps => a.workspace.editor.changeCase(a.workspace.buffer, .caps) catch {},
@@ -695,19 +720,23 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const content = file_io.loadFileEnc(a.allocator, @ptrCast(&wbuf), &enc) catch return;
             defer a.allocator.free(content);
             const norm = editor_manager.stripCrlf(content);
-            // Whole-buffer replacement that is NOT an edit: drop the undo
-            // history AFTER a successful replace — clearing first burned the
-            // history even when replaceAll OOM'd and changed nothing
-            // (fixes-recheck r3 P3 #9). replaceAll is atomic: on failure the
-            // buffer is untouched and the ledger stays valid.
-            a.workspace.buffer.replaceAll(content[0..norm.len]) catch {};
-            a.workspace.editor.clearUndoRedo();
+            // Whole-buffer replacement that is NOT an edit. replaceAll is
+            // atomic (alloc-then-swap): on failure the buffer is untouched —
+            // RETURN, keeping the ledger, the metadata and the dirty flag as
+            // they were (fixes-recheck r4 P3 #a/#f/#g: the previous
+            // `catch {}` burned the ledger, refreshed mtime/had_crlf and
+            // kept a stale dirty on the unchanged buffer).
+            a.workspace.buffer.replaceAll(content[0..norm.len]) catch return;
+            // The reload discarded any local edits: content == disk now.
+            a.workspace.editor.dirty = false;
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
-            a.workspace.slots.items[a.workspace.active].encoding = enc; // keep the conversion notice honest after reload (fixes-recheck P3)
-            // Refresh the recorded mtime: without this the next Ctrl+S saw
-            // a stale recorded time and armed a bogus save-conflict dialog
-            // for the file we JUST reloaded (re-review #11).
+            a.workspace.slots.items[a.workspace.active].encoding = enc;
             a.workspace.slots.items[a.workspace.active].mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
+            a.workspace.editor.clearUndoRedo();
+            // The new content may be shorter: clamp before the next keystroke
+            // records against a stale cursor (fixes-recheck r4 P3 #h).
+            a.workspace.editor.cursor = @min(a.workspace.editor.cursor, a.workspace.buffer.len);
+            a.workspace.editor.anchor = @min(a.workspace.editor.anchor, a.workspace.buffer.len);
         },
         .convert_buffer_to_crlf => {
             if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = true;
@@ -772,7 +801,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // (fixes-recheck r2 新发现 P3). Windows filesystems are
             // case-insensitive: "README.txt" vs "readme.txt" is the SAME
             // file, so the comparison ignores case (fixes-recheck r3 P3 #5).
-            if (std.ascii.eqlIgnoreCase(picked, path)) {
+            if (pathsEqualCaseInsensitive(picked, path)) {
+                if (a.allocator.dupe(u8, picked)) |picked_dup| {
+                    if (a.workspace.slots.items[a.workspace.active].path) |old_path| a.allocator.free(old_path);
+                    a.workspace.slots.items[a.workspace.active].path = picked_dup;
+                    editor_manager.updateTitle(a, hwnd);
+                } else |_| {}
                 editor_manager.saveFileNotify(a);
                 return;
             }

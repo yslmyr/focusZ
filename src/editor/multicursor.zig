@@ -19,6 +19,12 @@ const DeleteDir = Editor.DeleteDir;
     }
 
     /// Primary first, then extras. Returns count.
+    /// How many cursors actually exist (no fixed-array truncation) — for
+    /// the overflow notice getAllCursors cannot express.
+    pub fn totalCursorCount(self: *Editor) usize {
+        return 1 + self.extra_cursors.items.len;
+    }
+
     pub fn getAllCursors(self: *Editor, out: []CursorPos) usize {
         if (out.len == 0) return 0;
         out[0] = .{ .cursor = self.cursor, .anchor = self.anchor, .desired_col = self.desired_col };
@@ -428,6 +434,7 @@ const DeleteDir = Editor.DeleteDir;
         for (idx[0..n]) |i| {
             if (max_col > cols[i]) idx_count += 1;
         }
+        if (idx_count == 0) return; // nothing to pad: keep redo + clean flag intact (fixes-recheck r4 P3 #b)
         try self.reserveUndo(idx_count); // exactly one push per padding cursor (fixes-recheck r3 P3 #4)
         for (idx[0..n]) |i| {
             const pad = max_col - cols[i];
