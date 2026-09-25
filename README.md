@@ -16,11 +16,12 @@ P2 批）整改，一笔提交。构建戳保持 d2-scc-dag。
 - 2780 一词修（`sibling.clearUndoRedo()` → `a.clearUndoRedo()`——
   reload 清活动侧，兄弟靠守卫）。**注入档案**：删 undo 入口守卫 →
   2741 与修好的 2780 **双红**——该测试从空转转为真门；
-- 通知体系重接：cursor_overflow 置位四入口（insertTextMulti /
-  deleteAtAllCursors / moveAllVertical / alignCursors——打字/退格/
-  移动/对齐全覆盖），消费单一汇点 afterEdit（execute 尾部与全部
-  文本输入路径都经过）；totalCursorCount 克隆删除；空账本遇漂移不
-  再弹「history dropped」假通知；
+- 通知体系重接：cursor_overflow 置位**三个真实入口**（insertTextMulti /
+  deleteAtAllCursors / alignCursors——打字/退格/对齐；moveAllVertical
+  亦置位但该函数尚未接线，为占位——方向键移动本就不处理多光标，
+  r7 复核更正），消费单一汇点 afterEdit（execute 尾部与全部文本
+  输入路径都经过）；totalCursorCount 克隆删除；空账本遇漂移不再
+  弹「history dropped」假通知；
 - 上一轮「全项落地」标题与 ≥10 项三无（未修+未登记+未复审）——本节
   自带遗留节如实登记（见下）。
 
@@ -49,6 +50,8 @@ undo/redo 双侧整组传输）；test-render 138/138（+5 同批）；check_cla
 edit.group（尾组语义）并以双侧整组传输测试钉住。
 
 **遗留节（如实登记，未修项）**：
+- 多光标纵向移动缺失（moveAllVertical 从未接线，方向键只动主光
+  标——r7 复核确认的存量功能缺口；置位已占位，接线即生效）；
 - >1023 UTF-16 单位路径的大小写改名守卫回退精确比较（r2 场景残留）；
 - reload/convert 只复位/夹紧活动侧编辑器——分屏兄弟 dirty/游标悬置
   （展示级）；
