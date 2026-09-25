@@ -52,7 +52,7 @@ pub const Buffer = struct {
         return if (logical < self.gap_start) logical else logical + self.gap_len;
     }
 
-    fn at(self: *const Buffer, logical: usize) u8 {
+    pub fn at(self: *const Buffer, logical: usize) u8 {
         return self.text[self.phys(logical)];
     }
 
@@ -86,9 +86,14 @@ pub const Buffer = struct {
     // ---- edits ----
 
     pub fn insert(self: *Buffer, pos: usize, s: []const u8) !void {
-        self.edit_serial +%= 1;
         const p = @min(pos, self.len);
+        // Bump only AFTER the fallible gap growth (fixes-recheck r6 P2-7):
+        // bumping first poisoned the serial on an insert-OOM — the next
+        // keystroke's drift check then burned a perfectly valid ledger and
+        // the notify blamed a phantom "shared file changed". Same family as
+        // the replaceAll fix (r5 P2-6), which had only fixed its own site.
         try self.ensureGap(s.len);
+        self.edit_serial +%= 1;
         self.moveGap(p);
         @memcpy(self.text[self.gap_start .. self.gap_start + s.len], s);
         self.gap_start += s.len;
@@ -102,10 +107,13 @@ pub const Buffer = struct {
     }
 
     pub fn deleteRange(self: *Buffer, start: usize, end: usize) void {
-        self.edit_serial +%= 1;
         const s = @min(start, end);
         const e = @min(@max(start, end), self.len);
+        // A no-op delete changes nothing — don't bump the serial (r6 P3:
+        // bumping before this early return was a latent drift trap, only
+        // saved by every caller resyncing afterwards).
         if (s >= e) return;
+        self.edit_serial +%= 1;
         self.moveGap(s);
         self.gap_len += e - s;
         self.len -= e - s;

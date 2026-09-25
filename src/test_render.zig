@@ -2793,9 +2793,14 @@ test "shared-buffer drift guard: reload clears the sibling ledger via drift" {
     sibling.cursor = 4;
     sibling.anchor = 4;
     try sibling.insertText("!");
-    // the "reload": whole-buffer replace (exactly what replaceAll does)
+    // the "reload": whole-buffer replace (exactly what replaceAll does).
+    // The reload action clears the ACTIVE editor's ledger (a, here) — the
+    // sibling's ledger must die on the guard, not on manual cleanup (r6
+    // P1-2: the old test called sibling.clearUndoRedo() itself, which
+    // resynced the serial and made the drift branch unreachable — the test
+    // passed with the guard deleted).
     try buffer.replaceAll("brand new content\n");
-    sibling.clearUndoRedo(); // reload side does this for ITSELF; the sibling relies on the guard
+    a.clearUndoRedo();
 
     // sibling's undo must hit the drift guard and no-op (empty ledger)
     sibling.undo() catch {};

@@ -1,5 +1,69 @@
 # focusZ (Zig + GDI+)
 
+## 第七轮整改：acceptance-r6 报告整改 + 遗留节重建（2026-09-25）
+
+按 `docs/reviews/2026-09-25-fixes-acceptance-r6.md`（对 0daab4f 的复核：
+不通过——但工程主体落地扎实；败于休眠 P0 redo 反转 + 声明三重失实 +
+P2 批）整改，一笔提交。构建戳保持 d2-scc-dag。
+
+**P0 redo 方向反转（初始提交遗留，八轮首见）**：undo 镜像入 redo 栈时
+翻转 kind 而 applyRedoOne 按原语义正向应用——每次成功 redo 执行反向
+操作（撤销插入后 redo 吃邻字节 / 撤销删除后 redo 重复注入）。修复：
+镜像保 kind，redo 回推同语义；主审双 repro 进测试门。
+**注入档案**：翻回翻转写法 → 两条 redo 测试实红 → 恢复全绿。
+
+**P1×3**：
+- 2780 一词修（`sibling.clearUndoRedo()` → `a.clearUndoRedo()`——
+  reload 清活动侧，兄弟靠守卫）。**注入档案**：删 undo 入口守卫 →
+  2741 与修好的 2780 **双红**——该测试从空转转为真门；
+- 通知体系重接：cursor_overflow 置位四入口（insertTextMulti /
+  deleteAtAllCursors / moveAllVertical / alignCursors——打字/退格/
+  移动/对齐全覆盖），消费单一汇点 afterEdit（execute 尾部与全部
+  文本输入路径都经过）；totalCursorCount 克隆删除；空账本遇漂移不
+  再弹「history dropped」假通知；
+- 上一轮「全项落地」标题与 ≥10 项三无（未修+未登记+未复审）——本节
+  自带遗留节如实登记（见下）。
+
+**P2×5**：驱逐改整组切片（capLedger 抽出，关闭组不再被切半——组头
+驱逐=Ctrl+Z 静默半组；顺带 redo_stack 首次纳入容量上限）；
+checkForeignDrift 焚账保组（保存/恢复 undo_group，复合操作不再散组
+化——**注入档案**：删保组两行 → 保组测试实红）；buffer.insert 自增
+后移到 ensureGap 之后、deleteRange no-op 早退不自增（OOM/no-op 不再
+毒化 serial）；BMP 折叠改 **UTF-16 码元**比较（旧实现折的是 UTF-8
+字节——Latin-1 大小写对差异在续字节，折叠分支全是死代码）；reload/
+convert 夹紧改码点边界（clampToCodepoint，Buffer.at 转 pub）。
+
+**P3 杂项**：toggle_block_comment 死守卫删除；路径折叠文档归位到
+utf16UnitUpper；undo/redo 逐步置 dirty（组中段 OOM 不再漏标）；B1b-B1f
+check_claims 断言 6 条（45/45）绑定**读取点**而非出现计数。
+
+**注入档案汇总（r6 §六-5 强制项，本轮全部执行并留档于本节）**：
+①翻回 redo 镜像翻转 → 2 红；②删 drift 保组 → 1 红；③删 undo 入口
+守卫 → 2741/2780 双红。三组注入后均恢复、全绿复跑。
+
+**验证**：zig build test 96/96（+5：redo×2、保组、空账本、>cap 组
+undo/redo 双侧整组传输）；test-render 138/138（+5 同批）；check_claims
+45/45（+6 绑定读取点）；check_layers PASS；根目录 exe 已同步（sha256
+一致）。自检补漏一处：回填侧容量豁免最初写成 0——undo 超大组会在
+中途把「正在构建的同一组」整组逐掉（redo 侧半组截断），改为豁免
+edit.group（尾组语义）并以双侧整组传输测试钉住。
+
+**遗留节（如实登记，未修项）**：
+- >1023 UTF-16 单位路径的大小写改名守卫回退精确比较（r2 场景残留）；
+- reload/convert 只复位/夹紧活动侧编辑器——分屏兄弟 dirty/游标悬置
+  （展示级）；
+- 显示级定长截断族未收口：错误表 256 / 折行段 256 / 高亮 64 / 绘制
+  光标 64（[N]T 清点按消费侧损害分级后的显示级清单）；
+- toUtf16Z catch return 静默族：>1023 单位路径 reload/save 零反馈；
+- 三条通知（history dropped / cursor limit / match limit）无
+  FOCUSZ_TRACE 断言（notify 在 hwnd==null 的无头测试零副作用）；
+- u32 组号绕回（2^32 次组分配，理论不可达）；
+- replaceNext 匹配探针只比 needle 前 256 字节（>256 needle 漏替换）；
+- alignCursors 三个语义缺陷（视觉列/同行冲突/游标回写——需视觉列
+  模型，独立批次重写）+ caller 侧 OOM 静默；
+- 组配对审计（error/早退路径的 begin/endUndoGroup 泄漏矩阵）未制度化
+  ——本轮移动多处 return 位置，抽查未中雷。
+
 ## 第六轮整改：acceptance-r5 报告全项落地（2026-09-24）
 
 按 `docs/reviews/2026-09-24-fixes-acceptance-r5.md`（对 fde3c31 的复核：

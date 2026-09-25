@@ -98,7 +98,34 @@ pub fn closeActivePane(a: *App) void {
     activatePane(a, a.layout.active_pane);
 }
 
+/// Surface the Editor's silent state flags as notifies (r5 P3 / r6 P1-4):
+/// ledger dropped by the drift guard, cursors truncated by the 64 cap.
+/// Called from afterEdit — the common tail of every edit path (execute()
+/// ends here, editors.zig text handling ends here) — so the notice fires
+/// at the operation that raised the flag, not at whatever action the user
+/// happens to press next.
+pub fn selfReportFlags(a: *App) void {
+    if (a.workspace.editor.history_dropped) {
+        a.workspace.editor.history_dropped = false;
+        a.notify.push("undo history dropped: the shared file changed elsewhere");
+    }
+    if (a.workspace.editor.cursor_overflow) {
+        a.workspace.editor.cursor_overflow = false;
+        a.notify.push("cursor limit: only the first 64 cursors respond");
+    }
+}
+
+/// Clamp to a codepoint boundary (r6 P3): a byte-granular @min can land a
+/// cursor mid-UTF-8-sequence after a wholesale replace shrank the buffer —
+/// the next keystroke would split the character.
+pub fn clampToCodepoint(buf: *const Buffer, pos: usize) usize {
+    const p = @min(pos, buf.len);
+    if (p > 0 and (buf.at(p) & 0xC0) == 0x80) return buf.prevChar(p);
+    return p;
+}
+
 pub fn afterEdit(a: *App, hwnd: w.HWND) void {
+    selfReportFlags(a); // every edit path converges here (r6 P1-4): flags surface at the operation, not three unrelated switch arms
     // Strips are content-keyed; only real text edits make them stale.
     // Cursor-only keys (arrows/Home/End/selection) must keep the cache warm
     // or every scroll frame re-rasterizes ~40 rows against a strip budget
@@ -557,8 +584,8 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     if (a.workspace.buffer.replaceAll(out.items)) |_| {
         a.workspace.editor.clearUndoRedo();
         a.workspace.editor.dirty = true;
-        a.workspace.editor.cursor = @min(a.workspace.editor.cursor, a.workspace.buffer.len);
-        a.workspace.editor.anchor = @min(a.workspace.editor.anchor, a.workspace.buffer.len);
+        a.workspace.editor.cursor = clampToCodepoint(a.workspace.buffer, a.workspace.editor.cursor);
+        a.workspace.editor.anchor = clampToCodepoint(a.workspace.buffer, a.workspace.editor.anchor);
     } else |_| {}
 }
 

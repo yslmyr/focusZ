@@ -190,6 +190,27 @@ $readmeDoc = ReadText (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md')
 $rwDoc = ReadText (Join-Path (Split-Path $PSScriptRoot -Parent) 'tools/baseline/REMAINING-WORK.md')
 $prioOk = ($readmeDoc -match 'test-tool-priority: orca-first') -and ($rwDoc -match 'test-tool-priority: orca-first')
 Check 'A12a testing-tool priority recorded (orca first, PS fallback)' $prioOk 'marker test-tool-priority: orca-first in README + REMAINING-WORK'
+# ---- B1: acceptance-r6 rectification binds at READ points, not counts ----
+# r5/r6 lesson: "the guard exists" claims passed string-count review while
+# the logic was missing or inverted. These bind the actual consumer sites.
+$undoSrc = ReadText (Join-Path $SrcDir 'editor\undo.zig')
+$editSrc = ReadText (Join-Path $SrcDir 'editor\edit.zig')
+$mcSrc = ReadText (Join-Path $SrcDir 'editor\multicursor.zig')
+$emSrc = ReadText (Join-Path $SrcDir 'editor_manager.zig')
+$bufSrc = ReadText (Join-Path $SrcDir 'buffer.zig')
+$mirrorOk = (CountMatches $undoSrc '\.kind = edit\.kind,') -eq 2
+Check 'B1a redo mirror keeps the record kind (r6 P0-1)' $mirrorOk 'undo.zig: applyUndoOne mirror + applyRedoOne push-back, no flip'
+$driftCalls = (CountMatches $editSrc 'checkForeignDrift\(\)') + (CountMatches $mcSrc 'checkForeignDrift\(\)') + (CountMatches (ReadText (Join-Path $SrcDir 'editor\linops.zig')) 'checkForeignDrift\(\)')
+$driftOk = $driftCalls -ge 6
+Check 'B1b drift check at every edit primitive entry (r6 adds deleteAtAllCursors)' $driftOk ('edit/linops/multicursor call sites=' + $driftCalls)
+$resyncOk = (CountMatches $editSrc 'last_seen_serial = self\.buffer\.edit_serial') -eq 1
+Check 'B1c post-delete resync present (r5 P0 one-liner)' $resyncOk 'edit.zig deleteRangeRecorded resyncs after deleteRange'
+$flagOk = ($emSrc -match 'pub fn selfReportFlags') -and ($emSrc -match 'undo history dropped') -and ($emSrc -match 'cursor limit')
+Check 'B1d flags surface in afterEdit (r6 P1-4)' $flagOk 'editor_manager.selfReportFlags defined + called at afterEdit head'
+$bumpOk = (CountMatches $bufSrc 'edit_serial \+%=' ) -eq 3
+Check 'B1e serial bumps exactly at the three mutators' $bumpOk 'buffer.zig insert/deleteRange/replaceAll'
+$capOk = ($undoSrc -match 'fn capLedger') -and ($undoSrc -match 'capLedger\(self, &self\.redo_stack, edit\.group\)')
+Check 'B1f both ledger stacks capped, transfer group exempt (r6 P2-8)' $capOk 'capLedger on undo_stack and redo_stack, trailing-run exempt'
 Write-Output ('== check_claims: ' + ($script:checks - $script:fail) + '/' + $script:checks + ' passed ==')
 if ($script:fail -gt 0) {
   Write-Output ('RESULT: FAIL (' + $script:fail + ' assertion(s))')

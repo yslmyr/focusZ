@@ -19,12 +19,6 @@ const DeleteDir = Editor.DeleteDir;
     }
 
     /// Primary first, then extras. Returns count.
-    /// How many cursors actually exist (no fixed-array truncation) — for
-    /// the overflow notice getAllCursors cannot express.
-    pub fn totalCursorCount(self: *Editor) usize {
-        return 1 + self.extra_cursors.items.len;
-    }
-
     pub fn getAllCursors(self: *Editor, out: []CursorPos) usize {
         if (out.len == 0) return 0;
         out[0] = .{ .cursor = self.cursor, .anchor = self.anchor, .desired_col = self.desired_col };
@@ -103,7 +97,7 @@ const DeleteDir = Editor.DeleteDir;
     /// bottom-up so earlier positions stay valid.
     pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
         self.checkForeignDrift(); // r5 P1-2: before the group opens
-        if (self.totalCursorCount() > 64) self.cursor_overflow = true; // r5 P1-5: notice sinks to the truncation site
+        if (self.cursorCount() > 64) self.cursor_overflow = true; // r6 P1-4: every [64]-consuming op notes the cap here
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);
         sortDescByCursor(all[0..n]);
@@ -159,6 +153,8 @@ const DeleteDir = Editor.DeleteDir;
     /// clones differed only in which neighbor char bounds the deletion and
     /// which side the caret lands on.
     pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
+        self.checkForeignDrift(); // r6 P3: BEFORE the group opens, matching insertTextMulti
+        if (self.cursorCount() > 64) self.cursor_overflow = true; // r6 P1-4: backspace/delete truncation notices too
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);
         sortDescByCursor(all[0..n]);
@@ -216,6 +212,7 @@ const DeleteDir = Editor.DeleteDir;
 
     /// Move every cursor vertically by delta lines (per-cursor desired col).
     pub fn moveAllVertical(self: *Editor, up: bool) void {
+        if (self.cursorCount() > 64) self.cursor_overflow = true; // r6 P1-4: movement truncation notices too
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);
         for (all[0..n]) |*cp| {
@@ -408,7 +405,7 @@ const DeleteDir = Editor.DeleteDir;
     /// cursors line up in the same column.
     pub fn alignCursors(self: *Editor, buf: *Buffer) !void {
         if (self.extra_cursors.items.len == 0) return;
-        if (self.totalCursorCount() > 64) self.cursor_overflow = true; // r5 P1-5
+        if (self.cursorCount() > 64) self.cursor_overflow = true; // r6 P1-4
         self.checkForeignDrift(); // r5 P1-2: before the group opens
         var all: [64]CursorPos = undefined;
         const n = self.getAllCursors(&all);

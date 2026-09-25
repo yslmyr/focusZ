@@ -52,22 +52,14 @@ pub fn paletteOpenFile(a: *App, path: []const u8) void {
     editor_manager.afterEdit(a, a.window.hwnd);
 }
 
-/// Case-insensitive path equality with a simple Unicode BMP fold (ASCII +
-/// Latin-1; full NTFS upcase tables are out of scope) — approximates the
-/// filesystem's case-insensitive lookup for the same-file guard.
-/// Surface the Editor's silent state flags as notifies (r5 P3/P1-5):
-/// ledger dropped by the drift guard, cursors truncated by the 64 cap.
-fn selfReportFlags(a: *App) void {
-    if (a.workspace.editor.history_dropped) {
-        a.workspace.editor.history_dropped = false;
-        a.notify.push("undo history dropped: the shared file changed elsewhere");
-    }
-    if (a.workspace.editor.cursor_overflow) {
-        a.workspace.editor.cursor_overflow = false;
-        a.notify.push("cursor limit: only the first 64 cursors respond");
-    }
-}
-
+/// Case-insensitive path equality for the same-file guard (r5 P2-11 fixed
+/// for real, r6 P2-9): compare UTF-16 CODE UNITS after a BMP fold, because
+/// NTFS case-folds on the wide form. The r5 attempt folded raw UTF-8 bytes
+/// — Latin-1 case pairs live in the continuation bytes (0x80-0xBF), which
+/// no fold branch touches, so every non-ASCII variant still fell through
+/// to save+deleteFile. Paths longer than the stack buffer fall back to an
+/// exact byte compare (registered residual: case-only renames of >1023
+/// UTF-16-unit paths stay unprotected).
 fn utf16UnitUpper(u: u16) u16 {
     if (u >= 'a' and u <= 'z') return u - 32;
     if (u >= 0xE0 and u <= 0xFE and u != 0xF7) return u - 32;
@@ -75,9 +67,13 @@ fn utf16UnitUpper(u: u16) u16 {
 }
 
 fn pathsEqualCaseInsensitive(a_path: []const u8, b_path: []const u8) bool {
-    if (a_path.len != b_path.len) return false;
-    for (a_path, b_path) |ca, cb| {
-        if (utf16UnitUpper(ca) != utf16UnitUpper(cb)) return false;
+    var wa: [1024:0]u16 = undefined;
+    var wb: [1024:0]u16 = undefined;
+    const la = wchar.toUtf16Z(wa[0..], a_path) catch return std.mem.eql(u8, a_path, b_path);
+    const lb = wchar.toUtf16Z(wb[0..], b_path) catch return std.mem.eql(u8, a_path, b_path);
+    if (la != lb) return false;
+    for (wa[0..la], wb[0..lb]) |ua, ub| {
+        if (utf16UnitUpper(ua) != utf16UnitUpper(ub)) return false;
     }
     return true;
 }
@@ -247,14 +243,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .cut => editor_manager.doCut(a, hwnd),
         .paste => editor_manager.doPaste(a, hwnd),
-        .undo => {
-            a.workspace.editor.undo() catch {};
-            selfReportFlags(a); // r5 P3: drift burn / cursor overflow must not be silent
-        },
-        .redo => {
-            a.workspace.editor.redo() catch {};
-            selfReportFlags(a);
-        },
+        .undo => a.workspace.editor.undo() catch {}, // flags surface in afterEdit (r6 P1-4)
+        .redo => a.workspace.editor.redo() catch {},
         .select_word => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
         .select_all => a.workspace.editor.selectAll(),
         .swap_selections => a.workspace.editor.swapSelections(),
@@ -591,10 +581,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
             a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
         },
-        .align_cursors => {
-            a.workspace.editor.alignCursors(a.workspace.buffer) catch {};
-            selfReportFlags(a); // overflow notice fires at the primitive (r5 P1-5)
-        },
+        .align_cursors => a.workspace.editor.alignCursors(a.workspace.buffer) catch {}, // overflow noted at the primitive, surfaced in afterEdit (r6 P1-4)
         .change_case_to_upper => a.workspace.editor.changeCase(a.workspace.buffer, .upper) catch {},
         .change_case_to_lower => a.workspace.editor.changeCase(a.workspace.buffer, .lower) catch {},
         .change_case_to_caps => a.workspace.editor.changeCase(a.workspace.buffer, .caps) catch {},
@@ -638,7 +625,6 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             var out_buf: [33000]u8 = undefined;
             const text = a.workspace.buffer.copyRange(sel.start, sel.end, out_buf[2..]);
             const total = 4 + text.len;
-            if (total >= out_buf.len) return;
             out_buf[0] = '/';
             out_buf[1] = '*';
             out_buf[2 + text.len] = '*';
@@ -756,10 +742,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.workspace.slots.items[a.workspace.active].encoding = enc;
             a.workspace.slots.items[a.workspace.active].mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
             a.workspace.editor.clearUndoRedo();
-            // The new content may be shorter: clamp before the next keystroke
-            // records against a stale cursor (fixes-recheck r4 P3 #h).
-            a.workspace.editor.cursor = @min(a.workspace.editor.cursor, a.workspace.buffer.len);
-            a.workspace.editor.anchor = @min(a.workspace.editor.anchor, a.workspace.buffer.len);
+            // The new content may be shorter: clamp to a CODEPOINT boundary
+            // before the next keystroke records against a stale cursor — a
+            // byte-granular @min could land mid-UTF-8 and split the char
+            // (fixes-recheck r4 P3 #h, codepoint-aware per r6 P3).
+            a.workspace.editor.cursor = editor_manager.clampToCodepoint(a.workspace.buffer, a.workspace.editor.cursor);
+            a.workspace.editor.anchor = editor_manager.clampToCodepoint(a.workspace.buffer, a.workspace.editor.anchor);
         },
         .convert_buffer_to_crlf => {
             if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = true;
