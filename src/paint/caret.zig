@@ -186,4 +186,3 @@ pub fn syncImeFont(a: *App) void {
         a.renderer.imeFontHeight(),
     );
 }
-

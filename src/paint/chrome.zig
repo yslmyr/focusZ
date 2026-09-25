@@ -309,4 +309,3 @@ pub fn drawConfirmDialog(a: *App) void {
         r.drawText(b.label, rect.x + margin, rect.y + (rect.h - r.line_height) / 2.0, text_brush);
     }
 }
-

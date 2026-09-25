@@ -60,8 +60,10 @@ pub fn loadFileEnc(allocator: Allocator, path_w: [*:0]const u16, enc_out: ?*Enco
     }
     buf[read_total] = 0;
     // Encoding detection/conversion (BOM, UTF-8 validation, ACP fallback).
-    if (enc_out) |out| out.* = sniffEncoding(buf[0..read_total]);
-    if (try convertToUtf8(allocator, buf[0..read_total])) |converted| {
+    // Sniff ONCE and pass the tag through (ponytail-audit r2 #5).
+    const enc = sniffEncoding(buf[0..read_total]);
+    if (enc_out) |out| out.* = enc;
+    if (try convertToUtf8(allocator, buf[0..read_total], enc)) |converted| {
         allocator.free(buf);
         return converted;
     }
@@ -344,30 +346,31 @@ fn utf16BytesToUtf8Alloc(allocator: Allocator, bytes: []const u8, comptime big_e
     return utf16ToUtf8Alloc(allocator, units);
 }
 
-/// Detect encoding and convert to UTF-8 when needed.
+/// Convert to UTF-8 per the already-sniffed encoding tag (ponytail-audit r2
+/// #5: the BOM trio used to be checked here AND in sniffEncoding — the
+/// caller always knows the tag, so take it as a parameter).
 /// Returns a newly allocated UTF-8 slice, or null when the input is
 /// already plain UTF-8 (no conversion, caller keeps the original).
-pub fn convertToUtf8(allocator: Allocator, raw: []const u8) FileError!?[]u8 {
+pub fn convertToUtf8(allocator: Allocator, raw: []const u8, enc: Encoding) FileError!?[]u8 {
     if (raw.len == 0) return null;
-    if (isUtf8Bom(raw)) {
-        // strip the BOM, then VALIDATE the rest: a BOM does not make the
-        // following bytes UTF-8, and invalid bytes reaching the renderer's
-        // catch-unreachable UTF-8 walker panicked on the FIRST frame after
-        // opening such a file (rectification re-review #2). Same fallback
-        // as the ACP path: one U+FFFD per bad sequence.
-        const body = raw[3..];
-        if (std.unicode.utf8ValidateSlice(body)) {
-            return allocator.dupe(u8, body) catch error.OutOfMemory;
-        }
-        return sanitizeToUtf8(allocator, body) catch error.OutOfMemory;
+    switch (enc) {
+        .utf8 => return null,
+        .utf8_bom => {
+            // strip the BOM, then VALIDATE the rest: a BOM does not make the
+            // following bytes UTF-8, and invalid bytes reaching the renderer's
+            // catch-unreachable UTF-8 walker panicked on the FIRST frame after
+            // opening such a file (rectification re-review #2). Same fallback
+            // as the ACP path: one U+FFFD per bad sequence.
+            const body = raw[3..];
+            if (std.unicode.utf8ValidateSlice(body)) {
+                return allocator.dupe(u8, body) catch error.OutOfMemory;
+            }
+            return sanitizeToUtf8(allocator, body) catch error.OutOfMemory;
+        },
+        .utf16le => return utf16BytesToUtf8Alloc(allocator, raw[2..], false) catch error.OutOfMemory,
+        .utf16be => return utf16BytesToUtf8Alloc(allocator, raw[2..], true) catch error.OutOfMemory,
+        .acp => {},
     }
-    if (isUtf16LeBom(raw)) {
-        return utf16BytesToUtf8Alloc(allocator, raw[2..], false) catch error.OutOfMemory;
-    }
-    if (isUtf16BeBom(raw)) {
-        return utf16BytesToUtf8Alloc(allocator, raw[2..], true) catch error.OutOfMemory;
-    }
-    if (std.unicode.utf8ValidateSlice(raw)) return null;
     // Not valid UTF-8: assume the system ANSI codepage (e.g. GBK).
     const wbuf = allocator.alloc(u16, raw.len + 1) catch return error.OutOfMemory;
     defer allocator.free(wbuf);
@@ -390,10 +393,7 @@ fn sanitizeToUtf8(allocator: Allocator, raw: []const u8) ![]u8 {
     var i: usize = 0;
     while (i < raw.len) {
         const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
-            out[n] = 0xEF;
-            out[n + 1] = 0xBF;
-            out[n + 2] = 0xBD;
-            n += 3;
+            n += wchar.encodeOrFffd(0xFFFD, out[n..]);
             i += 1;
             continue;
         };
@@ -402,10 +402,7 @@ fn sanitizeToUtf8(allocator: Allocator, raw: []const u8) ![]u8 {
             n += seq_len;
             i += seq_len;
         } else {
-            out[n] = 0xEF;
-            out[n + 1] = 0xBF;
-            out[n + 2] = 0xBD;
-            n += 3;
+            n += wchar.encodeOrFffd(0xFFFD, out[n..]);
             i += 1;
         }
     }

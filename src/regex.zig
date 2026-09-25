@@ -155,7 +155,7 @@ pub const Regex = struct {
 const Parser = struct {
     alloc: Allocator,
     classes: std.ArrayList(*Class) = .empty,
-        arena: std.heap.ArenaAllocator,
+    arena: std.heap.ArenaAllocator,
     pat: []const u8,
     i: usize = 0,
 
@@ -334,7 +334,6 @@ const Parser = struct {
         return self.node(.{ .class = cl });
     }
 };
-
 
 pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Regex {
     // Arena-backed parse (rectification re-review §六 regex): every

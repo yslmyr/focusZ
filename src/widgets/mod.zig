@@ -69,7 +69,7 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
         .mouse_move => editors.mouseMove(a, ev),
         .wheel => if (ev.axis == .horizontal) editors.wheelHorizontal(a, ev) else editors.wheelVertical(a, ev),
         .mouse_leave => editors.mouseLeave(a, ev),
-        .window, .quit, .drag_drop_files => false,
+        .window, .quit => false,
     };
 }
 

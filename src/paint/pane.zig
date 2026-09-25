@@ -557,4 +557,3 @@ pub fn drawPaneScrollbar(a: *App, active: bool) void {
         ); // keep the fade state machine ticking
     }
 }
-

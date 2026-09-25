@@ -11,247 +11,247 @@ const Buffer = @import("../buffer.zig").Buffer;
 const CursorPos = Editor.CursorPos;
 const DeleteDir = Editor.DeleteDir;
 const max_undo_entries = Editor.max_undo_entries;
-    /// Group every push between here and endUndoGroup into one undo step.
-    pub fn beginUndoGroup(self: *Editor) void {
-        self.undo_group = self.next_group;
-        self.next_group +%= 1;
-    }
+/// Group every push between here and endUndoGroup into one undo step.
+pub fn beginUndoGroup(self: *Editor) void {
+    self.undo_group = self.next_group;
+    self.next_group +%= 1;
+}
 
-    pub fn endUndoGroup(self: *Editor) void {
-        self.undo_group = 0;
-    }
+pub fn endUndoGroup(self: *Editor) void {
+    self.undo_group = 0;
+}
 
-    /// Reserve capacity for exactly one more undo record BEFORE a mutation:
-    /// with the slot reserved, the post-mutation push cannot OOM, so the
-    /// record and the mutation are effectively atomic (fixes-recheck P2 #7:
-    /// the two orders each had a half-applied window).
-    /// Entry-point drift check for EDIT primitives (fixes-recheck r5
-    /// P1-2): call BEFORE the op's first own mutation. At that moment any
-    /// serial drift is FOREIGN (sibling pane / wholesale replace since our
-    /// last recorded op) — the whole ledger is stale, drop it and let the
-    /// new edit start a clean one. This closes the laundering window the
-    /// undo/redo-entry-only guard left: sibling mutates → we type → push
-    /// resynced blindly → Ctrl+Z replayed stale offsets.
-    /// NOT inside pushUndo: our own mutate→push sequences would self-trigger
-    /// (the r3 report's trap).
-    /// The burn keeps OUR open group alive (fixes-recheck r6 P2-6):
-    /// composite ops (sortLines/moveLines/replace-all/multi-cursor deletes)
-    /// reach their first primitive AFTER beginUndoGroup — clearing
-    /// undo_group there scattered the rest of the batch into per-record
-    /// undo steps with "text temporarily gone" intermediate states.
-    pub fn checkForeignDrift(self: *Editor) void {
-        if (self.last_seen_serial != self.buffer.edit_serial) {
-            const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
-            const group = self.undo_group;
-            self.clearUndoRedo();
-            self.undo_group = group;
-            if (had_history) {
-                self.history_dropped = true; // surfaced as a notify by afterEdit (empty ledgers have nothing to drop — r6 P3)
-            }
+/// Reserve capacity for exactly one more undo record BEFORE a mutation:
+/// with the slot reserved, the post-mutation push cannot OOM, so the
+/// record and the mutation are effectively atomic (fixes-recheck P2 #7:
+/// the two orders each had a half-applied window).
+/// Entry-point drift check for EDIT primitives (fixes-recheck r5
+/// P1-2): call BEFORE the op's first own mutation. At that moment any
+/// serial drift is FOREIGN (sibling pane / wholesale replace since our
+/// last recorded op) — the whole ledger is stale, drop it and let the
+/// new edit start a clean one. This closes the laundering window the
+/// undo/redo-entry-only guard left: sibling mutates → we type → push
+/// resynced blindly → Ctrl+Z replayed stale offsets.
+/// NOT inside pushUndo: our own mutate→push sequences would self-trigger
+/// (the r3 report's trap).
+/// The burn keeps OUR open group alive (fixes-recheck r6 P2-6):
+/// composite ops (sortLines/moveLines/replace-all/multi-cursor deletes)
+/// reach their first primitive AFTER beginUndoGroup — clearing
+/// undo_group there scattered the rest of the batch into per-record
+/// undo steps with "text temporarily gone" intermediate states.
+pub fn checkForeignDrift(self: *Editor) void {
+    if (self.last_seen_serial != self.buffer.edit_serial) {
+        const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
+        const group = self.undo_group;
+        self.clearUndoRedo();
+        self.undo_group = group;
+        if (had_history) {
+            self.history_dropped = true; // surfaced as a notify by afterEdit (empty ledgers have nothing to drop — r6 P3)
         }
     }
+}
 
-    pub fn reserveUndo(self: *Editor, count: usize) !void {
-        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + count);
-    }
+pub fn reserveUndo(self: *Editor, count: usize) !void {
+    try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + count);
+}
 
-    /// Cap a ledger stack by evicting WHOLE groups from the front (r5 P1-3
-    /// rolling window + r6 P2-5: cutting a CLOSED group at the window edge
-    /// left its head evicted and Ctrl+Z silently half-reverting the op).
-    /// `exempt_group` protects a currently-open group's trailing run — it
-    /// may exceed the cap until it closes (bounded by the single op's size).
-    /// Single prefix move = O(n), not orderedRemove(0) per entry.
-    fn capLedger(self: *Editor, stack: *std.ArrayListUnmanaged(Edit), exempt_group: u32) void {
-        if (stack.items.len <= max_undo_entries) return;
-        var evictable: usize = stack.items.len; // no open group: everything is fair game (front-evicted, tail survives)
-        if (exempt_group != 0) {
-            var g0 = stack.items.len;
-            while (g0 > 0 and stack.items[g0 - 1].group == exempt_group) g0 -= 1;
-            evictable = g0;
-        }
-        // Evict whole groups from the front until back at/under the cap.
-        var k: usize = 0;
-        while (stack.items.len - k > max_undo_entries and k < evictable) {
-            const boundary = stack.items[k].group;
-            k += 1;
-            while (k < evictable and stack.items[k].group == boundary) k += 1;
-        }
-        if (k == 0) return;
-        const items = stack.items;
-        for (items[0..k]) |*oldest| oldest.deinit(self.allocator);
-        std.mem.copyForwards(@TypeOf(items[0]), items[0..], items[k..]);
-        stack.items.len -= k;
+/// Cap a ledger stack by evicting WHOLE groups from the front (r5 P1-3
+/// rolling window + r6 P2-5: cutting a CLOSED group at the window edge
+/// left its head evicted and Ctrl+Z silently half-reverting the op).
+/// `exempt_group` protects a currently-open group's trailing run — it
+/// may exceed the cap until it closes (bounded by the single op's size).
+/// Single prefix move = O(n), not orderedRemove(0) per entry.
+fn capLedger(self: *Editor, stack: *std.ArrayListUnmanaged(Edit), exempt_group: u32) void {
+    if (stack.items.len <= max_undo_entries) return;
+    var evictable: usize = stack.items.len; // no open group: everything is fair game (front-evicted, tail survives)
+    if (exempt_group != 0) {
+        var g0 = stack.items.len;
+        while (g0 > 0 and stack.items[g0 - 1].group == exempt_group) g0 -= 1;
+        evictable = g0;
     }
+    // Evict whole groups from the front until back at/under the cap.
+    var k: usize = 0;
+    while (stack.items.len - k > max_undo_entries and k < evictable) {
+        const boundary = stack.items[k].group;
+        k += 1;
+        while (k < evictable and stack.items[k].group == boundary) k += 1;
+    }
+    if (k == 0) return;
+    const items = stack.items;
+    for (items[0..k]) |*oldest| oldest.deinit(self.allocator);
+    std.mem.copyForwards(@TypeOf(items[0]), items[0..], items[k..]);
+    stack.items.len -= k;
+}
 
-    pub fn pushUndo(self: *Editor, edit_in: Edit) !void {
-        var edit = edit_in;
-        // Standalone edits get a unique group so undo rewinds exactly one;
-        // inside begin/endUndoGroup everything shares the OPEN group id .
-        if (edit.group == 0) {
-            if (self.undo_group != 0) {
-                edit.group = self.undo_group;
-            } else {
-                edit.group = self.next_group;
-                self.next_group +%= 1;
-            }
+pub fn pushUndo(self: *Editor, edit_in: Edit) !void {
+    var edit = edit_in;
+    // Standalone edits get a unique group so undo rewinds exactly one;
+    // inside begin/endUndoGroup everything shares the OPEN group id .
+    if (edit.group == 0) {
+        if (self.undo_group != 0) {
+            edit.group = self.undo_group;
+        } else {
+            edit.group = self.next_group;
+            self.next_group +%= 1;
         }
-        try self.undo_stack.append(self.allocator, edit);
-        capLedger(self, &self.undo_stack, self.undo_group);
-        // OUR mutation is now recorded: resync so the entry-level drift
-        // check only fires on FOREIGN mutations (split-pane siblings on the
-        // shared buffer, reload/convert wholesale replacement) — the read
-        // side of the shared-buffer guard (fixes-recheck r3 P1 / r4 P0-1).
-        self.last_seen_serial = self.buffer.edit_serial;
     }
+    try self.undo_stack.append(self.allocator, edit);
+    capLedger(self, &self.undo_stack, self.undo_group);
+    // OUR mutation is now recorded: resync so the entry-level drift
+    // check only fires on FOREIGN mutations (split-pane siblings on the
+    // shared buffer, reload/convert wholesale replacement) — the read
+    // side of the shared-buffer guard (fixes-recheck r3 P1 / r4 P0-1).
+    self.last_seen_serial = self.buffer.edit_serial;
+}
 
-    /// Drop ALL undo/redo history. For whole-buffer replacements that are
-    /// not edits (reload from disk, indentation conversion): stale records
-    /// would replay against offsets that no longer exist and silently
-    /// corrupt the text (fixes-recheck r2 P3, same family as alignCursors).
-    pub fn clearUndoRedo(self: *Editor) void {
-        for (self.undo_stack.items) |*edit| edit.deinit(self.allocator);
-        self.undo_stack.clearRetainingCapacity();
-        self.clearRedo();
-        self.undo_group = 0;
-        // Extra cursors hold absolute offsets that are just as stale as the
-        // dropped ledger (fixes-recheck r3 P3 #7).
-        self.clearExtraCursors();
-        self.last_seen_serial = self.buffer.edit_serial; // resync: the fresh state is the observed state
-    }
+/// Drop ALL undo/redo history. For whole-buffer replacements that are
+/// not edits (reload from disk, indentation conversion): stale records
+/// would replay against offsets that no longer exist and silently
+/// corrupt the text (fixes-recheck r2 P3, same family as alignCursors).
+pub fn clearUndoRedo(self: *Editor) void {
+    for (self.undo_stack.items) |*edit| edit.deinit(self.allocator);
+    self.undo_stack.clearRetainingCapacity();
+    self.clearRedo();
+    self.undo_group = 0;
+    // Extra cursors hold absolute offsets that are just as stale as the
+    // dropped ledger (fixes-recheck r3 P3 #7).
+    self.clearExtraCursors();
+    self.last_seen_serial = self.buffer.edit_serial; // resync: the fresh state is the observed state
+}
 
-    pub fn clearRedo(self: *Editor) void {
-        for (self.redo_stack.items) |*e| e.deinit(self.allocator);
-        self.redo_stack.clearRetainingCapacity();
-    }
+pub fn clearRedo(self: *Editor) void {
+    for (self.redo_stack.items) |*e| e.deinit(self.allocator);
+    self.redo_stack.clearRetainingCapacity();
+}
 
-    pub fn undo(self: *Editor) !void {
-        // Extra cursors hold absolute byte offsets that this content change
-        // invalidates — keeping them corrupted the next multi-cursor insert
-        // . Drop them; the primary caret lands on the edit.
-        self.clearExtraCursors();
-        // Shared-buffer drift guard (fixes-recheck r4 P0-1: this comparison
-        // is the guard r3 CLAIMED but never wrote): a split-pane sibling or
-        // a wholesale replacement moved the buffer under our ledger — every
-        // recorded offset is stale. Drop the ledger instead of replaying
-        // corrupted offsets.
-        if (self.last_seen_serial != self.buffer.edit_serial) {
-            const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
-            self.clearUndoRedo();
-            if (had_history) self.history_dropped = true; // surfaced by afterEdit (r5 P3; empty ledgers don't notify — r6 P3)
-            return;
-        }
-        if (self.undo_stack.items.len == 0) return;
-        // Reserve BEFORE the first pop (fixes-recheck r5 P2-9): a reserve
-        // OOM after the pop stranded the record — evaporated AND leaked.
-        const group0 = self.undo_stack.items[self.undo_stack.items.len - 1].group;
-        var group_len: usize = 0;
-        for (self.undo_stack.items) |e| {
-            if (e.group == group0) group_len += 1;
-        }
-        try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + group_len);
-        const first = self.undo_stack.pop().?;
-        const group = first.group;
-        try self.applyUndoOne(first);
-        // Rewind the whole group in one Ctrl+Z .
-        while (self.undo_stack.items.len > 0) {
-            if (self.undo_stack.items[self.undo_stack.items.len - 1].group != group) break;
-            const edit = self.undo_stack.pop().?;
-            try self.applyUndoOne(edit);
-        }
-        self.last_seen_serial = self.buffer.edit_serial; // our replay is the observed state now
-        self.dirty = true;
+pub fn undo(self: *Editor) !void {
+    // Extra cursors hold absolute byte offsets that this content change
+    // invalidates — keeping them corrupted the next multi-cursor insert
+    // . Drop them; the primary caret lands on the edit.
+    self.clearExtraCursors();
+    // Shared-buffer drift guard (fixes-recheck r4 P0-1: this comparison
+    // is the guard r3 CLAIMED but never wrote): a split-pane sibling or
+    // a wholesale replacement moved the buffer under our ledger — every
+    // recorded offset is stale. Drop the ledger instead of replaying
+    // corrupted offsets.
+    if (self.last_seen_serial != self.buffer.edit_serial) {
+        const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
+        self.clearUndoRedo();
+        if (had_history) self.history_dropped = true; // surfaced by afterEdit (r5 P3; empty ledgers don't notify — r6 P3)
+        return;
     }
+    if (self.undo_stack.items.len == 0) return;
+    // Reserve BEFORE the first pop (fixes-recheck r5 P2-9): a reserve
+    // OOM after the pop stranded the record — evaporated AND leaked.
+    const group0 = self.undo_stack.items[self.undo_stack.items.len - 1].group;
+    var group_len: usize = 0;
+    for (self.undo_stack.items) |e| {
+        if (e.group == group0) group_len += 1;
+    }
+    try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + group_len);
+    const first = self.undo_stack.pop().?;
+    const group = first.group;
+    try self.applyUndoOne(first);
+    // Rewind the whole group in one Ctrl+Z .
+    while (self.undo_stack.items.len > 0) {
+        if (self.undo_stack.items[self.undo_stack.items.len - 1].group != group) break;
+        const edit = self.undo_stack.pop().?;
+        try self.applyUndoOne(edit);
+    }
+    self.last_seen_serial = self.buffer.edit_serial; // our replay is the observed state now
+    self.dirty = true;
+}
 
-    pub fn applyUndoOne(self: *Editor, edit_in: Edit) !void {
-        var edit = edit_in;
-        defer edit.deinit(self.allocator);
-        // dupe BEFORE the mutation so an OOM cannot leak it (fixes-recheck
-        // r4 P2 #8b: the inline-literal dupe leaked when the append failed).
-        const mirror_text = try self.allocator.dupe(u8, edit.text);
-        errdefer self.allocator.free(mirror_text);
-        switch (edit.kind) {
-            .insert => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
-            .delete => try self.buffer.insert(edit.pos, edit.text),
-        }
-        self.cursor = edit.pos;
-        self.anchor = edit.pos;
-        self.dirty = true; // set per applied step (r6 P3): a mid-group OOM used to leave an applied half unmarked
-        self.last_seen_serial = self.buffer.edit_serial; // per-step resync (r5 P2-8)
-        // The redo mirror KEEPS the record's kind (fixes-recheck r6 P0-1):
-        // applyRedoOne re-applies the original edit (insert => insert,
-        // delete => deleteRange). The old mirror FLIPPED the kind while the
-        // apply side stayed original-semantics — every successful redo ran
-        // the INVERSE operation: redo of an undone insert ate the neighbor
-        // byte, redo of an undone delete duplicated the text (dormant since
-        // the initial commit; no test ever ran a successful redo).
-        try self.redo_stack.append(self.allocator, .{
-            .kind = edit.kind,
-            .pos = edit.pos,
-            .text = mirror_text,
-            .group = edit.group,
-        });
-        capLedger(self, &self.redo_stack, edit.group); // exempt the group UNDER TRANSFER: undoing a >cap group must not truncate the redo side mid-build (self-review catch on r6 P2-8)
+pub fn applyUndoOne(self: *Editor, edit_in: Edit) !void {
+    var edit = edit_in;
+    defer edit.deinit(self.allocator);
+    // dupe BEFORE the mutation so an OOM cannot leak it (fixes-recheck
+    // r4 P2 #8b: the inline-literal dupe leaked when the append failed).
+    const mirror_text = try self.allocator.dupe(u8, edit.text);
+    errdefer self.allocator.free(mirror_text);
+    switch (edit.kind) {
+        .insert => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
+        .delete => try self.buffer.insert(edit.pos, edit.text),
     }
+    self.cursor = edit.pos;
+    self.anchor = edit.pos;
+    self.dirty = true; // set per applied step (r6 P3): a mid-group OOM used to leave an applied half unmarked
+    self.last_seen_serial = self.buffer.edit_serial; // per-step resync (r5 P2-8)
+    // The redo mirror KEEPS the record's kind (fixes-recheck r6 P0-1):
+    // applyRedoOne re-applies the original edit (insert => insert,
+    // delete => deleteRange). The old mirror FLIPPED the kind while the
+    // apply side stayed original-semantics — every successful redo ran
+    // the INVERSE operation: redo of an undone insert ate the neighbor
+    // byte, redo of an undone delete duplicated the text (dormant since
+    // the initial commit; no test ever ran a successful redo).
+    try self.redo_stack.append(self.allocator, .{
+        .kind = edit.kind,
+        .pos = edit.pos,
+        .text = mirror_text,
+        .group = edit.group,
+    });
+    capLedger(self, &self.redo_stack, edit.group); // exempt the group UNDER TRANSFER: undoing a >cap group must not truncate the redo side mid-build (self-review catch on r6 P2-8)
+}
 
-    pub fn redo(self: *Editor) !void {
-        self.clearExtraCursors(); // same staleness argument as undo
-        if (self.last_seen_serial != self.buffer.edit_serial) {
-            const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
-            self.clearUndoRedo();
-            if (had_history) self.history_dropped = true; // surfaced by afterEdit (empty ledgers don't notify — r6 P3)
-            return;
-        }
-        if (self.redo_stack.items.len == 0) return;
-        const rgroup0 = self.redo_stack.items[self.redo_stack.items.len - 1].group;
-        var rgroup_len: usize = 0;
-        for (self.redo_stack.items) |e| {
-            if (e.group == rgroup0) rgroup_len += 1;
-        }
-        try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + rgroup_len);
-        const first = self.redo_stack.pop().?;
-        const group = first.group;
-        try self.applyRedoOne(first);
-        while (self.redo_stack.items.len > 0) {
-            if (self.redo_stack.items[self.redo_stack.items.len - 1].group != group) break;
-            const edit = self.redo_stack.pop().?;
-            try self.applyRedoOne(edit);
-        }
-        self.last_seen_serial = self.buffer.edit_serial;
-        self.dirty = true;
+pub fn redo(self: *Editor) !void {
+    self.clearExtraCursors(); // same staleness argument as undo
+    if (self.last_seen_serial != self.buffer.edit_serial) {
+        const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
+        self.clearUndoRedo();
+        if (had_history) self.history_dropped = true; // surfaced by afterEdit (empty ledgers don't notify — r6 P3)
+        return;
     }
+    if (self.redo_stack.items.len == 0) return;
+    const rgroup0 = self.redo_stack.items[self.redo_stack.items.len - 1].group;
+    var rgroup_len: usize = 0;
+    for (self.redo_stack.items) |e| {
+        if (e.group == rgroup0) rgroup_len += 1;
+    }
+    try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + rgroup_len);
+    const first = self.redo_stack.pop().?;
+    const group = first.group;
+    try self.applyRedoOne(first);
+    while (self.redo_stack.items.len > 0) {
+        if (self.redo_stack.items[self.redo_stack.items.len - 1].group != group) break;
+        const edit = self.redo_stack.pop().?;
+        try self.applyRedoOne(edit);
+    }
+    self.last_seen_serial = self.buffer.edit_serial;
+    self.dirty = true;
+}
 
-    pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
-        var edit = edit_in;
-        defer edit.deinit(self.allocator);
-        // Mirror the applyUndoOne fix (fixes-recheck r5 P2-9c): dupe BEFORE
-        // the mutation with an errdefer, or a redo-append OOM left the just-
-        // deleted text permanently lost with a missing ledger entry.
-        const mirror_text = try self.allocator.dupe(u8, edit.text);
-        errdefer self.allocator.free(mirror_text);
-        switch (edit.kind) {
-            .insert => try self.buffer.insert(edit.pos, edit.text),
-            .delete => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
-        }
-        self.cursor = edit.pos + if (edit.kind == .insert) edit.text.len else 0;
-        self.anchor = self.cursor;
-        self.dirty = true; // set per applied step (r6 P3)
-        // Resync per applied step (fixes-recheck r5 P2-8): a mid-group OOM
-        // used to skip the tail resync while the applied half already moved
-        // the serial — the retry then burned the remaining history.
-        self.last_seen_serial = self.buffer.edit_serial;
-        // Re-applying an edit pushes its record back onto the undo stack in
-        // the ORIGINAL semantics (insert record => it inserted text) — the
-        // redo mirror already kept the kind (r6 P0-1), so push it straight
-        // through and cap like pushUndo does (the redo path used to bypass
-        // the cap entirely — r6 P2-8).
-        try self.undo_stack.append(self.allocator, .{
-            .kind = edit.kind,
-            .pos = edit.pos,
-            .text = mirror_text,
-            .group = edit.group,
-        });
-        capLedger(self, &self.undo_stack, edit.group); // same trailing-run exemption for the group being re-pushed
+pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
+    var edit = edit_in;
+    defer edit.deinit(self.allocator);
+    // Mirror the applyUndoOne fix (fixes-recheck r5 P2-9c): dupe BEFORE
+    // the mutation with an errdefer, or a redo-append OOM left the just-
+    // deleted text permanently lost with a missing ledger entry.
+    const mirror_text = try self.allocator.dupe(u8, edit.text);
+    errdefer self.allocator.free(mirror_text);
+    switch (edit.kind) {
+        .insert => try self.buffer.insert(edit.pos, edit.text),
+        .delete => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
     }
+    self.cursor = edit.pos + if (edit.kind == .insert) edit.text.len else 0;
+    self.anchor = self.cursor;
+    self.dirty = true; // set per applied step (r6 P3)
+    // Resync per applied step (fixes-recheck r5 P2-8): a mid-group OOM
+    // used to skip the tail resync while the applied half already moved
+    // the serial — the retry then burned the remaining history.
+    self.last_seen_serial = self.buffer.edit_serial;
+    // Re-applying an edit pushes its record back onto the undo stack in
+    // the ORIGINAL semantics (insert record => it inserted text) — the
+    // redo mirror already kept the kind (r6 P0-1), so push it straight
+    // through and cap like pushUndo does (the redo path used to bypass
+    // the cap entirely — r6 P2-8).
+    try self.undo_stack.append(self.allocator, .{
+        .kind = edit.kind,
+        .pos = edit.pos,
+        .text = mirror_text,
+        .group = edit.group,
+    });
+    capLedger(self, &self.undo_stack, edit.group); // same trailing-run exemption for the group being re-pushed
+}
 
 test "delete then undo restores text (r5 P0 repro)" {
     // The r4 guard resynced to the PRE-delete serial inside pushUndo; after

@@ -17,7 +17,6 @@ const wchar = @import("wchar.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
 
-
 pub const Mode = enum { commands, files, search, projects, themes, languages };
 
 pub const SearchResult = struct {
@@ -166,39 +165,5 @@ pub const Palette = struct {
     /// (~50%, focus's SHADOW_DARK).
     pub const shadow_peak_alpha: u32 = 0x1C;
     pub const content_radius: f32 = 8.0; // panel corner radius @96dpi
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 };

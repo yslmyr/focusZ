@@ -40,7 +40,6 @@ const VK_OEM_COMMA: u32 = 0xBC;
 const VK_OEM_4: u32 = 0xDB; // [
 const VK_OEM_6: u32 = 0xDD; // ]
 
-
 /// Palette callbacks: the palette passes its App pointer to every host
 /// callback, so these are plain functions again (no context plumbing).
 pub fn paletteCommand(a: *App, cmd: commands.Command) void {
@@ -740,7 +739,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.workspace.editor.dirty = false;
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
             a.workspace.slots.items[a.workspace.active].encoding = enc;
-            a.workspace.slots.items[a.workspace.active].mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
+            a.workspace.slots.items[a.workspace.active].mtime = platform.fileMtime(@ptrCast(&wbuf));
             a.workspace.editor.clearUndoRedo();
             // The new content may be shorter: clamp to a CODEPOINT boundary
             // before the next keystroke records against a stale cursor — a

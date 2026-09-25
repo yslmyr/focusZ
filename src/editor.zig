@@ -167,8 +167,6 @@ pub const Editor = struct {
 
     pub const max_undo_entries = 4096; // bound undo memory on long sessions
 
-
-
     // ---- selection ----
 
     pub fn hasSelection(self: *const Editor) bool {
@@ -187,87 +185,25 @@ pub const Editor = struct {
 
     pub const CursorPos = struct { cursor: usize, anchor: usize, desired_col: usize };
 
-
-
-
-
-
-
-
     // ---- edits ----
-
-
-
 
     /// Backspace at every cursor (bottom-up).
     /// Delete direction shared by backspace/delete-forward (B5).
     pub const DeleteDir = enum { left, right };
 
-
-
-
-
-
-
-
-
-
-
     // ---- line operations (focus's editing commands) ----
-
-
-
-
-
-
 
     pub const indent_unit = "    "; // 4 spaces (focus tab_size)
 
-
-
-
-
-
-
-
-
-
-
-
-
     // ---- cursor movement ----
 
-
-
-
-
-
-
-
-
     // ---- focus command primitives (actions.jai equivalents) ----
-
 
     /// toggle_expand: collapse the selection to its end (focus re-expands on
     /// repeat; we implement the collapse half which is the common need).
     pub fn collapseSelection(self: *Editor) void {
         self.anchor = self.cursor;
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     /// delete/cut to line start or end (clipboard copy + delete).
     pub fn cutToLineStart(self: *Editor, buf: *const Buffer, clipboard: []u8) ![]const u8 {

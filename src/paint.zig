@@ -62,7 +62,6 @@ pub const drawTextInput = @import("paint/primitives.zig").drawTextInput;
 pub const drawScrollbar = @import("paint/primitives.zig").drawScrollbar;
 pub const mulAlpha = @import("paint/primitives.zig").mulAlpha;
 
-
 // ---- strip cache keys (architecture review 2026-09-26, B2) ----
 // ONE key constructor for content strips. The three users used to hash the
 // painter salt with three different formulas (gutter numbers / wrap
@@ -72,14 +71,6 @@ pub const mulAlpha = @import("paint/primitives.zig").mulAlpha;
 const strip_lang_mix: u64 = 0xD6E8FEB86659FD93;
 const strip_seg_mix: u64 = 0x9E3779B97F4A7C15;
 const strip_width_mix: u64 = 0xC2B2AE3D27D4EB4F;
-
-
-
-
-
-
-
-
 
 pub fn ensureBackBuffer(a: *App, hdc: w.HDC, bw: i32, bh: i32) bool {
     const s = a.renderer.backSize();
@@ -140,7 +131,6 @@ fn dumpFrame(a: *App, wpx: i32, hpx: i32) void {
     const text = std.fmt.bufPrint(&nbuf, "{d}x{d}\n", .{ wpx, hpx }) catch return;
     _ = platform.writeFile(@ptrCast(&sbuf), text);
 }
-
 
 // --- A6 re-exports (bodies in paint/{pane,caret,chrome}.zig) ---
 pub const stripHash = pane.stripHash;
@@ -334,34 +324,17 @@ fn drawPaneSplitters(a: *App) void {
 /// lines [scroll_line, lc.line) plus the segment containing the column.
 pub const wrapSegments = viewport.wrapSegments;
 
-
 // ---- caret geometry: the ONE place the caret's client position is computed --
 // The pane body paints the caret block with these coordinates, and the IME
 // anchor (caretClientPos -> platform.setImeCompositionPos) is the same point
 // floored to integers, so the composition window and the candidate list cannot
 // drift away from the caret by construction.
 
-
-
-
 /// Integer client pixel position (what IMM takes; see caretOrigin).
-
-
 /// Prompt of the REPLACE row (the second, stacked bar of the replace overlay).
 pub const replace_prompt = pane.replace_prompt;
 
-
-
-
-
-
-
-
 const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
-
-
-
-
 
 /// Repaint the active pane at the current floating-point scroll position.
 /// Reuse cached text strips, not the previous frame's composited pixels:
@@ -489,12 +462,6 @@ pub fn scrollbarOnlyPaint(a: *App) bool {
     );
 }
 
-
-
-
 // ---- self-drawn confirm dialog (focus draw.jai draw_generic_confirm_dialog) ----
 
 pub const ConfirmRect = struct { x: f32, y: f32, w: f32, h: f32 };
-
-
-

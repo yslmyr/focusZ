@@ -86,4 +86,3 @@ pub fn mulAlpha(argb: u32, opacity: f32) u32 {
     const scaled: f32 = @as(f32, @floatFromInt((argb >> 24) & 0xFF)) * opacity;
     return (argb & 0x00FFFFFF) | (@as(u32, @intFromFloat(scaled)) << 24);
 }
-

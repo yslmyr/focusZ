@@ -827,7 +827,6 @@ pub fn clampScroll(a: *App) void {
 
 /// Bytes per wrap segment for the current pane (avg char width estimate,
 /// UTF-8 boundary snapping happens at segment use).
-
 /// Measure width of the first n UTF-8 bytes of line content (n snapped to char boundary).
 pub fn measurePrefix(a: *App, content: []const u8, n: usize) f32 {
     var w16: [8192]u16 = undefined;

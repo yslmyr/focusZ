@@ -10,7 +10,6 @@ const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const paint_mod = @import("paint/primitives.zig");
 
-
 pub const max_msgs = 3;
 pub const msg_cap = 96;
 
@@ -28,7 +27,6 @@ pub fn truncateCodepoint(text: []const u8, cap: usize) usize {
     }
     return n;
 }
-
 
 /// A message lives hold_ms, then fades over fade_ms.
 const hold_ms: u64 = 2500;

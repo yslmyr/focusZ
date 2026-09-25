@@ -68,8 +68,8 @@ const qpcNow = viewport.qpcNow;
 test {
     // Include main.zig (and its remaining input-frame test) in this root.
     _ = @import("main.zig");
-// main.zig's input-frame/integration tests (A6: moved out of main.zig).
-_ = @import("test_main.zig");
+    // main.zig's input-frame/integration tests (A6: moved out of main.zig).
+    _ = @import("test_main.zig");
 }
 
 test "scroll frames match a clean repaint at fractional positions in both directions" {
@@ -1055,7 +1055,6 @@ test "wrap mode never scrolls horizontally in ensureCursorVisible" {
     try std.testing.expectEqual(@as(f32, 0), a.workspace.editor.viewport.scroll_x);
 }
 
-
 test "wrap fills the editor width with CJK text" {
     // User report: 折行在编辑器中央、撑不满整个编辑器. Byte-count segmentation
     // (cpr bytes calibrated on ASCII digits) wrapped CJK at ~half the width: a
@@ -1078,7 +1077,6 @@ test "wrap fills the editor width with CJK text" {
     try std.testing.expect(w0 >= text_w * 0.85); // fills the editor width
     try std.testing.expect(w0 <= text_w + 1.0); // and does not overflow it
 }
-
 
 test "wrap row table: totals, row->line, click mapping" {
     // The visual-row scroll model: scroll_line (wrap) IS the first visible
@@ -2637,7 +2635,6 @@ test "hit test columns never land inside a UTF-8 sequence" {
     }
 }
 
-
 test "appendSlot failure is a clean no-op (nothing added, nothing popped)" {
     // Regression (rectification re-review #3): appendSlot carried an
     // unconditional `errdefer slots.pop()` from the five-array era — on a
@@ -2839,7 +2836,6 @@ fn buffer_copy(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
     _ = buf.copyRange(0, buf.len, out);
     return out;
 }
-
 
 test "armed save_conflict owns the keyboard like its siblings" {
     // fixes-recheck r2 P1 #1 follow-up: the acceptance round verified this

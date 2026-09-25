@@ -13,7 +13,6 @@ const theme = @import("theme.zig");
 const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
 
-
 const app_mod = @import("app.zig");
 const build_run = @import("build_run.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -619,7 +618,7 @@ pub fn main() !void {
         initial = file_io.loadFileEnc(allocator, @ptrCast(&wbuf), &loaded_enc) catch null;
         if (initial != null) {
             loaded_path = try allocator.dupe(u8, arg_path);
-            loaded_mtime = editor_manager.fileMtime(@ptrCast(&wbuf));
+            loaded_mtime = platform.fileMtime(@ptrCast(&wbuf));
             loaded_encoding = loaded_enc;
         }
     }
@@ -637,7 +636,10 @@ pub fn main() !void {
             // (architecture review 2026-09-23, P1 #1).
             var seen = false;
             for (a.workspace.slots.items[0..i]) |prev| {
-                if (prev.buffer == slot.buffer) { seen = true; break; }
+                if (prev.buffer == slot.buffer) {
+                    seen = true;
+                    break;
+                }
             }
             if (seen) continue;
             slot.buffer.deinit();
@@ -675,7 +677,6 @@ pub fn main() !void {
     a.workspace.active = 0;
     try a.layout.panes.append(allocator, .{ .editor_idx = 0 });
     a.layout.active_pane = 0;
-
 
     // GDI+ init, then upgrade the window renderer to D2D/DWrite when available.
     // The overlay windows (palette/notify) get their own GDI+ renderers in

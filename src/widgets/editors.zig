@@ -215,7 +215,6 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     return .{ .line = line, .col = byte_pos };
 }
 
-
 /// WM_SYSKEYDOWN fall-through (Alt+X palette, Alt+D duplicate lines, Alt+I
 /// cursors, Alt+Z wrap, Alt+Up/Down move lines). Returns false when the key
 /// still belongs to DefWindowProc.

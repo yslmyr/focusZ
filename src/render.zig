@@ -323,7 +323,6 @@ pub const Renderer = struct {
         self.back_h = 0;
     }
 
-
     /// Bind the draw context to the back buffer for one frame.
     pub fn beginBackFrame(self: *Renderer) !void {
         if (self.backend == .d2d) {
@@ -346,7 +345,6 @@ pub const Renderer = struct {
         }
         try self.createForHdc(self.back_dc);
     }
-
 
     /// Copy a rectangle within the back buffer (the integer-pixel
     /// displacement of the scroll fast path).
@@ -444,9 +442,6 @@ pub const Renderer = struct {
         return true;
     }
 
-
-
-
     /// Read the back buffer as ARGB pixels (test verification); caller owns
     /// the slice.
     pub fn readbackPixels(self: *Renderer, alloc: std.mem.Allocator) ![]u32 {
@@ -473,14 +468,6 @@ pub const Renderer = struct {
         for (pixels) |*px| px.* &= 0x00FFFFFF;
         return pixels;
     }
-
-
-
-
-
-
-
-
 
     /// Pop every clip at the backend level, remembering the count so
     /// restoreClips can put them back. Call before any SetTarget.
@@ -516,7 +503,6 @@ pub const Renderer = struct {
         if (status != gdip.Ok) return error.GdiplusFailed;
         self.token = token;
     }
-
 
     /// Delete the font, string format, font collection and every brush.
     /// makeResources calls this before recreating them: live theme preview
@@ -654,13 +640,13 @@ pub const Renderer = struct {
         self.theme_bg = theme.background;
         // Device-loss recovery re-runs makeResources with these.
         self.last_theme = theme;
-    var fam_len: usize = 0;
-    while (fam_len < self.last_family.len - 1 and fallback_family[fam_len] != 0) : (fam_len += 1) {}
-    // recoverDeviceLost re-enters with last_family itself; copying it onto
-    // itself aliases and panics in ReleaseSafe. The buffer already holds
-    // the family in that case, so the copy is only for fresh callers.
-    if (@intFromPtr(fallback_family) != @intFromPtr(&self.last_family))
-        @memcpy(self.last_family[0..fam_len], fallback_family[0..fam_len]);
+        var fam_len: usize = 0;
+        while (fam_len < self.last_family.len - 1 and fallback_family[fam_len] != 0) : (fam_len += 1) {}
+        // recoverDeviceLost re-enters with last_family itself; copying it onto
+        // itself aliases and panics in ReleaseSafe. The buffer already holds
+        // the family in that case, so the copy is only for fresh callers.
+        if (@intFromPtr(fallback_family) != @intFromPtr(&self.last_family))
+            @memcpy(self.last_family[0..fam_len], fallback_family[0..fam_len]);
 
         const dpi = desktopDpi();
         // Physical pixel font size: UnitPixel makes the font size independent
@@ -910,58 +896,6 @@ pub const Renderer = struct {
             @intFromFloat(w),
             @intFromFloat(h),
         );
-    }
-
-    /// Window edge line as a rounded-rect stroke. The Win11 DWM clip rounds
-    /// the window corners, so four straight edge fillRects lose their corner
-    /// pixels and the line breaks exactly at the four corners; a stroked path
-    /// with a matching corner radius stays continuous all the way around.
-    pub fn drawWindowBorder(self: *Renderer, fw: f32, fh: f32, argb: u32) void {
-        if (self.backend == .d2d) {
-            const ctx = self.drawCtx() orelse return;
-            const ew = 1.0 * self.dpi_scale;
-            const inset = ew / 2.0;
-            const r = @max(8.0 * self.dpi_scale - inset, 0.0);
-            const rr = gdip.D2D1_ROUNDED_RECT{
-                .rect = .{ .left = inset, .top = inset, .right = fw - inset, .bottom = fh - inset },
-                .radiusX = r,
-                .radiusY = r,
-            };
-            var b: ?*gdip.ID2D1SolidColorBrush = null;
-            if (asRenderTarget(ctx).lpVtbl[0].CreateSolidColorBrush.?(asRenderTarget(ctx), &argbToColorF(argb), null, &b) != 0) return;
-            defer comRelease(b);
-            asRenderTarget(ctx).lpVtbl[0].DrawRoundedRectangle.?(asRenderTarget(ctx), &rr, asBrush(@ptrCast(b)), ew, null);
-            return;
-        }
-        const g = self.graphics orelse return;
-        const ew = 1.0 * self.dpi_scale; // line thickness (as the old edge fillRects)
-
-        var path: ?*gdip.GpPath = null;
-        if (gdip.GdipCreatePath(gdip.FillModeWinding, &path) != gdip.Ok) return;
-        defer _ = gdip.GdipDeletePath(path);
-        const p = path.?;
-
-        // Inset by half the stroke width so the line lands in the outermost
-        // `ew` pixels, clear of the DWM clip; the corner radius shrinks by the
-        // same amount so the arc tracks the system clip arc.
-        const inset = ew / 2.0;
-        const x0 = inset;
-        const y0 = inset;
-        const x1 = fw - inset;
-        const y1 = fh - inset;
-        // Win11 DWM corner radius: 8px @96dpi, scaling with DPI.
-        const r = @max(8.0 * self.dpi_scale - inset, 0.0);
-
-        _ = gdip.GdipAddPathArc(p, x0, y0, 2.0 * r, 2.0 * r, 180.0, 90.0); // top-left
-        _ = gdip.GdipAddPathArc(p, x1 - 2.0 * r, y0, 2.0 * r, 2.0 * r, 270.0, 90.0); // top-right
-        _ = gdip.GdipAddPathArc(p, x1 - 2.0 * r, y1 - 2.0 * r, 2.0 * r, 2.0 * r, 0.0, 90.0); // bottom-right
-        _ = gdip.GdipAddPathArc(p, x0, y1 - 2.0 * r, 2.0 * r, 2.0 * r, 90.0, 90.0); // bottom-left
-        _ = gdip.GdipClosePathFigure(p);
-
-        var pen: ?*gdip.GpPen = null;
-        if (gdip.GdipCreatePen1(argb, ew, gdip.UnitPixel, &pen) != gdip.Ok) return;
-        defer _ = gdip.GdipDeletePen(pen);
-        _ = gdip.GdipDrawPath(g, pen, p);
     }
 
     /// Filled rounded rectangle (focus draw_rounded_rect) — used for the

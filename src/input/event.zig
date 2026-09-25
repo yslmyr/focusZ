@@ -15,7 +15,6 @@ pub const EventKind = enum(u8) {
     wheel,
     window,
     quit,
-    drag_drop_files,
 };
 
 /// focus Input.Key_Code: ASCII code points for the printable range (A-Z, 0-9,

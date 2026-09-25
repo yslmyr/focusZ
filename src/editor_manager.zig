@@ -165,21 +165,15 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
 // ---- clipboard (CF_UNICODETEXT via Win32) ----
 pub fn clipboardCopy(a: *App, text: []const u8) void {
     if (text.len == 0) return;
-    // Exact UTF-16 sizing: the fixed 64K-unit stack buffer silently
-    // truncated ~128KB+ selections (toUtf16 just stops at the edge) - pasting
-    // that elsewhere lost the tail, and pasting it back + saving overwrote
-    // the file with the truncation (adversarial review r2, P0-4).
-    var units: usize = 0;
-    var it = std.unicode.Utf8Iterator{ .bytes = text, .i = 0 };
-    while (it.nextCodepoint()) |cp| units += if (cp < 0x10000) @as(usize, 1) else 2;
-    if (units == 0) return;
-    // +2 headroom: toUtf16 stops while fewer than 2 units remain, so an
-    // exact-size buffer would drop a trailing surrogate pair.
-    const wbuf = a.allocator.alloc(u16, units + 2) catch return;
-    defer a.allocator.free(wbuf);
-    const n = render.toUtf16(text, wbuf);
-    if (n == 0) return;
-    platform.clipboardWrite(a.window.hwnd, wbuf[0..n]);
+    // Exact-size conversion via std (ponytail-audit r2 #2): the old path
+    // hand-counted UTF-16 units, allocated, then re-encoded — the fixed
+    // 64K-unit stack buffer it replaced had silently truncated ~128KB+
+    // selections (adversarial review r2, P0-4). utf8ToUtf16LeAlloc sizes
+    // internally; .ignore keeps clipboard output valid on any input.
+    const wtext = std.unicode.utf8ToUtf16LeAlloc(a.allocator, text) catch return;
+    defer a.allocator.free(wtext);
+    if (wtext.len == 0) return;
+    platform.clipboardWrite(a.window.hwnd, wtext);
 }
 
 // Context-free clipboard read moved to file_io (the palette imports it
@@ -227,9 +221,6 @@ pub fn rememberClosedEditor(a: *App, path: ?[]u8) void {
 
 /// File metadata is a platform service now (plan §4.1); these forwards keep the
 /// many call sites unchanged.
-pub const fileSize = platform.fileSize;
-pub const fileMtime = platform.fileMtime;
-
 pub fn asyncLoadThread(a: *App) void {
     // page_allocator keeps the big-file load out of the tracked allocator;
     // file_io.loadFile restores BOM/UTF-16/ACP detection the duplicated
@@ -288,7 +279,7 @@ fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
     errdefer a.allocator.free(path_owned);
     const idx = try appendSlot(a, bp, ep, path_owned, .{
         .had_crlf = norm.had_crlf,
-        .mtime = fileMtime(@ptrCast(&a.loader.path)),
+        .mtime = platform.fileMtime(@ptrCast(&a.loader.path)),
     });
     a.workspace.slots.items[idx].encoding = a.loader.encoding;
     activateBuffer(a, a.workspace.slots.items.len - 1);
@@ -327,7 +318,7 @@ pub fn openFile(a: *App, path: []const u8) !void {
     _ = try wchar.toUtf16Z(wbuf[0..], path);
     // Large files load on a background thread to keep the UI responsive;
     // when one is already in flight, load synchronously instead .
-    if (fileSize(@ptrCast(&wbuf)) > async_load_threshold) {
+    if (platform.fileSize(@ptrCast(&wbuf)) > async_load_threshold) {
         if (startAsyncLoad(a, path)) return;
     }
     var sync_encoding: file_io.Encoding = .utf8;
@@ -352,7 +343,7 @@ pub fn openFile(a: *App, path: []const u8) !void {
     // ATOMIC append: on failure the arrays roll back and ownership stays
     // here, so the errdefers above are the single cleanup path (the old
     // destroy-only errdefer also skipped bp.deinit — a leak on OOM).
-    const idx = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = fileMtime(@ptrCast(&wbuf)) });
+    const idx = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = platform.fileMtime(@ptrCast(&wbuf)) });
     a.workspace.slots.items[idx].encoding = sync_encoding;
 
     activateBuffer(a, a.workspace.slots.items.len - 1);
@@ -522,7 +513,7 @@ pub fn checkDiskModification(a: *App) void {
     };
     var wbuf: [1024:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(wbuf[0..], path) catch return;
-    const now_mtime = fileMtime(@ptrCast(&wbuf));
+    const now_mtime = platform.fileMtime(@ptrCast(&wbuf));
     const recorded = a.workspace.slots.items[a.workspace.active].mtime;
     const modified = (now_mtime != null and recorded != null and now_mtime.? != recorded.?);
     if (modified != a.workspace.disk_modified) {
@@ -868,7 +859,7 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
     // the save_conflict dialog and RECORD the slot; the answer re-enters via
     // saveFileOverwrite targeting that slot.
     if (mode == .check) {
-        const now = fileMtime(@ptrCast(&wbuf));
+        const now = platform.fileMtime(@ptrCast(&wbuf));
         if (now != null and slot.mtime != null and now.? != slot.mtime.?) {
             a.save_conflict.show();
             a.save_conflict_slot = idx;
@@ -881,7 +872,7 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
     }
     try file_io.saveBuffer(slot.buffer, @ptrCast(&wbuf), slot.had_crlf);
     slot.editor.dirty = false;
-    slot.mtime = fileMtime(@ptrCast(&wbuf));
+    slot.mtime = platform.fileMtime(@ptrCast(&wbuf));
     // Encoding awareness (re-review #12): a save is always UTF-8 — when the
     // file was NOT loaded as UTF-8 this is a conversion, and it must not be
     // silent.

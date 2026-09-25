@@ -18,7 +18,7 @@ const PaneRect = viewport.PaneRect;
 
 const afterEdit = @import("editor_manager.zig").afterEdit;
 const clampScroll = @import("viewport.zig").clampScroll;
-const fileSize = @import("editor_manager.zig").fileSize;
+const fileSize = @import("platform/mod.zig").fileSize;
 const openFile = @import("editor_manager.zig").openFile;
 const visibleRows = @import("viewport.zig").visibleRows;
 pub fn isBinaryExt(path: []const u8) bool {

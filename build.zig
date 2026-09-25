@@ -4,9 +4,9 @@ const std = @import("std");
 /// user32, shell (drag-drop), common dialogs (Save As), IME, ole, dwm,
 /// and the D2D/DWrite/D3D backend chain).
 const sys_libs = [_][]const u8{
-    "gdi32",   "gdiplus", "user32",  "shell32",
-    "comdlg32", "imm32",  "ole32",   "dwmapi",
-    "d2d1",    "dwrite",  "d3d11",   "dxgi",
+    "gdi32",    "gdiplus", "user32", "shell32",
+    "comdlg32", "imm32",   "ole32",  "dwmapi",
+    "d2d1",     "dwrite",  "d3d11",  "dxgi",
 };
 
 pub fn build(b: *std.Build) void {

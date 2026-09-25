@@ -23,7 +23,6 @@ const clampScroll = viewport.clampScroll;
 const visibleRows = viewport.visibleRows;
 const qpcFreqCached = main.qpcFreqCached;
 
-
 test "one input frame drives the key table, the overlay and the buffer" {
     // P2b-2 guard: the pump collects, runInputFrame drains and dispatches.
     // This exercises the whole chain in-process - key table -> action ->

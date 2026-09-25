@@ -46,7 +46,6 @@ pub const Theme = struct {
     ui_warning: u32 = 0xFFF8AD34,
     ui_error: u32 = 0xFF772222,
     ui_neutral: u32 = 0xFF4C4C4C,
-    window_border: u32 = 0x50_88_88_88, // translucent edge line for the borderless window
     // focus default (config/default.focus-config): FCEDFC26 (RRGGBBAA)
     // -> ARGB 0x26FCEDFC.
     indent_guide: u32 = 0x26_FC_ED_FC,
