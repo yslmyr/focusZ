@@ -131,8 +131,26 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
 
     // Input bar at the bottom (above status bar).
     const bar_y = base_y - bar_h;
+    const stack_top: f32 = if (a.overlay.kind == .replace) base_y - bar_h * 2.0 else bar_y;
+    // Contact shadow cast onto the editor content above the overlay stack
+    // (user report: the bar had no border or shadow and blended into the
+    // text). Same falloff family as the palette shadow: per-band black at
+    // alpha t^2, strongest at the edge, fading upward.
+    const shadow_rows: usize = 8;
+    const shadow_peak: f32 = 0x2E;
+    var srow: usize = 0;
+    while (srow < shadow_rows) : (srow += 1) {
+        const t = @as(f32, @floatFromInt(srow + 1)) / @as(f32, @floatFromInt(shadow_rows));
+        const alpha: u32 = @intFromFloat(shadow_peak * t * t);
+        const ry = stack_top - @as(f32, @floatFromInt(shadow_rows - srow)) * 1.0 * scale;
+        a.renderer.fillRoundRectArgb(0, ry, @as(f32, @floatFromInt(wpx)), 1.0 * scale, 0.0, alpha << 24); // black
+    }
     a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, bar_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
+    // Crisp top border on the whole stack: the 1px gutter hairline alone
+    // read as nothing on low-contrast themes; a dark rule under the shadow
+    // separates the panel from the editor on every theme.
+    a.renderer.fillRoundRectArgb(0, stack_top, @as(f32, @floatFromInt(wpx)), 1.0 * scale, 0.0, 0x50 << 24);
 
     const prompt: []const u8 = caret_mod.overlayPrompt(a.overlay.kind);
     const px = padLeft(
@@ -140,7 +158,7 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
     ) * 2;
     // Replace overlay: two stacked bars (find + replace); Tab switches.
     if (a.overlay.kind == .replace) {
-        const rep_y = base_y - bar_h * 2.0;
+        const rep_y = stack_top;
         a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
         a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
         const rep_prompt: []const u8 = i18n.t(.p_replace);

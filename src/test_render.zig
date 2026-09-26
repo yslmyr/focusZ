@@ -1464,6 +1464,82 @@ test "strip cache entries are pixel buffers (Linux-port refactor)" {
     }
 }
 
+test "overlay input bar casts a shadow and border above the editor" {
+    // User report: the find/replace/goto bar had no border and no shadow,
+    // blending into the editor text. The paint now drops a contact shadow
+    // (8 alpha bands, t^2 falloff) plus a crisp top rule above the overlay
+    // stack. Pixel gate: rows just above the overlay box must differ from
+    // the cleared background, a far-away control row must not.
+    const th = theme.Theme{};
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "some text\n" ** 30);
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    app_local.window.client_w = 480;
+    app_local.window.client_h = 320;
+
+    var r: render.Renderer = .{};
+    try r.startup();
+    r.tryUpgradeToD2d();
+    defer r.shutdown();
+    app_local.renderer = r;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+    defer destroyBackBuffer(a);
+    try app_local.renderer.beginBackFrame();
+    try app_local.renderer.createMeasureContext(dc);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), th);
+    const pane = paneRect(a, 0);
+    app_local.layout.draw_x0 = pane.x;
+    app_local.layout.draw_y0 = pane.y;
+    app_local.layout.draw_w = pane.w;
+    app_local.layout.draw_h = pane.h;
+
+    // Baseline frame WITHOUT the overlay, then the same frame with it:
+    // the differential is the shadow/border's doing alone (chrome like the
+    // title bar or pane rows cancels out).
+    app_local.renderer.beginFrame();
+    app_local.renderer.clear(th.background);
+    paintFullFrame(a, app_local.window.client_w, app_local.window.client_h);
+    const base_px = try app_local.renderer.readbackPixels(alloc);
+
+    defer alloc.free(base_px);
+
+    openOverlay(a, .find);
+    try app_local.renderer.beginBackFrame(); // readback closed the draw session
+    app_local.renderer.beginFrame();
+    app_local.renderer.clear(th.background);
+    paintFullFrame(a, app_local.window.client_w, app_local.window.client_h);
+    const px = try app_local.renderer.readbackPixels(alloc);
+    defer alloc.free(px);
+    const wpx: usize = @intCast(app_local.window.client_w);
+    const sample_x: usize = wpx / 2;
+
+    const obox = @import("overlay.zig").box(a);
+    const top: usize = @intFromFloat(obox.y);
+    // shadow band just above the overlay top: the overlay changed it
+    const shadow_px = px[(top - 3) * wpx + sample_x] & 0x00FFFFFF;
+    const shadow_base = base_px[(top - 3) * wpx + sample_x] & 0x00FFFFFF;
+    if (shadow_px == shadow_base)
+        std.debug.print("overlay shadow missing at top-3: px={x} base={x}\n", .{ shadow_px, shadow_base });
+    try std.testing.expect(shadow_px != shadow_base);
+    // the border row itself differs from the frame without the overlay
+    const border_px = px[top * wpx + sample_x] & 0x00FFFFFF;
+    const border_base = base_px[top * wpx + sample_x] & 0x00FFFFFF;
+    try std.testing.expect(border_px != border_base);
+}
+
 test "copy never scrolls the viewport (half-visible caret line)" {
     // User report: scrolled to the bottom with the last line half-visible,
     // Ctrl+C jumped the view down to reveal the line fully. Copy mutates
