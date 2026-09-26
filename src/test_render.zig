@@ -2550,7 +2550,6 @@ test "IME anchor follows the overlay input row while an overlay is open" {
     a.overlay.kind = .none;
 }
 
-
 test "palette command count agrees with the bilingual filter (zh input)" {
     // The palette omission bug: itemCount tested only the English name
     // while filteredCommands scored both — a Chinese pattern matched N
