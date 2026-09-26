@@ -1,5 +1,32 @@
 # focusZ (Zig + GDI+)
 
+## Linux 移植第 1 步：strip 缓存像素化（2026-09-27）
+
+Linux 移植评估（见对话归档）的第 1 步：**strip 缓存的规范表示从原生
+位图对象改为像素缓冲**。此前 StripEntry 持有 GDI+ GpBitmap /
+D2D ID2D1Bitmap1（后端类型化，软件合成器无法消费）；现在：
+
+- **pixels（[]u32，预乘 ARGB，pitch==w）是规范数据**——Linux 软件
+  后端可直接 memcpy/blend 消费，测试可直接断言墨迹
+- **view 是后端派生的 blit 优化**：GDI+ 用 GdipCreateBitmapFromScan0
+  **零拷贝包**像素缓冲；D2D 在 store 时一次 CreateBitmap 上传，
+  之后逐帧 DrawBitmap 与旧路径等价
+- storeStrip 流程：画入原生 scratch → 读回像素（GDI+ LockBits /
+  D2D CPU_READ staging + Map，复用 readbackPixelsD2d 习语）→ 释放
+  scratch → 从像素派生 view。像素化失败（~never：OOM/LockBits/Map）
+  回落缓存原生 scratch——行不丢，该条目暂失可移植性
+- 释放顺序不变量：view 先于 pixels（GDI+ view 可能别名像素）
+- strip 缓冲用 c_allocator（进程级生命周期，与被替换的 GDI 对象
+  同为非跟踪分配）
+
+**测试门**：strip cache entries are pixel buffers——双后端画 pane 后
+逐条断言 pixels 非空且含墨迹、无一回落原生路径。**注入档案**：禁用
+两个 pixelize → 测试实红（backend 0: 0/8 pixelized）→ 恢复全绿。
+
+验证：test 101/101（+1 strips 单元测试）、test-render 147/147
+（+1，滚动帧/strip 相关既有断言全过——像素化 blit 与原生 blit 视觉
+等价）、check_claims 45/45、check_layers PASS、fmt 零违规；exe 同步。
+
 ## 主字体切换：Fira Code → Cascadia Mono（2026-09-27）
 
 内嵌字体改为 **Cascadia Mono**（OFL，microsoft/cascadia-code，取自

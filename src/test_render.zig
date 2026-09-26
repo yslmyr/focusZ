@@ -1388,6 +1388,82 @@ test "overlay and palette input fields accept clipboard paste" {
     try std.testing.expectEqualStrings("Y", p.text_buf[0..p.text_len]);
 }
 
+test "strip cache entries are pixel buffers (Linux-port refactor)" {
+    // The strip cache's canonical representation is now a tightly-packed
+    // premultiplied-ARGB u32 buffer per entry; the backend "view" (GDI+
+    // zero-copy wrap / D2D one-time upload) is derived at store time.
+    // This is the property a Linux software compositor depends on: paint
+    // a pane, then every cached strip must hold REAL pixels with ink —
+    // not just a native bitmap handle. Both backends are exercised.
+    const th = theme.Theme{};
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+
+    var backend: usize = 0;
+    while (backend < 2) : (backend += 1) {
+        const alloc = std.testing.allocator;
+        var app_local: App = .{};
+        app_local.allocator = alloc;
+        const a: *App = &app_local;
+        defer {
+            app_local.workspace.buffer = undefined;
+            app_local.workspace.editor = undefined;
+        }
+        var buffer = try Buffer.init(alloc, "const alpha = 1;\n" ** 40);
+        defer buffer.deinit();
+        var editor = Editor.init(alloc, &buffer);
+        defer editor.deinit();
+        app_local.workspace.buffer = &buffer;
+        app_local.workspace.editor = &editor;
+        app_local.window.client_w = 480;
+        app_local.window.client_h = 320;
+        editor.cursor = 0;
+        editor.anchor = 0;
+
+        var r: render.Renderer = .{};
+        try r.startup();
+        if (backend == 0) r.tryUpgradeToD2d();
+        defer r.shutdown();
+        app_local.renderer = r;
+        try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
+        defer destroyBackBuffer(a);
+        try app_local.renderer.beginBackFrame();
+        try app_local.renderer.createMeasureContext(dc);
+        try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), th);
+        const pane = paneRect(a, 0);
+        app_local.layout.draw_x0 = pane.x;
+        app_local.layout.draw_y0 = pane.y;
+        app_local.layout.draw_w = pane.w;
+        app_local.layout.draw_h = pane.h;
+        app_local.renderer.beginFrame();
+        app_local.renderer.clear(th.background);
+        drawPaneBody(a, true);
+        app_local.renderer.flushGraphics();
+
+        var entries: usize = 0;
+        var pixelized: usize = 0;
+        var inked: usize = 0;
+        for (&app_local.renderer.strip_cache) |*e| {
+            if (e.view == null) continue;
+            entries += 1;
+            if (e.pixels) |p| {
+                pixelized += 1;
+                for (p) |px| {
+                    if ((px & 0xFF000000) != 0) {
+                        inked += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (entries == 0) std.debug.print("backend {d}: no strips cached (paint did not reach strips)\n", .{backend});
+        try std.testing.expect(entries > 0);
+        if (pixelized != entries) std.debug.print("backend {d}: {d}/{d} entries fell back to native-only\n", .{ backend, pixelized, entries });
+        try std.testing.expectEqual(entries, pixelized);
+        try std.testing.expectEqual(entries, inked);
+    }
+}
+
 test "copy never scrolls the viewport (half-visible caret line)" {
     // User report: scrolled to the bottom with the last line half-visible,
     // Ctrl+C jumped the view down to reveal the line fully. Copy mutates
