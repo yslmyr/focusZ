@@ -137,6 +137,11 @@ pub const Renderer = struct {
     graphics: ?*gdip.GpGraphics = null, // draw context (per-paint, memory DC)
     measure_graphics: ?*gdip.GpGraphics = null, // measure context (long-lived, window DC)
     font: ?*gdip.GpFont = null,
+    /// GDI+ has NO automatic font fallback (unlike the DWrite chain): the
+    /// GDI+-only surfaces (palette, notify) need an explicit CJK font for
+    /// Chinese rows/prompts, or the runs draw blank. Null when no system
+    /// CJK family resolves (degenerate machine: runs fall back to self.font).
+    cjk_font: ?*gdip.GpFont = null,
     string_format: ?*gdip.GpStringFormat = null, // GenericTypographic
     font_collection: ?*gdip.GpFontCollection = null, // private collection holding Fira Code
     line_height: f32 = 0, // computed from font metrics * scale
@@ -539,6 +544,8 @@ pub const Renderer = struct {
             self.text_format = null;
         }
         if (self.font) |ft| _ = gdip.GdipDeleteFont(ft);
+        if (self.cjk_font) |ft| _ = gdip.GdipDeleteFont(ft);
+        self.cjk_font = null;
         self.font = null;
         if (self.string_format) |sf| _ = gdip.GdipDeleteStringFormat(sf);
         self.string_format = null;
@@ -698,11 +705,14 @@ pub const Renderer = struct {
         if (gdip.GdipPrivateAddMemoryFont(collection, @ptrCast(&text.cascadia_mono_ttf), @intCast(text.cascadia_mono_ttf.len)) != gdip.Ok)
             return error.GdiplusFailed;
 
-        // Family: "Fira Code" from the private collection; fallback to system font.
+        // Family: the embedded asset's family from the private collection;
+        // fallback to the system font of the same name (font switch 6306f0d
+        // left a stale "Fira Code" here - the lookup failed silently and the
+        // system fallback family carried the GDI+ path).
         var family: ?*gdip.GpFontFamily = null;
-        var fira_name_buf: [64:0]u16 = @splat(0);
-        _ = try wchar.toUtf16Z(fira_name_buf[0..], "Fira Code");
-        if (gdip.GdipCreateFontFamilyFromName(@ptrCast(&fira_name_buf), collection, &family) != gdip.Ok) {
+        var emb_name_buf: [64:0]u16 = @splat(0);
+        _ = try wchar.toUtf16Z(emb_name_buf[0..], "Cascadia Mono");
+        if (gdip.GdipCreateFontFamilyFromName(@ptrCast(&emb_name_buf), collection, &family) != gdip.Ok) {
             if (gdip.GdipCreateFontFamilyFromName(fallback_family, null, &family) != gdip.Ok)
                 return error.GdiplusFailed;
         }
@@ -713,6 +723,27 @@ pub const Renderer = struct {
         // drawChunk mirrors the D2D path (which centers the DWrite line box).
         _ = gdip.GdipGetFontHeightGivenDPI(self.font, dpi, &self.gdip_line_h);
         if (self.gdip_line_h <= 0) self.gdip_line_h = font_size_px;
+
+        // Explicit CJK fallback font (same candidate order as the DWrite
+        // chain in render/text.zig, resolved in the SYSTEM collection).
+        {
+            const cjk_candidates = [_][*:0]const u16{
+                std.unicode.utf8ToUtf16LeStringLiteral("Microsoft YaHei"),
+                std.unicode.utf8ToUtf16LeStringLiteral("Microsoft YaHei UI"),
+                std.unicode.utf8ToUtf16LeStringLiteral("Noto Sans CJK SC"),
+                std.unicode.utf8ToUtf16LeStringLiteral("SimSun"),
+                std.unicode.utf8ToUtf16LeStringLiteral("Yu Gothic UI"),
+                std.unicode.utf8ToUtf16LeStringLiteral("Malgun Gothic"),
+            };
+            for (cjk_candidates) |cname| {
+                var cfam: ?*gdip.GpFontFamily = null;
+                if (gdip.GdipCreateFontFamilyFromName(cname, null, &cfam) == gdip.Ok) {
+                    _ = gdip.GdipCreateFont(cfam.?, font_size_px, gdip.FontStyleRegular, gdip.UnitPixel, &self.cjk_font);
+                    _ = gdip.GdipDeleteFontFamily(cfam.?);
+                    break;
+                }
+            }
+        }
 
         // Tab stops every 4 em so tabs align to columns (tab_size = 4).
         var tab_stops: [16]f32 = undefined;
@@ -1033,7 +1064,7 @@ pub const Renderer = struct {
         var n: usize = 0;
         while (it.nextCodepoint()) |cp| {
             if (n + 2 >= buf.len) {
-                xi += self.drawChunk(buf[0..n], xi, y, brush);
+                xi += self.drawChunkSplit(buf[0..n], xi, y, brush);
                 n = 0;
             }
             if (cp < 0x10000) {
@@ -1046,12 +1077,34 @@ pub const Renderer = struct {
                 n += 2;
             }
         }
-        if (n > 0) xi += self.drawChunk(buf[0..n], xi, y, brush);
+        if (n > 0) xi += self.drawChunkSplit(buf[0..n], xi, y, brush);
         return xi - x;
     }
 
-    /// Draw one UTF-16 chunk; returns its measured width.
+    /// One buffer flush: D2D draws it whole (the format carries the DWrite
+    /// fallback chain); GDI+ has NO fallback, so the run is split into
+    /// Latin/CJK segments drawn with their own fonts.
+    fn drawChunkSplit(self: *Renderer, chunk: []const u16, x: f32, y: f32, brush: ?Brush) f32 {
+        if (self.backend == .d2d or self.cjk_font == null) return self.drawChunk(chunk, x, y, brush);
+        var xi = x;
+        var i: usize = 0;
+        while (i < chunk.len) {
+            const cjk = text.unitNeedsCjk(chunk[i]);
+            var j = i + 1;
+            while (j < chunk.len and text.unitNeedsCjk(chunk[j]) == cjk) : (j += 1) {}
+            xi += self.drawChunkF(chunk[i..j], xi, y, brush, if (cjk) self.cjk_font else self.font);
+            i = j;
+        }
+        return xi - x;
+    }
+
+    /// Draw one UTF-16 chunk with the primary font; returns its width.
     fn drawChunk(self: *Renderer, chunk: []const u16, x: f32, y: f32, brush: ?Brush) f32 {
+        return self.drawChunkF(chunk, x, y, brush, null);
+    }
+
+    /// Draw one UTF-16 chunk; `font` overrides the GDI+ font (CJK runs).
+    fn drawChunkF(self: *Renderer, chunk: []const u16, x: f32, y: f32, brush: ?Brush, font: ?*gdip.GpFont) f32 {
         if (self.backend == .d2d) {
             const ctx = self.drawCtx() orelse return 0;
             const fmt = self.text_format orelse return 0;
@@ -1087,7 +1140,7 @@ pub const Renderer = struct {
             self.graphics,
             chunk.ptr,
             @intCast(chunk.len),
-            self.font,
+            font orelse self.font,
             &rect,
             self.string_format,
             @ptrCast(brush),

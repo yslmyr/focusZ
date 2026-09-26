@@ -358,6 +358,43 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     }
 }
 
+test "gdi+ surfaces render CJK through the fallback font (palette/notify)" {
+    // The palette and the notify strip own GDI+-ONLY renderers (layered
+    // windows need the GDI+ DIB). GDI+ has NO automatic font fallback, so a
+    // CJK run in Cascadia Mono drew BLANK there — Chinese command names and
+    // prompts only materialized on the D2D path. The explicit second font
+    // (renderer.cjk_font) plus per-run splitting fixes both surfaces.
+    const th = theme.Theme{};
+    var r: render.Renderer = .{};
+    try r.startup();
+    defer r.shutdown(); // deliberately NO d2d upgrade: exercises the GDI+ path
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
+    defer r.destroyBackBuffer();
+    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), th);
+    try std.testing.expect(r.backend != .d2d);
+    try std.testing.expect(r.cjk_font != null); // test machine resolves a CJK family
+
+    try r.beginBackFrame(); // creates the frame Graphics for GDI+ drawing
+    r.beginFrame();
+    r.clear(th.background);
+    _ = r.drawText("中文命令", 4, 4, r.white_brush);
+    // Measurement must use the CJK font's advances too (caret/column math)
+    // — measured while the frame Graphics is alive (before the readback).
+    const cjk_w = r.measureText("中文测试");
+    const px = try r.readbackPixels(std.testing.allocator);
+    defer std.testing.allocator.free(px);
+    var ink: usize = 0;
+    for (px) |p| {
+        if ((p & 0x00FFFFFF) != (th.background & 0x00FFFFFF)) ink += 1;
+    }
+    if (ink <= 200 or cjk_w <= 4.0 * r.line_height * 0.5)
+        std.debug.print("gdi+ cjk ink={d} cjk_w={d}\n", .{ ink, cjk_w });
+    try std.testing.expect(cjk_w > 4.0 * r.line_height * 0.5);
+    try std.testing.expect(ink > 200); // four dense han glyphs, not blanks
+}
+
 test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
     // The c9 migration listed "DWrite solves font fallback (CJK/emoji)" as
     // a goal, but the original port built the text format on the embedded-

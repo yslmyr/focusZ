@@ -429,6 +429,14 @@ pub fn fallbackGlyphAvailable(cp: u21) bool {
     return has != 0;
 }
 
+/// UTF-16 unit the Latin font cannot cover: the CJK blocks up
+/// (kana/hangul/han/fullwidth) plus surrogate halves (astral/emoji) route
+/// to the GDI+ CJK font — the same cut the DWrite fallback chain covers
+/// with its mappings.
+pub fn unitNeedsCjk(u: u16) bool {
+    return u >= 0x2E80 or (u >= 0xD800 and u <= 0xDFFF);
+}
+
 /// Measure the width of the first n UTF-16 code units (cached). The cache
 /// lives on the Renderer (see Renderer.measure_cache): widths depend only on
 /// (font, format), which are fixed between makeResources calls.
@@ -451,10 +459,22 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
         }
     } else {
         const g = self.measure_graphics orelse self.graphics orelse return 0;
-        var rect = gdip.RectF{ .X = 0, .Y = 0, .Width = 100000.0, .Height = 100000.0 };
-        var out_rect = gdip.RectF{ .X = 0, .Y = 0, .Width = 0, .Height = 0 };
-        _ = gdip.GdipMeasureString(g, @ptrCast(buf.ptr), @intCast(@min(n, buf.len)), self.font, &rect, self.string_format, &out_rect, null, null);
-        width = out_rect.Width;
+        const run = units;
+        // GDI+ has no font fallback: split the run so CJK segments measure
+        // with the CJK font (caret/column math must match what was drawn —
+        // drawChunkSplit uses the same predicate).
+        var i: usize = 0;
+        while (i < run.len) {
+            const cjk = unitNeedsCjk(run[i]);
+            var j = i + 1;
+            while (j < run.len and unitNeedsCjk(run[j]) == cjk) : (j += 1) {}
+            const font = if (cjk) (self.cjk_font orelse self.font) else self.font;
+            var rect = gdip.RectF{ .X = 0, .Y = 0, .Width = 100000.0, .Height = 100000.0 };
+            var out_rect = gdip.RectF{ .X = 0, .Y = 0, .Width = 0, .Height = 0 };
+            _ = gdip.GdipMeasureString(g, @ptrCast(run[i..j].ptr), @intCast(j - i), font, &rect, self.string_format, &out_rect, null, null);
+            width += out_rect.Width;
+            i = j;
+        }
     }
     self.measure_cache[slot] = .{ .hash = h, .width = width };
     return width;
