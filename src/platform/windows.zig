@@ -964,3 +964,118 @@ pub fn getDIBits(hdc: Hdc, bmp: w.HBITMAP, start: u32, lines: u32, bits: ?*anyop
 pub fn setWindowText(h: Handle, text: [*:0]const u16) w.BOOL {
     return w.SetWindowTextW(h, text);
 }
+/// Map a focus key name to a Win32 virtual key (focus's STRING_TO_CODE_MAP,
+/// Windows subset). Single characters map to themselves.
+pub fn keyNameToVk(name: []const u8) ?u32 {
+    const pairs = .{
+        .{ "ArrowUp", @as(u32, w.VK_UP) },
+        .{ "ArrowDown", @as(u32, w.VK_DOWN) },
+        .{ "ArrowLeft", @as(u32, w.VK_LEFT) },
+        .{ "ArrowRight", @as(u32, w.VK_RIGHT) },
+        .{ "Escape", @as(u32, w.VK_ESCAPE) },
+        .{ "Delete", @as(u32, w.VK_DELETE) },
+        .{ "Insert", @as(u32, 0x2D) },
+        .{ "End", @as(u32, w.VK_END) },
+        .{ "Home", @as(u32, w.VK_HOME) },
+        .{ "Backspace", @as(u32, w.VK_BACK) },
+        .{ "PageUp", @as(u32, w.VK_PRIOR) },
+        .{ "PageDown", @as(u32, w.VK_NEXT) },
+        .{ "Enter", @as(u32, w.VK_RETURN) },
+        .{ "Return", @as(u32, w.VK_RETURN) },
+        .{ "Tab", @as(u32, w.VK_TAB) },
+        .{ "Space", @as(u32, 0x20) },
+        .{ "Plus", @as(u32, w.VK_OEM_PLUS) },
+        .{ "Minus", @as(u32, w.VK_OEM_MINUS) },
+        .{ "Comma", @as(u32, 0xBC) },
+        .{ "Period", @as(u32, 0xBE) },
+        .{ "Slash", @as(u32, 0xBF) },
+        .{ "Backslash", @as(u32, 0xDC) },
+        .{ "OpenBracket", @as(u32, 0xDB) },
+        .{ "CloseBracket", @as(u32, 0xDD) },
+        .{ "Semicolon", @as(u32, 0xBA) },
+        .{ "Apostrophe", @as(u32, 0xDE) },
+        .{ "F1", @as(u32, w.VK_F1) },
+        .{ "F2", @as(u32, w.VK_F2) },
+        .{ "F3", @as(u32, w.VK_F3) },
+        .{ "F4", @as(u32, w.VK_F4) },
+        .{ "F5", @as(u32, w.VK_F5) },
+        .{ "F6", @as(u32, w.VK_F6) },
+        .{ "F7", @as(u32, w.VK_F7) },
+        .{ "F8", @as(u32, w.VK_F8) },
+        .{ "F9", @as(u32, w.VK_F9) },
+        .{ "F10", @as(u32, w.VK_F10) },
+        .{ "F11", @as(u32, w.VK_F11) },
+        .{ "F12", @as(u32, w.VK_F12) },
+    };
+    inline for (pairs) |p| {
+        if (std.ascii.eqlIgnoreCase(name, p[0])) return p[1];
+    }
+    if (name.len == 1) {
+        const c = std.ascii.toUpper(name[0]);
+        if ((c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) return c;
+        // OEM punctuation as itself
+        return switch (c) {
+            '+' => w.VK_OEM_PLUS,
+            '-' => w.VK_OEM_MINUS,
+            ',' => 0xBC,
+            '.' => 0xBE,
+            '/' => 0xBF,
+            '[' => 0xDB,
+            ']' => 0xDD,
+            ';' => 0xBA,
+            '\'' => 0xDE,
+            '\\' => 0xDC,
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// Write a whole small file (CREATE_ALWAYS: truncate). The pref/session
+/// writers used to repeat the CreateFileW/WriteFile/CloseHandle quintet
+/// inline in core files (theme_manager, actions, editor_manager).
+pub fn writeSmallFile(path_w: [*:0]const u16, bytes: []const u8) bool {
+    const handle = w.CreateFileW(path_w, w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+    if (handle == w.INVALID_HANDLE_VALUE) return false;
+    defer _ = w.CloseHandle(handle);
+    var written: u32 = 0;
+    _ = w.WriteFile(handle, bytes.ptr, @intCast(bytes.len), &written, null);
+    return true;
+}
+
+/// GetSaveFileNameW wrapped whole: the platform owns the OPENFILENAMEW
+/// idiom (double-NUL filter list, wide buffers, OFN_OVERWRITEPROMPT) and
+/// the wide->UTF-8 conversion. Returns a heap path the caller owns, or
+/// null on cancel/failure.
+pub fn saveFileDialog(alloc: std.mem.Allocator, owner: Handle, default_name: []const u8) ?[]u8 {
+    const wchar = @import("../wchar.zig");
+    var file_buf: [1024]u16 = @splat(0);
+    _ = wchar.toUtf16Z(file_buf[0..], default_name) catch return null;
+    var filter: [64]u16 = @splat(0);
+    _ = wchar.toUtf16Z(filter[0..], "All Files (*.*)") catch return null; // trailing zeros complete the double-NUL filter list
+
+    var ofn = std.mem.zeroes(w.OPENFILENAMEW);
+    ofn.lStructSize = @sizeOf(w.OPENFILENAMEW);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = &file_buf;
+    ofn.nMaxFile = file_buf.len;
+    ofn.lpstrFilter = &filter;
+    ofn.Flags = 0x2; // OFN_OVERWRITEPROMPT
+    if (w.GetSaveFileNameW(&ofn) == 0) return null; // cancelled
+    var flen: usize = 0;
+    while (flen < file_buf.len and file_buf[flen] != 0) flen += 1;
+    return std.unicode.utf16LeToUtf8Alloc(alloc, file_buf[0..flen]) catch null;
+}
+
+/// App-private window message for the async loader's completion post.
+pub const wm_app_load_done = w.WM_APP + 1;
+
+/// Where theme files live relative to the working directory (Windows
+/// install layout: the exe sits in zig-out/bin or the install dir).
+pub const theme_search_dirs = [_][]const u8{ "themes", "..\\themes", "..\\..\\themes", "config\\themes", "..\\config\\themes", "..\\..\\config\\themes" };
+
+/// Config-file candidates relative to the working directory.
+pub const config_search_dirs = [_][]const u8{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" };
+
+/// The shipped default config, relative to the working directory.
+pub const default_config_rel = "..\\config\\default.focus-config";

@@ -660,11 +660,7 @@ pub fn saveSession(a: *App) void {
     const buf = list.items;
     var wname: [64:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return;
-    const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
-    if (handle == w.INVALID_HANDLE_VALUE) return;
-    defer _ = platform.closeHandle(handle);
-    var written: u32 = 0;
-    _ = platform.writeHandle(handle, buf.ptr, @intCast(n), &written, null);
+    _ = platform.writeSmallFile(@ptrCast(&wname), buf[0..n]);
 }
 
 pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u8, active: usize } {
@@ -792,29 +788,11 @@ pub fn cleanupGlobals(a: *App) void {
     }
 }
 
-/// GetSaveFileNameW dialog; returns a heap path the caller owns, or null.
+/// Save-as dialog; returns a heap path the caller owns, or null.
 pub fn promptSaveAs(a: *App) ?[]u8 {
-    var file_buf: [1024]u16 = @splat(0);
-    _ = wchar.toUtf16Z(file_buf[0..], "untitled.txt") catch return null;
-    var filter: [64]u16 = @splat(0);
-    _ = wchar.toUtf16Z(filter[0..], "All Files (*.*)") catch return null; // trailing zeros complete the double-NUL filter list
-
-    var ofn = std.mem.zeroes(w.OPENFILENAMEW);
-    ofn.lStructSize = @sizeOf(w.OPENFILENAMEW);
-    ofn.hwndOwner = a.window.hwnd;
-    ofn.lpstrFile = &file_buf;
-    ofn.nMaxFile = file_buf.len;
-    ofn.lpstrFilter = &filter;
-    ofn.Flags = 0x2; // OFN_OVERWRITEPROMPT
-    if (platform.getSaveFileNameW(&ofn) == 0) return null; // cancelled
-    var flen: usize = 0;
-    while (flen < file_buf.len and file_buf[flen] != 0) flen += 1;
-    return file_io.utf16ToUtf8Alloc(a.allocator, file_buf[0..flen]) catch null;
+    return platform.saveFileDialog(a.allocator, a.window.hwnd, "untitled.txt");
 }
 
-/// Conflict policy for a save: .check arms the save-conflict dialog when
-/// the file changed on disk; .overwrite skips the check (the dialog's
-/// explicit Overwrite answer).
 const SaveConflict = enum { check, overwrite };
 
 pub fn saveFile(a: *App) !void {

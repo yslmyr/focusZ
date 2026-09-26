@@ -18,7 +18,6 @@ const build = @import("build_system.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
-const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 /// One parsed [[keymap]] line. The type lives in the event layer
@@ -64,73 +63,6 @@ fn freeDefaultsStrings(alloc: std.mem.Allocator, cmd: *build.BuildCommandCfg) vo
     }
 }
 
-/// Map a focus key name to a Win32 virtual key (focus's STRING_TO_CODE_MAP,
-/// Windows subset). Single characters map to themselves.
-fn keyNameToVk(name: []const u8) ?u32 {
-    const pairs = .{
-        .{ "ArrowUp", @as(u32, w.VK_UP) },
-        .{ "ArrowDown", @as(u32, w.VK_DOWN) },
-        .{ "ArrowLeft", @as(u32, w.VK_LEFT) },
-        .{ "ArrowRight", @as(u32, w.VK_RIGHT) },
-        .{ "Escape", @as(u32, w.VK_ESCAPE) },
-        .{ "Delete", @as(u32, w.VK_DELETE) },
-        .{ "Insert", @as(u32, 0x2D) },
-        .{ "End", @as(u32, w.VK_END) },
-        .{ "Home", @as(u32, w.VK_HOME) },
-        .{ "Backspace", @as(u32, w.VK_BACK) },
-        .{ "PageUp", @as(u32, w.VK_PRIOR) },
-        .{ "PageDown", @as(u32, w.VK_NEXT) },
-        .{ "Enter", @as(u32, w.VK_RETURN) },
-        .{ "Return", @as(u32, w.VK_RETURN) },
-        .{ "Tab", @as(u32, w.VK_TAB) },
-        .{ "Space", @as(u32, 0x20) },
-        .{ "Plus", @as(u32, w.VK_OEM_PLUS) },
-        .{ "Minus", @as(u32, w.VK_OEM_MINUS) },
-        .{ "Comma", @as(u32, 0xBC) },
-        .{ "Period", @as(u32, 0xBE) },
-        .{ "Slash", @as(u32, 0xBF) },
-        .{ "Backslash", @as(u32, 0xDC) },
-        .{ "OpenBracket", @as(u32, 0xDB) },
-        .{ "CloseBracket", @as(u32, 0xDD) },
-        .{ "Semicolon", @as(u32, 0xBA) },
-        .{ "Apostrophe", @as(u32, 0xDE) },
-        .{ "F1", @as(u32, w.VK_F1) },
-        .{ "F2", @as(u32, w.VK_F2) },
-        .{ "F3", @as(u32, w.VK_F3) },
-        .{ "F4", @as(u32, w.VK_F4) },
-        .{ "F5", @as(u32, w.VK_F5) },
-        .{ "F6", @as(u32, w.VK_F6) },
-        .{ "F7", @as(u32, w.VK_F7) },
-        .{ "F8", @as(u32, w.VK_F8) },
-        .{ "F9", @as(u32, w.VK_F9) },
-        .{ "F10", @as(u32, w.VK_F10) },
-        .{ "F11", @as(u32, w.VK_F11) },
-        .{ "F12", @as(u32, w.VK_F12) },
-    };
-    inline for (pairs) |p| {
-        if (std.ascii.eqlIgnoreCase(name, p[0])) return p[1];
-    }
-    if (name.len == 1) {
-        const c = std.ascii.toUpper(name[0]);
-        if ((c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) return c;
-        // OEM punctuation as itself
-        return switch (c) {
-            '+' => w.VK_OEM_PLUS,
-            '-' => w.VK_OEM_MINUS,
-            ',' => 0xBC,
-            '.' => 0xBE,
-            '/' => 0xBF,
-            '[' => 0xDB,
-            ']' => 0xDD,
-            ';' => 0xBA,
-            '\'' => 0xDE,
-            '\\' => 0xDC,
-            else => null,
-        };
-    }
-    return null;
-}
-
 fn actionByName(name: []const u8) ?commands.CommandId {
     for (commands.all_commands) |cmd| {
         if (std.mem.eql(u8, cmd.name, name)) return cmd.id;
@@ -163,7 +95,7 @@ pub fn parseKeyCombo(key_str: []const u8) ?build.KeyCombo {
         } else return null; // unknown modifier
         rest = rest[dash + 1 ..];
     }
-    const vk = keyNameToVk(rest) orelse return null;
+    const vk = platform.keyNameToVk(rest) orelse return null;
     return .{ .vk = vk, .ctrl = ctrl, .shift = shift, .alt = alt };
 }
 
@@ -367,7 +299,7 @@ pub fn loadConfig(a: *App) void {
         }
     }
     const cwd_is_exe = if (cwd_opt) |c| (exe_dir != null and std.mem.eql(u8, c, exe_dir.?)) else false;
-    for ([_][]const u8{ "global.focus-config", "focus-config", "..\\focus-config", "..\\global.focus-config" }) |rel| {
+    for (platform.config_search_dirs) |rel| {
         if (cwd_is_exe and (std.mem.eql(u8, rel, "global.focus-config") or std.mem.eql(u8, rel, "focus-config"))) continue;
         const owned = alloc.dupe(u8, rel) catch continue;
         cand.append(alloc, owned) catch alloc.free(owned);
@@ -514,7 +446,7 @@ test "parse settings and keymap bindings" {
     try std.testing.expect(b0.ctrl and b0.shift and !b0.alt);
     const b1 = cfg.bindings.items[1];
     try std.testing.expectEqual(commands.CommandId.quit, b1.action);
-    try std.testing.expectEqual(@as(u32, w.VK_F4), b1.vk);
+    try std.testing.expectEqual(platform.keyNameToVk("F4").?, b1.vk);
     try std.testing.expect(b1.alt and !b1.ctrl and !b1.shift);
 }
 
@@ -556,7 +488,7 @@ test "parse [[build commands]] with defaults inheritance and key_binding" {
     try std.testing.expectEqualStrings("zig-out/bin/focusZ.exe", c1.run_command);
     try std.testing.expectEqualStrings("..", c1.build_working_dir); // same snapshot
     try std.testing.expectEqual(@as(usize, 1), cfg.build_key_bindings.items.len);
-    try std.testing.expectEqual(@as(u32, w.VK_F7), cfg.build_key_bindings.items[0].combo.vk);
+    try std.testing.expectEqual(platform.keyNameToVk("F7").?, cfg.build_key_bindings.items[0].combo.vk);
     try std.testing.expect(cfg.build_key_bindings.items[0].combo.ctrl);
     try std.testing.expectEqual(@as(usize, 0), cfg.build_key_bindings.items[0].index);
 }

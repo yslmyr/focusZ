@@ -25,7 +25,7 @@ const platform = @import("platform/mod.zig");
 pub const build_stamp = "d2-scc-dag";
 
 /// Posted by the async file loader when its content is ready.
-pub const WM_APP_LOAD_DONE = w.WM_APP + 1;
+pub const WM_APP_LOAD_DONE = platform.wm_app_load_done;
 
 /// One layout slot: which editor it shows. The scroll lives on that slot's
 /// Editor (EditorViewport) — focus keeps the viewport on the editor, so pane

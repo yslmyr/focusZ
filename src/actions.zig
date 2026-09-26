@@ -14,7 +14,6 @@ const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const i18n = @import("i18n.zig");
-const w = @import("c.zig").w;
 const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
@@ -84,12 +83,7 @@ fn pathsEqualCaseInsensitive(a_path: []const u8, b_path: []const u8) bool {
 pub fn saveUiLangPref(s: i18n.Setting) void {
     var wname: [64:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(wname[0..], i18n.pref_file) catch return;
-    const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
-    if (handle == w.INVALID_HANDLE_VALUE) return;
-    defer _ = platform.closeHandle(handle);
-    const bytes = i18n.settingBytes(s);
-    var written: u32 = 0;
-    _ = platform.writeHandle(handle, bytes.ptr, @intCast(bytes.len), &written, null);
+    _ = platform.writeSmallFile(@ptrCast(&wname), i18n.settingBytes(s));
 }
 
 /// Startup preference; null keeps the default (system language).
@@ -199,7 +193,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 .open_projects_directory => "projects",
                 .open_global_config => "global.focus-config",
                 .open_project_config => "focus-config",
-                else => "..\\config\\default.focus-config",
+                else => platform.default_config_rel,
             };
             if (theme_manager.configFilePath(a.allocator, rel)) |path| {
                 defer a.allocator.free(path);

@@ -58,14 +58,7 @@ pub fn refreshThemeList(a: *App) void {
     // zig-editor/focused.exe and zig-editor/zig-out/bin/focused.exe find the
     // bundled copy. The config/themes entries keep a parent focus checkout
     // (the Jai project) working when the editor is run from inside it.
-    const candidates = [_][]const u8{
-        "themes",
-        "..\\themes",
-        "..\\..\\themes",
-        "config\\themes",
-        "..\\config\\themes",
-        "..\\..\\config\\themes",
-    };
+    const candidates = platform.theme_search_dirs[0..];
     for (candidates) |rel| {
         const dir = configFilePath(alloc, rel) orelse continue;
         defer alloc.free(dir);
@@ -119,11 +112,7 @@ pub fn applyThemeFile(a: *App, path: []const u8) void {
 pub fn saveThemePref(path: []const u8) void {
     var wname: [64:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(wname[0..], "focused.theme") catch return;
-    const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
-    if (handle == w.INVALID_HANDLE_VALUE) return;
-    defer _ = platform.closeHandle(handle);
-    var written: u32 = 0;
-    _ = platform.writeHandle(handle, path.ptr, @intCast(path.len), &written, null);
+    _ = platform.writeSmallFile(@ptrCast(&wname), path);
 }
 
 /// Startup: set app.theme from focused.theme. Parse-only by design — the
