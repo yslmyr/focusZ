@@ -1,5 +1,36 @@
 # focusZ (Zig + GDI+)
 
+## i18n（中/英）+ Windows 安装包（2026-09-27）
+
+**界面本地化**：`src/i18n.zig` 单表双语（en/zh-Hans），覆盖对话框
+（保存/不保存/取消/覆盖、关闭/退出/覆盖冲突三组问答）、overlay 输入
+提示（查找/替换/跳转行/Y-N 确认）、palette 提示（打开/搜索/项目/
+主题/语言/界面语言）、状态栏（行列/多光标）、构建面板标题（含
+Ctrl+B/F4 快捷键提示的中文化）、全部 notify（保存/构建/主题/撤销
+丢弃/光标上限/替换上限等 19 处，含动态格式串）。表规则：每键两种
+语言的占位符集合一致（复数用独立词键组合）；`bufFmt` 运行时迷你
+格式器（std.fmt 要求 comptime 格式串，本地化模板是数据）。
+
+**默认语言**：系统 UI 语言（GetUserDefaultUILanguage 主语言 0x04=
+中文，否则回退英语）。用户选择持久化于 `focused.lang`（跟随
+focused.theme 约定）。
+
+**语言选项**：palette 新增 `ui_langs` 模式（跟随系统/English/中文），
+命令 `choose_interface_language` 可入键位表。对话框按钮键位（Y/S/D/
+N/C/O/Esc）与文字解耦——标签本地化、助记不变。
+
+**安装包**：`installer/focusz.iss`（Inno Setup 6）+ `tools/make-
+installer.ps1`。产物 `installer/focusZ-<ver>-setup.exe`（~2.7MB）：
+自包含 exe（Fira Code 内嵌）+ themes/ + README，开始菜单/桌面图标，
+卸载器；应用目录授 Users 写权限（focused.session/theme/lang 运行时
+落在 exe 旁）。安装向导本身仅英文（简中 .isl 非官方不随包分发，加回
+方法见 iss 注释）。
+
+**验证**：test 99/99（+3：表完整性/占位符奇偶/解析回环）、
+test-render 142/142（按钮默认英文标签保底，语言切换运行时刷新）、
+check_claims 45/45（A1b/A1c/B1d 三断言随文案搬入 i18n 表更新绑定）、
+check_layers PASS、fmt 零违规。
+
 ## 第七轮整改：acceptance-r6 报告整改 + 遗留节重建（2026-09-25）
 
 按 `docs/reviews/2026-09-25-fixes-acceptance-r6.md`（对 0daab4f 的复核：

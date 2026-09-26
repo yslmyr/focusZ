@@ -261,6 +261,12 @@ pub fn sleepMs(ms: u32) void {
     w.Sleep(ms);
 }
 
+/// The user's UI language (LANGID). i18n maps the primary language to a
+/// shipped translation; everything unshipped falls back to English.
+pub fn userDefaultUiLangId() u16 {
+    return w.GetUserDefaultUILanguage();
+}
+
 pub fn queryCounter() u64 {
     var li: w.LARGE_INTEGER = undefined;
     _ = w.QueryPerformanceCounter(&li);

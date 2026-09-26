@@ -395,9 +395,9 @@ pub fn activeDialog(a: *const App) confirm_mod.ActiveDialog {
 /// The armed dialog's button table, or null when none is armed.
 pub fn activeButtons(a: *const App) ?[]const confirm_mod.Button {
     return switch (activeDialog(a)) {
-        .save_conflict => confirm_mod.SaveConflictDetails.buttons,
-        .quit => confirm_mod.QuitDetails.buttons,
-        .close => confirm_mod.CloseDetails.buttons,
+        .save_conflict => confirm_mod.SaveConflictDetails.buttons(),
+        .quit => confirm_mod.QuitDetails.buttons(),
+        .close => confirm_mod.CloseDetails.buttons(),
         .none => null,
     };
 }

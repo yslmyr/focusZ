@@ -17,7 +17,7 @@ const wchar = @import("wchar.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
 
-pub const Mode = enum { commands, files, search, projects, themes, languages };
+pub const Mode = enum { commands, files, search, projects, themes, languages, ui_langs };
 
 pub const SearchResult = struct {
     file: []const u8, // borrowed from main's file list (persists)
@@ -58,6 +58,8 @@ pub const Palette = struct {
     pub const itemCount = @import("palette/filter.zig").itemCount;
     pub const nthTheme = @import("palette/filter.zig").nthTheme;
     pub const nthLanguage = @import("palette/filter.zig").nthLanguage;
+    pub const nthUiLang = @import("palette/filter.zig").nthUiLang;
+    pub const nthUiLangSetting = @import("palette/filter.zig").nthUiLangSetting;
     pub const rankInsert = @import("palette/filter.zig").rankInsert;
     pub const filteredCommands = @import("palette/filter.zig").filteredCommands;
     pub const filteredFiles = @import("palette/filter.zig").filteredFiles;
@@ -129,6 +131,7 @@ pub const Palette = struct {
     /// opened.
     on_theme_cancel: ?*const fn (h: *anyopaque) void = null,
     on_language: ?*const fn (h: *anyopaque, name: []const u8) void = null,
+    on_ui_lang: ?*const fn (h: *anyopaque, setting: @import("i18n.zig").Setting) void = null,
 
     text_buf: [256]u8 = undefined,
     text_len: usize = 0,

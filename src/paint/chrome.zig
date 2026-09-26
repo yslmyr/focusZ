@@ -20,6 +20,7 @@ const displayPath = app_mod.displayPath;
 const scrollbarWidth = viewport.scrollbarWidth;
 const cursorWidth = viewport.cursorWidth;
 const caret_mod = @import("caret.zig");
+const i18n = @import("../i18n.zig");
 const replace_prompt = caret_mod.replace_prompt;
 const activePaneYOff = viewport.activePaneYOff;
 pub const ConfirmRect = struct { x: f32, y: f32, w: f32, h: f32 };
@@ -39,9 +40,9 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
 
     var tbuf: [128]u8 = undefined;
     const title = if (a.build.running)
-        std.fmt.bufPrint(&tbuf, "[{s}]  running…  (Ctrl+B hide)", .{a.build.name}) catch ""
+        i18n.bufFmt(&tbuf, .bp_running, .{a.build.name})
     else
-        std.fmt.bufPrint(&tbuf, "[{s}]  errors: {d}  (F4 next / Shift-F4 prev / Ctrl+B hide)", .{ a.build.name, a.build.error_count }) catch "";
+        i18n.bufFmt(&tbuf, .bp_errors, .{ a.build.name, a.build.error_count });
     _ = a.renderer.drawText(title, padLeft(
         a,
     ), py + pad, a.renderer.line_no_brush);
@@ -89,9 +90,9 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
     const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
     var buf: [128]u8 = undefined;
     const left = if (a.workspace.editor.cursorCount() > 1)
-        std.fmt.bufPrint(&buf, "Ln {d}, Col {d} (+{d} cursors)", .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 }) catch ""
+        i18n.bufFmt(&buf, .sb_pos_cursors, .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 })
     else
-        std.fmt.bufPrint(&buf, "Ln {d}, Col {d}", .{ lc.line + 1, lc.col + 1 }) catch "";
+        i18n.bufFmt(&buf, .sb_pos, .{ lc.line + 1, lc.col + 1 });
     _ = a.renderer.drawText(left, padLeft(
         a,
     ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
@@ -142,7 +143,7 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
         const rep_y = base_y - bar_h * 2.0;
         a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
         a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
-        const rep_prompt: []const u8 = replace_prompt;
+        const rep_prompt: []const u8 = i18n.t(.p_replace);
         _ = a.renderer.drawText(rep_prompt, px, rep_y + 2.0 * padTop(
             a,
         ), a.renderer.line_no_brush);

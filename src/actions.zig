@@ -13,6 +13,8 @@ const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
+const i18n = @import("i18n.zig");
+const w = @import("c.zig").w;
 const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
@@ -75,6 +77,40 @@ fn pathsEqualCaseInsensitive(a_path: []const u8, b_path: []const u8) bool {
         if (utf16UnitUpper(ua) != utf16UnitUpper(ub)) return false;
     }
     return true;
+}
+
+// ---- interface language (i18n): apply + persist (focused.lang follows
+// the focused.theme convention — exe/CWD-relative, tiny, parse-tolerant).
+pub fn saveUiLangPref(s: i18n.Setting) void {
+    var wname: [64:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], i18n.pref_file) catch return;
+    const handle = platform.createFileW(@ptrCast(&wname), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+    if (handle == w.INVALID_HANDLE_VALUE) return;
+    defer _ = platform.closeHandle(handle);
+    const bytes = i18n.settingBytes(s);
+    var written: u32 = 0;
+    _ = platform.writeHandle(handle, bytes.ptr, @intCast(bytes.len), &written, null);
+}
+
+/// Startup preference; null keeps the default (system language).
+pub fn loadUiLangPref(allocator: std.mem.Allocator) ?i18n.Setting {
+    var wname: [64:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], i18n.pref_file) catch return null;
+    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
+    defer allocator.free(content);
+    return i18n.parseSetting(content);
+}
+
+/// Palette callback target: switch language, refresh the runtime dialog
+/// labels, persist, and repaint the localized chrome.
+pub fn applyUiLanguage(a: *App, s: i18n.Setting) void {
+    _ = i18n.applySetting(s);
+    @import("widgets/confirm.zig").refreshLabels();
+    saveUiLangPref(s);
+    var msg: [96]u8 = undefined;
+    const note = i18n.bufFmt(&msg, .n_lang, .{i18n.settingLabel(s)});
+    a.notify.push(note);
+    if (a.window.hwnd != null) paint.invalidate(a, a.window.hwnd.?);
 }
 
 pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
@@ -157,6 +193,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.themes.list.len > 0) editor_manager.openFile(a, a.themes.list[0]) catch {};
         },
         .choose_language => a.palette.open(.languages),
+        .choose_interface_language => a.palette.open(.ui_langs),
         .open_projects_directory, .open_global_config, .open_project_config, .show_default_config => {
             const rel: []const u8 = switch (action) {
                 .open_projects_directory => "projects",
@@ -465,7 +502,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // was a split sibling of the kept buffer (nothing closed,
             // nothing dirty either).
             if (skipped_dirty) {
-                a.notify.push("close others: buffers with unsaved changes were kept open");
+                a.notify.push(i18n.t(.n_close_others));
             }
         },
         .close_all_editors => {
@@ -491,7 +528,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a.workspace.active = 0;
                 editor_manager.closeBuffer(a, hwnd); // drops to a fresh untitled buffer
             } else {
-                if (!closed_any) a.notify.push("close all: buffers with unsaved changes were kept open");
+                if (!closed_any) a.notify.push(i18n.t(.n_close_all));
                 if (a.workspace.slots.items.len > 0) {
                     a.workspace.active = 0;
                     editor_manager.activateBuffer(a, 0);
@@ -618,7 +655,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // r5 P1-4, data-loss grade). Refuse + notify instead.
             const sel = a.workspace.editor.selection();
             if (sel.end - sel.start > 32000) {
-                a.notify.push("block comment: selection too large (32000 byte limit)");
+                a.notify.push(i18n.t(.n_block_big));
                 return;
             }
             var out_buf: [33000]u8 = undefined;

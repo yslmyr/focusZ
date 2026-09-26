@@ -10,6 +10,7 @@ const std = @import("std");
 const input_mod = @import("../input/input.zig");
 const app_mod = @import("../app.zig");
 const platform = @import("../platform/mod.zig");
+const i18n = @import("../i18n.zig");
 const viewport = @import("../viewport.zig");
 
 const App = app_mod.App;
@@ -99,7 +100,7 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
         // palette — surface what is about to run and where it came from.
         if (idx < a.build_commands.len and a.build_commands[idx].name.len > 0) {
             var msg: [128]u8 = undefined;
-            const note = std.fmt.bufPrint(&msg, "key binding: run '{s}' (focus-config)", .{a.build_commands[idx].name}) catch "key binding: run build command (focus-config)";
+            const note = i18n.bufFmt(&msg, .n_keybind_run, .{a.build_commands[idx].name});
             a.notify.push(note);
         }
         @import("../build_run.zig").runBuildIndex(a, a.window.hwnd, idx);

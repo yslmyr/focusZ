@@ -24,3 +24,4 @@ tools/baseline/_ime_*/
 
 # local machine state (absolute paths / last-opened theme) — never track
 focused.theme
+installer/*.exe

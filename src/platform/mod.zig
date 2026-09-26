@@ -48,6 +48,7 @@ pub const setMinTrackSize = impl.setMinTrackSize;
 
 pub const nowTicks = impl.nowTicks;
 pub const sleepMs = impl.sleepMs;
+pub const userDefaultUiLangId = impl.userDefaultUiLangId;
 pub const queryCounter = impl.queryCounter;
 pub const queryFrequency = impl.queryFrequency;
 pub const clipboardWrite = impl.clipboardWrite;

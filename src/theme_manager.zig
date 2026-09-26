@@ -4,6 +4,7 @@ const std = @import("std");
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
+const i18n = @import("i18n.zig");
 const palette = @import("palette.zig");
 const app_mod = @import("app.zig");
 
@@ -165,7 +166,7 @@ pub fn commitThemeFile(a: *App, path: []const u8) void {
     var msg: [128]u8 = undefined;
     var base = std.fs.path.basename(path);
     if (std.mem.endsWith(u8, base, ".focus-theme")) base = base[0 .. base.len - ".focus-theme".len];
-    const note = std.fmt.bufPrint(&msg, "Theme: {s}", .{base}) catch "Theme applied";
+    const note = i18n.bufFmt(&msg, .n_theme, .{base});
     a.notify.push(note);
     if (a.window.hwnd != null) invalidate(a, a.window.hwnd.?);
 }

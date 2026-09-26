@@ -19,13 +19,15 @@ const list_cap = Palette.list_cap;
 /// Prompt of the input row (paint draws it, inputCaretPos measures it):
 /// one table, so the caret the IME follows is the caret that is painted.
 pub fn promptText(self: *const Palette) []const u8 {
+    const i18n = @import("../i18n.zig");
     return switch (self.mode) {
         .commands => "\u{276F} ",
-        .files => "Open: ",
-        .search => "Search: ",
-        .projects => "Project: ",
-        .themes => "Theme: ",
-        .languages => "Language: ",
+        .files => i18n.t(.pal_open),
+        .search => i18n.t(.pal_search),
+        .projects => i18n.t(.pal_project),
+        .themes => i18n.t(.pal_theme),
+        .languages => i18n.t(.pal_language),
+        .ui_langs => i18n.t(.pal_ui_language),
     };
 }
 
@@ -108,7 +110,7 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
             const hw = self.renderer.measureText(hk);
             paint_mod.drawText(&self.renderer, hk, cw - hw - pad, y + ty, self.renderer.line_no_brush);
         }
-    } else if (self.mode == .themes or self.mode == .languages) {
+    } else if (self.mode == .themes or self.mode == .languages or self.mode == .ui_langs) {
         const is_theme = self.mode == .themes;
         var i: usize = self.scroll;
         var drawn: usize = 0;
@@ -116,7 +118,7 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
             i += 1;
             drawn += 1;
         }) {
-            const entry: ?[]const u8 = if (is_theme) self.nthTheme(i) else self.nthLanguage(i);
+            const entry: ?[]const u8 = if (is_theme) self.nthTheme(i) else if (self.mode == .ui_langs) self.nthUiLang(i) else self.nthLanguage(i);
             const e = entry orelse break;
             const shown = if (is_theme) pathTail(e) else e;
             const y = list_y + @as(f32, @floatFromInt(drawn)) * row_h;

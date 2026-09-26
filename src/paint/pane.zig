@@ -25,11 +25,14 @@ const sbThumbGeom = viewport.sbThumbGeom;
 const cursorWidth = viewport.cursorWidth;
 const sbOpacity = viewport.sbOpacity;
 const platform = @import("../platform/mod.zig");
+const i18n = @import("../i18n.zig");
 const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
 const strip_lang_mix: u64 = 0xD6E8FEB86659FD93;
 const strip_seg_mix: u64 = 0x9E3779B97F4A7C15;
 const strip_width_mix: u64 = 0xC2B2AE3D27D4EB4F;
-pub const replace_prompt = "Replace: ";
+pub fn replace_prompt() []const u8 {
+    return i18n.t(.p_replace);
+}
 
 /// FNV-1a 64 over bytes — strip cache key base. One implementation lives in
 /// render/hash.zig now (the measure cache used to carry a second copy over

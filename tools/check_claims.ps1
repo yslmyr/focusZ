@@ -42,10 +42,14 @@ $paint = ReadText (Join-Path $SrcDir 'paint.zig')
 $f8 = CountMatches $paint 'F8 hide'
 Check 'A1a src has no (F8 hide) wording' ($f8 -eq 0) ('paint.zig (F8 hide) count=' + $f8)
 $chromeSrc = ReadText (Join-Path $SrcDir 'paint\chrome.zig')
-$ctrlbRoot = CountMatches $paint 'Ctrl\+B hide'
-$ctrlb = CountMatches $chromeSrc 'Ctrl\+B hide'
-Check 'A1b chrome carries both Ctrl+B labels' (($ctrlb -eq 2) -and ($ctrlbRoot -eq 0)) ('chrome Ctrl+B hide count=' + $ctrlb + ', root strays=' + $ctrlbRoot + ' (running + complete title)')
-$f4hint = CountMatches $chromeSrc 'F4 next / Shift-F4 prev / Ctrl\+B hide'
+# A1b/A1c (i18n update): the build-panel titles moved into the i18n table
+# (src/i18n.zig) -- both languages must still carry the Ctrl+B/F4 hints and
+# chrome.zig must keep zero strays.
+$i18nSrc = ReadText (Join-Path $SrcDir 'i18n.zig')
+$ctrlbChrome = CountMatches $chromeSrc 'Ctrl\+B hide'
+$ctrlbI18n = CountMatches $i18nSrc 'Ctrl\+B hide'
+Check 'A1b both build-panel titles keep the Ctrl+B hint (i18n table)' (($ctrlbI18n -ge 2) -and ($ctrlbChrome -eq 0)) ('i18n Ctrl+B hide count=' + $ctrlbI18n + ', chrome strays=' + $ctrlbChrome)
+$f4hint = CountMatches $i18nSrc 'F4 next / Shift-F4 prev / Ctrl\+B hide'
 Check 'A1c complete title keeps the reachable F4/Shift-F4 hint' ($f4hint -eq 1) ('complete-title hint count=' + $f4hint)
 
 # ---- A2: layering hard checks all zero, whitelist empty ------------------
@@ -205,8 +209,8 @@ $driftOk = $driftCalls -ge 6
 Check 'B1b drift check at every edit primitive entry (r6 adds deleteAtAllCursors)' $driftOk ('edit/linops/multicursor call sites=' + $driftCalls)
 $resyncOk = (CountMatches $editSrc 'last_seen_serial = self\.buffer\.edit_serial') -eq 1
 Check 'B1c post-delete resync present (r5 P0 one-liner)' $resyncOk 'edit.zig deleteRangeRecorded resyncs after deleteRange'
-$flagOk = ($emSrc -match 'pub fn selfReportFlags') -and ($emSrc -match 'undo history dropped') -and ($emSrc -match 'cursor limit')
-Check 'B1d flags surface in afterEdit (r6 P1-4)' $flagOk 'editor_manager.selfReportFlags defined + called at afterEdit head'
+$flagOk = ($emSrc -match 'pub fn selfReportFlags') -and ($emSrc -match 'i18n\.t\(\.n_undo_dropped\)') -and ($emSrc -match 'i18n\.t\(\.n_cursor_limit\)')
+Check 'B1d flags surface in afterEdit (r6 P1-4)' $flagOk 'editor_manager consumes i18n keys n_undo_dropped/n_cursor_limit in selfReportFlags'
 $bumpOk = (CountMatches $bufSrc 'edit_serial \+%=' ) -eq 3
 Check 'B1e serial bumps exactly at the three mutators' $bumpOk 'buffer.zig insert/deleteRange/replaceAll'
 $capOk = ($undoSrc -match 'fn capLedger') -and ($undoSrc -match 'capLedger\(self, &self\.redo_stack, edit\.group\)')

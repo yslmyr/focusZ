@@ -5,6 +5,7 @@
 //! handling against the painted layout) lives in widgets/dialog.zig, which
 //! imports this file and re-exports it.
 const input = @import("../input/input.zig");
+const i18n = @import("../i18n.zig");
 
 /// focus's Generic_Confirm_Dialog_Result.
 pub const Result = enum { uninitiated, pending, ok, ok_to_all, no_to_all, cancel };
@@ -29,16 +30,16 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
         focused_button_index: usize = 0,
 
         pub fn buttons() []const Button {
-            return Details.buttons;
+            return Details.buttons();
         }
 
         pub fn question() []const u8 {
-            return Details.question;
+            return Details.question();
         }
 
         /// The body line under the header (focus's `message`).
         pub fn message() []const u8 {
-            return Details.message;
+            return Details.message();
         }
 
         /// Is the dialog on screen and waiting for an answer?
@@ -58,12 +59,12 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 
         pub fn focusNext(self: *Self) void {
             self.focused_button_index += 1;
-            if (self.focused_button_index >= Details.buttons.len) self.focused_button_index = 0;
+            if (self.focused_button_index >= Details.buttons().len) self.focused_button_index = 0;
         }
 
         pub fn focusPrevious(self: *Self) void {
             if (self.focused_button_index == 0) {
-                self.focused_button_index = Details.buttons.len - 1;
+                self.focused_button_index = Details.buttons().len - 1;
             } else {
                 self.focused_button_index -= 1;
             }
@@ -71,8 +72,8 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 
         /// Enter: activate the focused button (focus: dialog_select_focused).
         pub fn selectFocused(self: *Self) bool {
-            if (!self.isActive() or self.focused_button_index >= Details.buttons.len) return false;
-            self.close(Details.buttons[self.focused_button_index].result);
+            if (!self.isActive() or self.focused_button_index >= Details.buttons().len) return false;
+            self.close(Details.buttons()[self.focused_button_index].result);
             return true;
         }
 
@@ -92,7 +93,7 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
                 },
                 else => {},
             }
-            if (answerForKey(Details.buttons, ev.key)) |res| {
+            if (answerForKey(Details.buttons(), ev.key)) |res| {
                 self.close(res);
                 return true;
             }
@@ -108,7 +109,7 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
             if (!self.isActive()) return false;
             if (cp < 0x20 or cp == 0x7F) return true; // consumed, no answer
             const key: input.KeyCode = if (cp < 0x7F) input.KeyCode.fromAscii(@intCast(cp)) else .unknown;
-            if (answerForKey(Details.buttons, key)) |res| {
+            if (answerForKey(Details.buttons(), key)) |res| {
                 self.close(res);
                 return true;
             }
@@ -127,11 +128,38 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 /// dialog): Close and Quit dialogs use the SAME buttons — the two copies
 /// drifted is how key handling bugs would hide (architecture review
 /// 2026-09-26, B5).
-pub const unsaved_buttons = &[_]Button{
+/// Runtime button tables: labels localize (i18n), the logic fields
+/// (result/tone/key_codes) are fixed. refreshLabels() refills them after a
+/// language change; the arrays live for the process lifetime.
+var unsaved_buttons_buf: [3]Button = .{
+    // English defaults so a bare init paints valid buttons before the
+    // startup i18n pass (and in tests that never apply a language).
     .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
     .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
     .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
 };
+pub fn unsavedButtons() []const Button {
+    return unsaved_buttons_buf[0..];
+}
+
+var conflict_buttons_buf: [2]Button = .{
+    .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
+    .{ .label = "Overwrite", .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
+};
+pub fn conflictButtons() []const Button {
+    return conflict_buttons_buf[0..];
+}
+
+/// Refill every button label from the i18n table (startup + language
+/// switch). Key codes stay English-letter based in both languages — the
+/// mnemonic letters work regardless of the label's script.
+pub fn refreshLabels() void {
+    unsaved_buttons_buf[0].label = i18n.t(.b_save);
+    unsaved_buttons_buf[1].label = i18n.t(.b_dont_save);
+    unsaved_buttons_buf[2].label = i18n.t(.b_cancel);
+    conflict_buttons_buf[0].label = i18n.t(.b_cancel);
+    conflict_buttons_buf[1].label = i18n.t(.b_overwrite);
+}
 
 /// The button (if any) whose key map contains `key`.
 pub fn answerForKey(buttons: []const Button, key: input.KeyCode) ?Result {
@@ -147,9 +175,15 @@ pub fn answerForKey(buttons: []const Button, key: input.KeyCode) ?Result {
 /// focus uses the SAME unsaved-buffers dialog for closing as for quitting
 /// (draw.jai draw_unsaved_buffers_dialog): Save / Don't Save / Cancel.
 pub const CloseDetails = struct {
-    pub const question = "Unsaved file. Continue?";
-    pub const message = "Please decide what to do with this file:";
-    pub const buttons = unsaved_buttons;
+    pub fn question() []const u8 {
+        return i18n.t(.d_close_question);
+    }
+    pub fn message() []const u8 {
+        return i18n.t(.d_close_message);
+    }
+    pub fn buttons() []const Button {
+        return unsavedButtons();
+    }
 };
 pub const CloseDialog = GenericConfirmDialog(CloseDetails);
 
@@ -157,9 +191,15 @@ pub const CloseDialog = GenericConfirmDialog(CloseDetails);
 /// P0-6). focus's unsaved-buffers wording and key map: Y/S/A save, D/N
 /// discard, Escape/C cancel - drawn as a self-painted button dialog.
 pub const QuitDetails = struct {
-    pub const question = "Unsaved files. Continue?";
-    pub const message = "Please decide what to do with the following files:";
-    pub const buttons = unsaved_buttons;
+    pub fn question() []const u8 {
+        return i18n.t(.d_quit_question);
+    }
+    pub fn message() []const u8 {
+        return i18n.t(.d_quit_message);
+    }
+    pub fn buttons() []const Button {
+        return unsavedButtons();
+    }
 };
 pub const QuitDialog = GenericConfirmDialog(QuitDetails);
 
@@ -168,15 +208,18 @@ pub const QuitDialog = GenericConfirmDialog(QuitDetails);
 /// Overwrite is the explicit choice; Cancel drops back to the editor with
 /// the buffer untouched (still dirty, so a pending quit re-asks).
 pub const SaveConflictDetails = struct {
-    pub const question = "File changed on disk. Overwrite?";
-    pub const message = "Saving replaces the external changes with this buffer.";
+    pub fn question() []const u8 {
+        return i18n.t(.d_conflict_question);
+    }
+    pub fn message() []const u8 {
+        return i18n.t(.d_conflict_message);
+    }
     // Cancel FIRST: focused_button_index starts at 0, so Enter must
-    // reflexively answer the SAFE option — mirroring unsaved_buttons, where
+    // reflexively answer the SAFE option — mirroring unsavedButtons, where
     // the destructive tone is never the default (fixes-recheck P2 #10).
-    pub const buttons = &[_]Button{
-        .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
-        .{ .label = "Overwrite", .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
-    };
+    pub fn buttons() []const Button {
+        return conflictButtons();
+    }
 };
 pub const SaveConflictDialog = GenericConfirmDialog(SaveConflictDetails);
 

@@ -28,6 +28,7 @@ const w = @import("c.zig").w;
 const config = @import("config.zig");
 
 const actions = @import("actions.zig");
+const i18n = @import("i18n.zig");
 const widgets = @import("widgets/mod.zig");
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
@@ -187,6 +188,9 @@ fn paletteOpenFileHost(h: *anyopaque, path: []const u8) void {
 }
 fn paletteChooseLanguageHost(h: *anyopaque, name: []const u8) void {
     actions.paletteChooseLanguage(@ptrCast(@alignCast(h)), name);
+}
+fn paletteChooseUiLangHost(h: *anyopaque, s: i18n.Setting) void {
+    actions.applyUiLanguage(@ptrCast(@alignCast(h)), s);
 }
 fn runSearchHost(h: *anyopaque, query: []const u8, cs: bool, ww: bool, rx: bool, out: *[palette.max_results]palette.SearchResult, total: *usize) usize {
     return search.runSearch(@ptrCast(@alignCast(h)), query, cs, ww, rx, out, total);
@@ -688,6 +692,11 @@ pub fn main() !void {
     // Restore the persisted theme before resources are built so the first
     // frame (and every brush) already matches it.
     theme_manager.loadSavedTheme(a, allocator);
+    // Interface language: focused.lang override, else the system UI
+    // language, else English (every string the first frame paints is
+    // already localized).
+    _ = i18n.applySetting(actions.loadUiLangPref(allocator) orelse .system);
+    @import("widgets/confirm.zig").refreshLabels();
     var font_name: [64:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
@@ -721,6 +730,7 @@ pub fn main() !void {
     a.palette.on_theme_preview = previewThemeFileHost;
     a.palette.on_theme_cancel = cancelThemePreviewHost;
     a.palette.on_language = paletteChooseLanguageHost;
+    a.palette.on_ui_lang = paletteChooseUiLangHost;
     a.palette.on_search_pick = onSearchPickHost;
     a.palette.on_close = freeSearchCacheHost;
     a.palette.on_project = onProjectPickHost;

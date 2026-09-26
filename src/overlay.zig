@@ -12,6 +12,7 @@ const OverlayKind = app_mod.OverlayKind;
 const w = @import("c.zig").w;
 const highlight = @import("highlight.zig");
 const platform = @import("platform/mod.zig");
+const i18n = @import("i18n.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -384,13 +385,13 @@ pub fn replaceAll(a: *App) void {
     if (applied < count) {
         // OOM mid-batch: the completed prefix stays (one undo group), but
         // silence would read as a full replace (fixes-recheck r3 P3 #10).
-        a.notify.push("replace all: partially completed");
+        a.notify.push(i18n.t(.n_replace_partial));
     }
     if (match_overflow) {
         // The fixed starts[] buffer filled AND the scan broke on capacity
         // (fixes-recheck r5 P3: `count == starts.len` alone fired on exactly
         // 1024 matches — no skip, false alarm).
-        a.notify.push("replace all: match limit reached, later matches skipped");
+        a.notify.push(i18n.t(.n_replace_limit));
     }
     if (count > 0) {
         a.workspace.editor.cursor = 0;

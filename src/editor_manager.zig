@@ -6,6 +6,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const Editor = @import("editor.zig").Editor;
 const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
+const i18n = @import("i18n.zig");
 const build = @import("build_system.zig");
 const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
@@ -107,11 +108,11 @@ pub fn closeActivePane(a: *App) void {
 pub fn selfReportFlags(a: *App) void {
     if (a.workspace.editor.history_dropped) {
         a.workspace.editor.history_dropped = false;
-        a.notify.push("undo history dropped: the shared file changed elsewhere");
+        a.notify.push(i18n.t(.n_undo_dropped));
     }
     if (a.workspace.editor.cursor_overflow) {
         a.workspace.editor.cursor_overflow = false;
-        a.notify.push("cursor limit: only the first 64 cursors respond");
+        a.notify.push(i18n.t(.n_cursor_limit));
     }
 }
 
@@ -831,10 +832,10 @@ pub fn saveFileOverwrite(a: *App) void {
         // wrong file (fixes-recheck 验收 §五 P3).
         const path = a.workspace.slots.items[a.save_conflict_slot].path;
         var msg: [160]u8 = undefined;
-        const note = std.fmt.bufPrint(&msg, "Save failed ({s}): {s}", .{
+        const note = i18n.bufFmt(&msg, .n_save_failed, .{
             @errorName(e),
             if (path) |pp| std.fs.path.basename(pp) else "untitled",
-        }) catch "Save failed";
+        });
         a.notify.push(note);
     };
 }
@@ -879,9 +880,9 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
     const enc = slot.encoding;
     var msg: [160]u8 = undefined;
     const note = if (enc != .utf8)
-        std.fmt.bufPrint(&msg, "Saved {s} as UTF-8 (source: {s})", .{ std.fs.path.basename(path), @tagName(enc) }) catch "Saved as UTF-8"
+        i18n.bufFmt(&msg, .n_saved_conv, .{ std.fs.path.basename(path), @tagName(enc) })
     else
-        std.fmt.bufPrint(&msg, "Saved {s}", .{std.fs.path.basename(path)}) catch "Saved";
+        i18n.bufFmt(&msg, .n_saved, .{std.fs.path.basename(path)});
     a.notify.push(note);
 }
 
@@ -895,10 +896,10 @@ pub fn notifySaveFailure(a: *App, e: anyerror) void {
     else
         null;
     var msg: [160]u8 = undefined;
-    const note = std.fmt.bufPrint(&msg, "Save failed ({s}): {s}", .{
+    const note = i18n.bufFmt(&msg, .n_save_failed, .{
         @errorName(e),
         if (path) |p| std.fs.path.basename(p) else "untitled",
-    }) catch "Save failed";
+    });
     a.notify.push(note);
 }
 

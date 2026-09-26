@@ -9,6 +9,7 @@ const app_mod = @import("app.zig");
 
 const App = app_mod.App;
 const w = @import("c.zig").w;
+const i18n = @import("i18n.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -31,19 +32,19 @@ pub fn runBuild(a: *App, hwnd: w.HWND) void {
 /// Launch build_commands[index] on the background thread.
 pub fn runBuildIndex(a: *App, hwnd: w.HWND, index: usize) void {
     if (a.build.running) {
-        a.notify.push("Build already running (build_kill_running_command to stop)");
+        a.notify.push(i18n.t(.n_build_running));
         return;
     }
     const cfg: build.BuildCommandCfg = if (index < a.build_commands.len) a.build_commands[index] else .{};
     if (cfg.build_command.len == 0 and cfg.run_command.len == 0 and index >= a.build_commands.len) {
         // no config at all: fall back to the obvious default
         startBuildThread(a, hwnd, "Build", "zig build", "", "", "", 0) catch {
-            a.notify.push("failed to spawn build thread");
+            a.notify.push(i18n.t(.n_spawn_fail));
         };
         return;
     }
     if (cfg.build_command.len == 0 and cfg.run_command.len == 0) {
-        a.notify.push("build_command or run_command must be set in the config");
+        a.notify.push(i18n.t(.n_build_cfg));
         return;
     }
     startBuildThread(
@@ -198,14 +199,14 @@ pub fn finishBuild(a: *App, hwnd: w.HWND) void {
 
     var msg: [96]u8 = undefined;
     const note = blk: {
-        if (work.killed) break :blk "Build killed";
-        if (work.timed_out) break :blk "Build TIMED OUT";
-        if (work.launch_failed) break :blk "Couldn't launch build command";
+        if (work.killed) break :blk i18n.t(.n_build_killed);
+        if (work.timed_out) break :blk i18n.t(.n_build_timeout);
+        if (work.launch_failed) break :blk i18n.t(.n_build_launch);
         if (work.build_exit_code != 0) {
-            break :blk std.fmt.bufPrint(&msg, "{s}: exit {d}", .{ work.name, work.build_exit_code }) catch "Build failed";
+            break :blk i18n.bufFmt(&msg, .n_build_exit, .{ work.name, work.build_exit_code });
         }
-        const plural: []const u8 = if (a.build.error_count == 1) "" else "s";
-        break :blk std.fmt.bufPrint(&msg, "{s}: {d} error{s}", .{ work.name, a.build.error_count, plural }) catch "Build finished";
+        const word = if (a.build.error_count == 1) i18n.t(.w_error) else i18n.t(.w_errors);
+        break :blk i18n.bufFmt(&msg, .n_build_errors, .{ work.name, a.build.error_count, word });
     };
     a.notify.push(note);
 
@@ -227,7 +228,7 @@ pub fn shutdownBuild(a: *App) void {
 
 pub fn killRunningBuild(a: *App, hwnd: w.HWND) void {
     const work = a.build_work orelse {
-        a.notify.push("No command is currently running");
+        a.notify.push(i18n.t(.n_no_cmd));
         return;
     };
     build.requestKill(work);

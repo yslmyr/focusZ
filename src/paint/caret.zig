@@ -80,10 +80,11 @@ pub const CaretPos = struct { x: i32, y: i32 };
 /// measures it): shared so the two can never disagree about where the typed
 /// text starts.
 pub fn overlayPrompt(kind: app_mod.OverlayKind) []const u8 {
+    const i18n = @import("../i18n.zig");
     return switch (kind) {
-        .go_to_line => "Go to line: ",
-        .find, .replace => "Find: ", // the replace row has its own prompt below
-        .confirm => "Unsaved changes. Close anyway? (Y/N)",
+        .go_to_line => i18n.t(.p_goto),
+        .find, .replace => i18n.t(.p_find), // the replace row has its own prompt below
+        .confirm => i18n.t(.o_confirm_close),
         .none => "",
     };
 }
@@ -106,7 +107,7 @@ pub fn overlayInputCaretPos(a: *App) ?CaretPos {
     var text: []const u8 = a.overlay.text[0..a.overlay.len];
     var row_y = base_y - bar_h + 2.0 * padTop(a);
     if (kind == .replace and a.overlay.field == 1) {
-        prompt = replace_prompt;
+        prompt = replace_prompt();
         text = a.overlay.replace_text[0..a.overlay.replace_len];
         row_y = base_y - bar_h * 2.0 + 2.0 * padTop(a);
     }

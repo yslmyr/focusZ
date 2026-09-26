@@ -63,6 +63,14 @@ pub fn itemCount(self: *Palette) usize {
             }
             break :blk n;
         },
+        .ui_langs => blk: {
+            const i18n = @import("../i18n.zig");
+            var n: usize = 0;
+            for ([_][]const u8{ i18n.settingLabel(.system), i18n.settingLabel(.en), i18n.settingLabel(.zh) }) |l| {
+                if (commands.fuzzyMatch(pattern, l)) n += 1;
+            }
+            break :blk n;
+        },
         .languages => blk: {
             var n: usize = 0;
             for (@import("../langs_data.zig").langs) |l| {
@@ -80,6 +88,39 @@ pub fn nthTheme(self: *Palette, idx: usize) ?[]const u8 {
     const pattern = self.text_buf[0..self.text_len];
     for (self.theme_list) |t| {
         rankInsert([]const u8, items[0..], scores[0..], &n, t, commands.fuzzyScore(pattern, pathTail(t)));
+    }
+    if (idx < n) return items[idx];
+    return null;
+}
+
+/// Interface-language picker entries (label form, for drawing/filtering).
+fn uiLangLabels() [3][]const u8 {
+    const i18n = @import("../i18n.zig");
+    return .{ i18n.settingLabel(.system), i18n.settingLabel(.en), i18n.settingLabel(.zh) };
+}
+
+pub fn nthUiLang(self: *Palette, idx: usize) ?[]const u8 {
+    var items: [3][]const u8 = undefined;
+    var scores: [3]i32 = undefined;
+    var n: usize = 0;
+    const pattern = self.text_buf[0..self.text_len];
+    for (uiLangLabels()) |l| {
+        rankInsert([]const u8, items[0..], scores[0..], &n, l, commands.fuzzyScore(pattern, l));
+    }
+    if (idx < n) return items[idx];
+    return null;
+}
+
+/// Same ranking over the SETTINGS themselves (for the commit callback).
+pub fn nthUiLangSetting(self: *Palette, idx: usize) ?@import("../i18n.zig").Setting {
+    const i18n = @import("../i18n.zig");
+    var items: [3]i18n.Setting = undefined;
+    var scores: [3]i32 = undefined;
+    var n: usize = 0;
+    const pattern = self.text_buf[0..self.text_len];
+    const settings = [_]i18n.Setting{ .system, .en, .zh };
+    for (settings, uiLangLabels()) |s, l| {
+        rankInsert(i18n.Setting, items[0..], scores[0..], &n, s, commands.fuzzyScore(pattern, l));
     }
     if (idx < n) return items[idx];
     return null;
@@ -210,6 +251,14 @@ pub fn commit(self: *Palette) void {
             self.theme_committing = true;
             self.close(true);
             if (self.on_theme) |cb| cb(self.host, t);
+        },
+        .ui_langs => {
+            const s = self.nthUiLangSetting(self.select_idx) orelse {
+                self.close(true);
+                return;
+            };
+            self.close(true);
+            if (self.on_ui_lang) |cb| cb(self.host, s);
         },
         .languages => {
             const l = self.nthLanguage(self.select_idx) orelse {
