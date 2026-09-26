@@ -2550,6 +2550,29 @@ test "IME anchor follows the overlay input row while an overlay is open" {
     a.overlay.kind = .none;
 }
 
+
+test "palette command count agrees with the bilingual filter (zh input)" {
+    // The palette omission bug: itemCount tested only the English name
+    // while filteredCommands scored both — a Chinese pattern matched N
+    // entries but counted 0, so clampScroll gated scrolling/selection to
+    // nothing and entries were unreachable. Both now share commandScore.
+    const i18n = @import("i18n.zig");
+    const prev = i18n.lang;
+    defer i18n.lang = prev;
+    i18n.lang = .zh;
+    var p: palette.Palette = .{};
+    p.mode = .commands;
+    const pat = "保存";
+    @memcpy(p.text_buf[0..pat.len], pat);
+    p.text_len = pat.len;
+    var list: [palette.max_results]commands.Command = undefined;
+    const ranked = p.filteredCommands(&list);
+    try std.testing.expect(ranked > 0); // the filter finds zh display names
+    try std.testing.expectEqual(ranked, p.matchCount()); // the count agrees
+    // and the matched entry really is the save command
+    try std.testing.expectEqual(commands.CommandId.save, list[0].id);
+}
+
 test "palette IME anchor sits on the palette's own input row" {
     // The palette is a separate top-level window with its own renderer and its
     // own coordinates; its composition window has to be pinned there.

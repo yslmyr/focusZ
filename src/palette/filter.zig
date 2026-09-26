@@ -43,7 +43,7 @@ pub fn itemCount(self: *Palette) usize {
         .commands => blk: {
             var n: usize = 0;
             for (commands.all_commands) |cmd| {
-                if (commands.fuzzyMatch(pattern, cmd.name)) n += 1;
+                if (commandScore(pattern, cmd) > 0) n += 1;
             }
             break :blk n;
         },
@@ -159,22 +159,29 @@ pub fn rankInsert(comptime T: type, items: []T, scores: []i32, n: *usize, item: 
     if (n.* < items.len) n.* += 1;
 }
 
+/// Bilingual command score: the English token always; zh mode adds the
+/// localized display name (IME input finds commands). SHARED by the
+/// ranking and the count — they drifted once (the count tested only the
+/// English name, so a Chinese pattern matched N entries but counted 0 and
+/// clampScroll gated the list to nothing reachable: the "missing entries"
+/// palette bug).
+fn commandScore(pattern: []const u8, cmd: commands.Command) i32 {
+    var score = commands.fuzzyScore(pattern, cmd.name);
+    if (@import("../i18n.zig").lang == .zh) {
+        const zh = commands.fuzzyScore(pattern, commands.nameZh(cmd.id));
+        if (zh > score) score = zh;
+    }
+    return score;
+}
+
 /// Collect matching commands ranked by focus's fuzzy score.
 pub fn filteredCommands(self: *Palette, out: []commands.Command) usize {
     const pattern = self.text_buf[0..self.text_len];
     var scores: [256]i32 = undefined;
     var n: usize = 0;
     const limit = @min(out.len, scores.len);
-    const i18n = @import("../i18n.zig");
     for (commands.all_commands) |cmd| {
-        // Score BOTH names: English muscle-memory typing and IME-entered
-        // Chinese must both find the command (i18n command palette).
-        var score = commands.fuzzyScore(pattern, cmd.name);
-        if (i18n.lang == .zh) {
-            const zh_score = commands.fuzzyScore(pattern, commands.nameZh(cmd.id));
-            if (zh_score > score) score = zh_score;
-        }
-        rankInsert(commands.Command, out[0..limit], scores[0..limit], &n, cmd, score);
+        rankInsert(commands.Command, out[0..limit], scores[0..limit], &n, cmd, commandScore(pattern, cmd));
     }
     return n;
 }
