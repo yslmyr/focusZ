@@ -165,8 +165,16 @@ pub fn filteredCommands(self: *Palette, out: []commands.Command) usize {
     var scores: [256]i32 = undefined;
     var n: usize = 0;
     const limit = @min(out.len, scores.len);
+    const i18n = @import("../i18n.zig");
     for (commands.all_commands) |cmd| {
-        rankInsert(commands.Command, out[0..limit], scores[0..limit], &n, cmd, commands.fuzzyScore(pattern, cmd.name));
+        // Score BOTH names: English muscle-memory typing and IME-entered
+        // Chinese must both find the command (i18n command palette).
+        var score = commands.fuzzyScore(pattern, cmd.name);
+        if (i18n.lang == .zh) {
+            const zh_score = commands.fuzzyScore(pattern, commands.nameZh(cmd.id));
+            if (zh_score > score) score = zh_score;
+        }
+        rankInsert(commands.Command, out[0..limit], scores[0..limit], &n, cmd, score);
     }
     return n;
 }

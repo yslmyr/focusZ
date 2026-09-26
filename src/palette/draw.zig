@@ -16,6 +16,13 @@ const content_radius = Palette.content_radius;
 const max_results = pal.max_results;
 const list_cap = Palette.list_cap;
 
+/// Command palette row label: the English `name` is the binding/config
+/// token; zh users see the localized display name (commands.nameZh).
+fn commandDisplayName(cmd: commands.Command) []const u8 {
+    const i18n = @import("../i18n.zig");
+    return if (i18n.lang == .zh) commands.nameZh(cmd.id) else cmd.name;
+}
+
 /// Prompt of the input row (paint draws it, inputCaretPos measures it):
 /// one table, so the caret the IME follows is the caret that is painted.
 pub fn promptText(self: *const Palette) []const u8 {
@@ -105,7 +112,7 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
             } else if (self.hover_idx == i) {
                 paint_mod.drawRect(&self.renderer, 0, y, cw, row_h, self.renderer.list_hover_brush);
             }
-            paint_mod.drawText(&self.renderer, list[i].name, pad * 2, y + ty, self.renderer.white_brush);
+            paint_mod.drawText(&self.renderer, commandDisplayName(list[i]), pad * 2, y + ty, self.renderer.white_brush);
             const hk = list[i].hotkey;
             const hw = self.renderer.measureText(hk);
             paint_mod.drawText(&self.renderer, hk, cw - hw - pad, y + ty, self.renderer.line_no_brush);
