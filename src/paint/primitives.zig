@@ -7,7 +7,7 @@ const render = @import("../render.zig");
 
 /// Text run at (x, y) in the caller brush (names, list rows, status text).
 pub fn drawText(r: *render.Renderer, s: []const u8, x: f32, y: f32, brush: ?render.Brush) void {
-    r.drawText(s, x, y, brush);
+    _ = r.drawText(s, x, y, brush);
 }
 
 /// Filled rectangle (list rows, carets, separators, panel bands).

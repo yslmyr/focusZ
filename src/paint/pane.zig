@@ -82,7 +82,7 @@ const GutterNumCtx = struct { text: []const u8 };
 
 fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
     const num_w = a.renderer.measureText(ctx.text);
-    a.renderer.drawText(ctx.text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
+    _ = a.renderer.drawText(ctx.text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
 }
 
 const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
@@ -102,27 +102,29 @@ fn renderLineTokensIntoStrip(a: *App, ctx: LineTokensCtx) void {
 /// tokens clipped per segment).
 /// Tokens of content[s..e] drawn at (tx0, y) — ONE implementation for both
 /// layouts (architecture review 2026-09-26, B1). merge=true (unwrapped
-/// rows) folds adjacent same-brush tokens into a single DrawString (each
-/// DrawString pays full layout cost, and most bytes of a code line are one
-/// color); merge=false (wrapped segments) clips each token to the window
-/// and re-measures the prefix inside it.
+/// rows) folds adjacent same-brush tokens into a single draw (each draw
+/// pays full layout cost, and most bytes of a code line are one color);
+/// merge=false (wrapped segments) clips each token to the window. Both
+/// accumulate the width drawText reports instead of re-measuring prefixes
+/// from the window start (TTextEditor note: position follows what was
+/// actually drawn — O(tokens) measurements, and placement stays exact
+/// where the glyphs landed).
 pub fn drawTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y: f32, comptime merge: bool) void {
     var toks: [64]highlight.Token = undefined;
     const nt = highlight.tokenizeLineLang(content, a.workspace.buffer.lang, &toks);
     if (nt == 0) {
-        a.renderer.drawText(content[s..e], tx0, y, a.renderer.white_brush);
+        _ = a.renderer.drawText(content[s..e], tx0, y, a.renderer.white_brush);
         return;
     }
+    var tx = tx0;
     if (merge) {
-        var tx = tx0;
         var i: usize = 0;
         while (i < nt) {
             const brush = a.renderer.tokenBrush(toks[i].kind);
             var j = i;
             while (j + 1 < nt and a.renderer.tokenBrush(toks[j + 1].kind) == brush) : (j += 1) {}
             const seg = content[toks[i].start .. toks[j].start + toks[j].len];
-            a.renderer.drawText(seg, tx, y, brush);
-            tx += a.renderer.measureText(seg);
+            tx += a.renderer.drawText(seg, tx, y, brush);
             i = j + 1;
         }
     } else {
@@ -133,9 +135,8 @@ pub fn drawTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y:
             if (tok.start + tok.len <= s) continue;
             const vis_s = @max(tok.start, s);
             const vis_e = @min(tok.start + tok.len, e);
-            const prefix = a.renderer.measureText(content[s..vis_s]);
             const brush = a.renderer.tokenBrush(tok.kind);
-            a.renderer.drawText(content[vis_s..vis_e], tx0 + prefix, y, brush);
+            tx += a.renderer.drawText(content[vis_s..vis_e], tx, y, brush);
         }
     }
 }
@@ -255,7 +256,7 @@ fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
     const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
     if (!getOrRenderStrip(a, key, gw, sh, a.layout.draw_x0, y, GutterNumCtx, .{ .text = text }, renderGutterNumIntoStrip)) {
         const num_w = a.renderer.measureText(text);
-        a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
+        _ = a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
     }
 }
 
@@ -503,7 +504,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 if (char_len > 0) {
                     var cbuf2: [8]u8 = undefined;
                     const ch_text = a.workspace.buffer.copyRange(cp.cursor, cp.cursor + char_len, &cbuf2);
-                    a.renderer.drawText(ch_text, x, y, a.renderer.back_brush);
+                    _ = a.renderer.drawText(ch_text, x, y, a.renderer.back_brush);
                 }
             }
         }

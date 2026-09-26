@@ -40,6 +40,8 @@ const asRenderTarget = text.asRenderTarget;
 pub const toUtf16 = text.toUtf16;
 pub const fallbackGlyphAvailable = text.fallbackGlyphAvailable;
 pub const dwriteLineMetrics = text.dwriteLineMetrics;
+pub const monoFastWidth = text.monoFastWidth;
+pub const dwriteLayoutWidth = text.dwriteLayoutWidth;
 pub const utf16CodepointUnits = text.utf16CodepointUnits;
 pub const utf16CodepointBytes = text.utf16CodepointBytes;
 
@@ -1017,11 +1019,14 @@ pub const Renderer = struct {
         _ = gdip.GdipResetWorldTransform(g);
     }
 
-    pub fn drawText(self: *Renderer, s: []const u8, x: f32, y: f32, brush: ?Brush) void {
-        // Chunked at codepoint granularity : the old fixed [4096]u16
-        // buffer silently truncated ~2047+ char strings, cutting text and
-        // misplacing the caret. Kerning across a chunk boundary is lost —
-        // irrelevant at these lengths.
+    /// Draw s at (x, y); returns the width actually drawn (sum of chunk
+    /// widths — exactly where the last glyph ended), so callers that place
+    /// successive runs can accumulate instead of re-measuring prefixes.
+    /// Chunked at codepoint granularity: the old fixed [4096]u16 buffer
+    /// silently truncated ~2047+ char strings, cutting text and misplacing
+    /// the caret. Kerning across a chunk boundary is lost — irrelevant at
+    /// these lengths.
+    pub fn drawText(self: *Renderer, s: []const u8, x: f32, y: f32, brush: ?Brush) f32 {
         var buf: [4096]u16 = undefined;
         var xi = x;
         var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
@@ -1041,7 +1046,8 @@ pub const Renderer = struct {
                 n += 2;
             }
         }
-        if (n > 0) _ = self.drawChunk(buf[0..n], xi, y, brush);
+        if (n > 0) xi += self.drawChunk(buf[0..n], xi, y, brush);
+        return xi - x;
     }
 
     /// Draw one UTF-16 chunk; returns its measured width.

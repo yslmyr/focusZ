@@ -42,7 +42,7 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
         std.fmt.bufPrint(&tbuf, "[{s}]  running…  (Ctrl+B hide)", .{a.build.name}) catch ""
     else
         std.fmt.bufPrint(&tbuf, "[{s}]  errors: {d}  (F4 next / Shift-F4 prev / Ctrl+B hide)", .{ a.build.name, a.build.error_count }) catch "";
-    a.renderer.drawText(title, padLeft(
+    _ = a.renderer.drawText(title, padLeft(
         a,
     ), py + pad, a.renderer.line_no_brush);
 
@@ -71,7 +71,7 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
         const text = a.build.text[s..e];
         const is_err = std.mem.indexOf(u8, text, "error") != null;
         const y = py + lh * 1.5 + @as(f32, @floatFromInt(r)) * lh;
-        a.renderer.drawText(text, padLeft(
+        _ = a.renderer.drawText(text, padLeft(
             a,
         ), y, if (is_err) a.renderer.cursor_brush else a.renderer.line_no_brush);
     }
@@ -92,7 +92,7 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
         std.fmt.bufPrint(&buf, "Ln {d}, Col {d} (+{d} cursors)", .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 }) catch ""
     else
         std.fmt.bufPrint(&buf, "Ln {d}, Col {d}", .{ lc.line + 1, lc.col + 1 }) catch "";
-    a.renderer.drawText(left, padLeft(
+    _ = a.renderer.drawText(left, padLeft(
         a,
     ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
 
@@ -108,7 +108,7 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
         a.workspace.buffer.lineCount(),
     }) catch "";
     const rw = a.renderer.measureText(right);
-    a.renderer.drawText(right, @as(f32, @floatFromInt(wpx)) - rw - padLeft(
+    _ = a.renderer.drawText(right, @as(f32, @floatFromInt(wpx)) - rw - padLeft(
         a,
     ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
 }
@@ -143,12 +143,12 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
         a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), bar_h, a.renderer.overlay_bg_brush);
         a.renderer.fillRect(0, rep_y, @as(f32, @floatFromInt(wpx)), 1.0 * scale, a.renderer.gutter_brush);
         const rep_prompt: []const u8 = replace_prompt;
-        a.renderer.drawText(rep_prompt, px, rep_y + 2.0 * padTop(
+        _ = a.renderer.drawText(rep_prompt, px, rep_y + 2.0 * padTop(
             a,
         ), a.renderer.line_no_brush);
         const rp_w = a.renderer.measureText(rep_prompt);
         if (a.overlay.replace_len > 0)
-            a.renderer.drawText(a.overlay.replace_text[0..a.overlay.replace_len], px + rp_w, rep_y + 2.0 * padTop(
+            _ = a.renderer.drawText(a.overlay.replace_text[0..a.overlay.replace_len], px + rp_w, rep_y + 2.0 * padTop(
                 a,
             ), a.renderer.white_brush);
         if (a.overlay.field == 1) {
@@ -280,9 +280,9 @@ pub fn drawConfirmDialog(a: *App) void {
     // raw font height — is what centers the visible text. Centering font_px
     // here double-offset and sank the text toward the button's bottom edge
     // (user report: 弹框按钮文字沉在按钮底部).
-    r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - r.line_height) / 2.0, r.ui_default_brush);
+    _ = r.drawText(header, lay.box.x + 2.0 * margin, lay.box.y + (lay.header_h - r.line_height) / 2.0, r.ui_default_brush);
     r.fillRect(lay.box.x, lay.box.y + lay.header_h - scale, lay.box.w, scale, r.back_brush);
-    r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - r.line_height) / 2.0, r.ui_default_brush);
+    _ = r.drawText(message, lay.box.x + margin, lay.entry_y + (lay.entry_h - r.line_height) / 2.0, r.ui_default_brush);
 
     const buttons = app_mod.activeButtons(a) orelse return;
     for (buttons[0..lay.count], 0..) |b, i| {
@@ -306,6 +306,6 @@ pub fn drawConfirmDialog(a: *App) void {
             r.fillRoundRect(rect.x - 2.0 * scale, rect.y - 2.0 * scale, rect.w + 4.0 * scale, rect.h + 4.0 * scale, radius, r.dialog_bg_brush);
         }
         r.fillRoundRectArgb(rect.x, rect.y, rect.w, rect.h, radius, (fill_alpha << 24) | (tone_argb & 0x00FFFFFF));
-        r.drawText(b.label, rect.x + margin, rect.y + (rect.h - r.line_height) / 2.0, text_brush);
+        _ = r.drawText(b.label, rect.x + margin, rect.y + (rect.h - r.line_height) / 2.0, text_brush);
     }
 }

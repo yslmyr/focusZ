@@ -399,7 +399,7 @@ test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
     for (draws, floors) |text, floor| {
         r.beginFrame();
         r.clear(th.background);
-        r.drawText(text, 4, 4, r.white_brush);
+        _ = r.drawText(text, 4, 4, r.white_brush);
         const px = try r.readbackPixels(alloc);
         defer alloc.free(px);
         var ink: usize = 0;
@@ -459,7 +459,7 @@ test "d2d mixed CJK/Latin lines keep the line grid content-invariant" {
         fn f(rr: *render.Renderer, a: std.mem.Allocator, text: []const u8, bg: u32) !usize {
             rr.beginFrame();
             rr.clear(bg);
-            rr.drawText(text, 4, 4, rr.white_brush);
+            _ = rr.drawText(text, 4, 4, rr.white_brush);
             const px = try rr.readbackPixels(a);
             defer a.free(px);
             const wpx = 320;
@@ -497,6 +497,74 @@ test "d2d mixed CJK/Latin lines keep the line grid content-invariant" {
     // ("Mg"): the editor line_height / dw_baseline the paint path uses.
     try std.testing.expectEqual(r.dw_line_h, m_mixed.height);
     try std.testing.expectEqual(r.dw_baseline, m_mixed.baseline);
+}
+
+test "mono fast path matches layout measurement" {
+    // measureUtf16's cache misses used to pay a full CreateTextLayout per
+    // string; pure base-font runs now measure as count x advance (the
+    // TTextEditor "measure once, multiply" idea). This is the A/B lock:
+    // whenever monoFastWidth claims a run, its result must equal what the
+    // authoritative layout measures — including ligature pairs (Fira Code
+    // ligatures span the same total advance) — and runs that need fallback
+    // shaping must claim nothing.
+    const th = theme.Theme{};
+    var r: render.Renderer = .{};
+    try r.startup();
+    r.tryUpgradeToD2d();
+    defer r.shutdown();
+    if (r.backend != .d2d) return error.SkipZigTest;
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
+    defer r.destroyBackBuffer();
+    var font_name: [64:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
+    try r.makeResources(@ptrCast(&font_name), th);
+    const fmt = r.text_format orelse return error.SkipZigTest;
+    const size = fmt.lpVtbl[0].GetFontSize.?(fmt);
+
+    // ASCII must take the fast path (Fira Code covers it at one advance).
+    const ascii_corpus = [_][]const u8{
+        "hello world",
+        "fn main() -> !void {",
+        "a => b == c != d >= e <= f",
+        "0123456789 xXyYzZ",
+        "// trailing spaces   ",
+    };
+    // Wider corpus: each entry A/B-compares when fast applies; combining
+    // marks / control chars may or may not (zero advance, no glyph).
+    const wide_corpus = [_][]const u8{
+        "café ± × ÷",
+        "e\u{301}x",
+        "-> => == != >= <= |> <|",
+        "日本語ABC",
+        "emoji \u{1F600}x",
+        "tab\there",
+    };
+    // These must NOT claim the fast path: fallback CJK/emoji, tab stops.
+    const must_be_null = [_][]const u8{ "日本語", "\u{1F600}", "\t", "a\tb" };
+
+    var buf: [128]u16 = undefined;
+    for (ascii_corpus) |s| {
+        const len = render.toUtf16(s, &buf);
+        const units = buf[0..len];
+        const fast = render.monoFastWidth(units, size);
+        if (fast == null) std.debug.print("fast path missing for ASCII: {s}\n", .{s});
+        try std.testing.expect(fast != null);
+        try std.testing.expectApproxEqAbs(render.dwriteLayoutWidth(fmt, units), fast.?, 0.001);
+    }
+    for (wide_corpus) |s| {
+        const len = render.toUtf16(s, &buf);
+        const units = buf[0..len];
+        if (render.monoFastWidth(units, size)) |fast|
+            try std.testing.expectApproxEqAbs(render.dwriteLayoutWidth(fmt, units), fast, 0.001);
+    }
+    for (must_be_null) |s| {
+        const len = render.toUtf16(s, &buf);
+        if (render.monoFastWidth(buf[0..len], size) != null)
+            std.debug.print("fast path wrongly claimed: {s}\n", .{s});
+        try std.testing.expect(render.monoFastWidth(buf[0..len], size) == null);
+    }
 }
 
 test "confirm dialog hover lifts the hovered button" {
@@ -1204,7 +1272,7 @@ test "d2d windowed swapchain present path works" {
         try r.beginBackFrame();
         r.beginFrame();
         r.clear(th.background);
-        r.drawText("swap", 4, 4, r.white_brush);
+        _ = r.drawText("swap", 4, 4, r.white_brush);
         try std.testing.expect(r.present(dc, 320, 64, false));
     }
     const px = try r.readbackPixels(alloc);
@@ -1929,7 +1997,7 @@ test "token kinds paint with their theme colors across theme switches" {
             var x: f32 = 4;
             for (toks[0..n]) |tok| {
                 const seg = text[tok.start .. tok.start + tok.len];
-                rend.drawText(seg, x, 4, rend.tokenBrush(tok.kind));
+                _ = rend.drawText(seg, x, 4, rend.tokenBrush(tok.kind));
                 x += rend.measureText(seg);
             }
             _ = render.gdip.GdipFlush(rend.graphics, render.gdip.FlushIntentionSync);

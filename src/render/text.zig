@@ -438,22 +438,13 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
     var width: f32 = 0;
     if (self.backend == .d2d) {
         const fmt = self.text_format orelse return 0;
-        var layout: ?*gdip.IDWriteTextLayout = null;
-        if (dw_factory.?.lpVtbl[0].CreateTextLayout.?(dw_factory.?, units.ptr, @intCast(units.len), fmt, 1e6, 1e6, &layout) == 0) {
-            var m = gdip.DWRITE_TEXT_METRICS{
-                .left = 0,
-                .top = 0,
-                .width = 0,
-                .widthIncludingTrailingWhitespace = 0,
-                .height = 0,
-                .layoutWidth = 0,
-                .layoutHeight = 0,
-                .maxBidiReorderingDepth = 0,
-                .lineCount = 0,
-            };
-            if (layout.?.lpVtbl[0].GetMetrics.?(layout.?, &m) == 0)
-                width = m.widthIncludingTrailingWhitespace;
-            _ = layout.?.lpVtbl[0].Release.?(layout);
+        // Fast path first: a run the base font covers entirely at its one
+        // mono advance needs no layout at all. Falls through to the
+        // authoritative layout measure for everything else.
+        if (monoFastWidth(units, fmt.lpVtbl[0].GetFontSize.?(fmt))) |fast| {
+            width = fast;
+        } else {
+            width = dwriteLayoutWidth(fmt, units);
         }
     } else {
         const g = self.measure_graphics orelse self.graphics orelse return 0;
@@ -464,6 +455,159 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
     }
     self.measure_cache[slot] = .{ .hash = h, .width = width };
     return width;
+}
+
+// ---- monospace advance fast path ----
+// The D2D backend always lays out on the embedded Fira Code collection
+// (makeDWriteFormat), which is monospaced: every base-font glyph carries
+// the same design advance. A run whose every codepoint the base font
+// covers at exactly that advance then measures as count x advance — no
+// CreateTextLayout, no shaping, no fallback analysis (the TTextEditor
+// "measure once, multiply" idea, verified per codepoint instead of
+// assumed of the font). Per-codepoint verdicts are probed once through
+// the font face (glyph exists AND advanceWidth equals the mono advance —
+// this also rejects zero-width marks and double-width entries) and kept
+// in a bitmap; anything else (CJK/emoji fallback, combining marks, tabs,
+// astral/PUA) returns null and the caller uses the layout path, which
+// stays authoritative there.
+
+const mono_bitmap_cps: usize = 0x3000; // codepoints at/above this: never fast (CJK starts 0x2E80, PUA 0xE000, astral 0x10000)
+var mono_face: ?*gdip.IDWriteFontFace = null;
+var mono_adv: u32 = 0; // design units
+var mono_upem: u32 = 0;
+var mono_state: enum { uninit, unavailable, ready } = .uninit;
+var mono_probed: [mono_bitmap_cps / 8]u8 = @splat(0);
+var mono_ok: [mono_bitmap_cps / 8]u8 = @splat(0);
+
+/// One-time: font face from the embedded collection + the mono advance
+/// (design units) + unitsPerEm. False (latched) when anything is missing
+/// or the probe glyphs disagree on advance — i.e. the font is not mono —
+/// which keeps the fast path off if the embedded font ever changes.
+fn ensureMonoFastPath() bool {
+    switch (mono_state) {
+        .ready => return true,
+        .unavailable => return false,
+        .uninit => {},
+    }
+    mono_state = .unavailable;
+
+    const coll = dwrite_font_collection orelse return false;
+    var idx: u32 = 0;
+    var exists: gdip.BOOL = 0;
+    if (coll.lpVtbl[0].FindFamilyName.?(coll, dwrite_family[0..].ptr, &idx, &exists) != 0 or exists == 0) return false;
+    var family: ?*gdip.IDWriteFontFamily = null;
+    if (coll.lpVtbl[0].GetFontFamily.?(coll, idx, &family) != 0) return false;
+    defer comRelease(family.?);
+    var font: ?*gdip.IDWriteFont = null;
+    if (family.?.lpVtbl[0].GetFirstMatchingFont.?(family.?, gdip.DWRITE_FONT_WEIGHT_NORMAL, gdip.DWRITE_FONT_STRETCH_NORMAL, gdip.DWRITE_FONT_STYLE_NORMAL, &font) != 0) return false;
+    defer comRelease(font.?);
+    var face: ?*gdip.IDWriteFontFace = null;
+    if (font.?.lpVtbl[0].CreateFontFace.?(font.?, &face) != 0) return false;
+
+    var fm: gdip.DWRITE_FONT_METRICS = undefined;
+    face.?.lpVtbl[0].GetMetrics.?(face.?, &fm);
+    if (fm.designUnitsPerEm == 0) {
+        comRelease(face.?);
+        return false;
+    }
+
+    const probes = [_]u32{ 'M', 'i', 'l', '.', '0', ' ' };
+    var gi: [probes.len]u16 = @splat(0);
+    if (face.?.lpVtbl[0].GetGlyphIndicesW.?(face.?, &probes, probes.len, &gi) != 0) {
+        comRelease(face.?);
+        return false;
+    }
+    var gm: [probes.len]gdip.DWRITE_GLYPH_METRICS = undefined;
+    if (face.?.lpVtbl[0].GetDesignGlyphMetrics.?(face.?, &gi, gi.len, &gm, 0) != 0) {
+        comRelease(face.?);
+        return false;
+    }
+    for (gi, gm) |g, m| {
+        if (g == 0 or m.advanceWidth != gm[0].advanceWidth) {
+            comRelease(face.?);
+            return false;
+        }
+    }
+
+    mono_face = face; // kept for the process lifetime, like the other globals
+    mono_adv = gm[0].advanceWidth;
+    mono_upem = fm.designUnitsPerEm;
+    mono_state = .ready;
+    return true;
+}
+
+/// Bitmap verdict for one codepoint, probing the font face on first sight.
+fn monoCodepointOk(cp: u32) bool {
+    if (cp >= mono_bitmap_cps) return false;
+    const byte = cp >> 3;
+    const bit = @as(u8, 1) << @intCast(cp & 7);
+    if (mono_probed[byte] & bit != 0) return mono_ok[byte] & bit != 0;
+
+    var verdict = false;
+    if (mono_face) |face| {
+        var one_cp = [_]u32{cp};
+        var gi: [1]u16 = @splat(0);
+        if (face.lpVtbl[0].GetGlyphIndicesW.?(face, &one_cp, 1, &gi) == 0 and gi[0] != 0) {
+            var gm: [1]gdip.DWRITE_GLYPH_METRICS = undefined;
+            if (face.lpVtbl[0].GetDesignGlyphMetrics.?(face, &gi, 1, &gm, 0) == 0)
+                verdict = gm[0].advanceWidth == mono_adv;
+        }
+    }
+    if (verdict) mono_ok[byte] |= bit;
+    mono_probed[byte] |= bit;
+    return verdict;
+}
+
+/// Width of `units` when every codepoint is base-font mono: count x advance
+/// at the format's font size (DIPs). Null when the run needs real layout.
+/// The accumulation is a plain float add per codepoint — the same repeated
+/// addition a natural-mode layout performs, so the result matches the
+/// layout path bit-for-bit (the A/B regression test in test_render.zig
+/// locks that, ligatures included: Fira Code's ligature glyphs span the
+/// same total advance as their characters).
+pub fn monoFastWidth(units: []const u16, font_size_dip: f32) ?f32 {
+    if (!ensureMonoFastPath()) return null;
+    const adv = @as(f32, @floatFromInt(mono_adv)) * font_size_dip / @as(f32, @floatFromInt(mono_upem));
+
+    var w: f32 = 0;
+    var i: usize = 0;
+    while (i < units.len) {
+        var cp: u32 = units[i];
+        var n: usize = 1;
+        if (units[i] >= 0xD800 and units[i] <= 0xDBFF and i + 1 < units.len and
+            units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF)
+        {
+            cp = 0x10000 + ((@as(u32, units[i]) - 0xD800) << 10) + (@as(u32, units[i + 1]) - 0xDC00);
+            n = 2;
+        }
+        if (!monoCodepointOk(cp)) return null;
+        w += adv;
+        i += n;
+    }
+    return w;
+}
+
+/// Layout-measured width (widthIncludingTrailingWhitespace) — the path
+/// measureUtf16 caches and falls back to; exported so the fast-path A/B
+/// regression test measures through the very same call the editor uses.
+pub fn dwriteLayoutWidth(format: *gdip.IDWriteTextFormat, units: []const u16) f32 {
+    var layout: ?*gdip.IDWriteTextLayout = null;
+    if (dw_factory.?.lpVtbl[0].CreateTextLayout.?(dw_factory.?, units.ptr, @intCast(units.len), format, 1e6, 1e6, &layout) != 0)
+        return 0;
+    defer _ = layout.?.lpVtbl[0].Release.?(layout.?);
+    var m = gdip.DWRITE_TEXT_METRICS{
+        .left = 0,
+        .top = 0,
+        .width = 0,
+        .widthIncludingTrailingWhitespace = 0,
+        .height = 0,
+        .layoutWidth = 0,
+        .layoutHeight = 0,
+        .maxBidiReorderingDepth = 0,
+        .lineCount = 0,
+    };
+    if (layout.?.lpVtbl[0].GetMetrics.?(layout.?, &m) != 0) return 0;
+    return m.widthIncludingTrailingWhitespace;
 }
 
 /// Line metrics (height + baseline) DWrite reports for `units` laid out on
