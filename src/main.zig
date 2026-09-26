@@ -698,7 +698,7 @@ pub fn main() !void {
     _ = i18n.applySetting(actions.loadUiLangPref(allocator) orelse .system);
     @import("widgets/confirm.zig").refreshLabels();
     var font_name: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
+    _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
 
     // Window (platform layer owns class registration + creation)

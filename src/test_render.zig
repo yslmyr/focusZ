@@ -105,7 +105,7 @@ test "scroll frames match a clean repaint at fractional positions in both direct
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
     const r = paneRect(a, 0);
     app_local.layout.draw_x0 = r.x;
@@ -263,7 +263,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
     const r = paneRect(a, 0);
     app_local.layout.draw_x0 = r.x;
@@ -379,7 +379,7 @@ test "d2d font fallback maps CJK/emoji to real glyphs and paints them" {
     try r.beginBackFrame();
     try r.createMeasureContext(dc);
     var font_name: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
+    _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try r.makeResources(@ptrCast(&font_name), th);
 
     // Fallback chain: CJK and emoji map to a system font that HAS the
@@ -437,7 +437,7 @@ test "d2d mixed CJK/Latin lines keep the line grid content-invariant" {
     try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
     defer r.destroyBackBuffer();
     var font_name: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
+    _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try r.makeResources(@ptrCast(&font_name), th);
     const fmt = r.text_format orelse return error.SkipZigTest;
 
@@ -518,7 +518,7 @@ test "mono fast path matches layout measurement" {
     try std.testing.expect(r.resizeBackBuffer(dc, 320, 64));
     defer r.destroyBackBuffer();
     var font_name: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
+    _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try r.makeResources(@ptrCast(&font_name), th);
     const fmt = r.text_format orelse return error.SkipZigTest;
     const size = fmt.lpVtbl[0].GetFontSize.?(fmt);
@@ -607,7 +607,7 @@ test "confirm dialog hover lifts the hovered button" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     editor.dirty = true;
@@ -730,7 +730,7 @@ test "confirm dialog colors follow the loaded theme" {
     // The app always calls makeResources(a.theme) — mirror that so the
     // paint-side tone lookup (a.theme.ui_*) and the renderer brushes agree.
     app_local.theme = themed;
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     editor.dirty = true;
@@ -819,7 +819,7 @@ test "confirm dialog button text is vertically centered" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     editor.dirty = true;
@@ -913,7 +913,7 @@ test "confirm dialog button fill blends with the box like focus" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     editor.dirty = true;
@@ -1020,7 +1020,7 @@ test "horizontal scroll never draws text over the line numbers" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     const gwr: usize = @intFromFloat(gutterWidth(a));
@@ -1262,7 +1262,7 @@ test "d2d windowed swapchain present path works" {
     try std.testing.expect(r.swapchain != null); // windowed means swapchain
     try r.createMeasureContext(dc);
     var font_name: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(font_name[0..], "Consolas");
+    _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try r.makeResources(@ptrCast(&font_name), th);
 
     // Two full cycles through the real present path (flip rotates the back
@@ -1466,7 +1466,7 @@ test "arrow-key cursor follow starts a tween that survives afterEdit" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
     // Borrow a stack slot RECORD (updateTitle reads
     // slots.items[app_local.workspace.active].path): growing the list with the
@@ -1642,7 +1642,7 @@ test "click column mapping accounts for the pane origin" {
     app_local.renderer.tryUpgradeToD2d();
     defer app_local.renderer.shutdown();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     var panes = [_]Pane{
@@ -1713,7 +1713,7 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
     const mem_dc = platform.createCompatibleDC(dc);
     defer platform.deleteDC(mem_dc);
@@ -1840,7 +1840,7 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
     defer app_local.renderer.shutdown();
     try app_local.renderer.beginBackFrame();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     // two side-by-side panes over the same buffer; the right one is active
@@ -2030,7 +2030,7 @@ test "token kinds paint with their theme colors across theme switches" {
 
     // nord: keyword 81A1C1, type 8FBCBB, function 88C0D0, number D699B5,
     // comment EBCB8B - every kind must leave solid pixels behind.
-    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme.parse(nord_src).?);
+    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), theme.parse(nord_src).?);
     {
         const px = try Probe.probe(&r, mem, bmp, old_obj, wpx, hpx, line, 0xFF000000);
         defer std.testing.allocator.free(px);
@@ -2040,7 +2040,7 @@ test "token kinds paint with their theme colors across theme switches" {
     }
     // Switch themes on the same renderer (exactly what live preview does per
     // keystroke): the new colors must appear and nord's must be gone.
-    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme.parse(light_src).?);
+    try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), theme.parse(light_src).?);
     {
         const px = try Probe.probe(&r, mem, bmp, old_obj, wpx, hpx, line, 0xFFFFFFFF);
         defer std.testing.allocator.free(px);
@@ -2087,7 +2087,7 @@ const CaretFx = struct {
         a.renderer.tryUpgradeToD2d();
         self.up = true;
         try a.renderer.createMeasureContext(self.dc);
-        try a.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
+        try a.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), a.theme);
         a.viewport.char_advance = a.renderer.measureText("0");
     }
 
@@ -2524,7 +2524,7 @@ test "palette IME anchor sits on the palette's own input row" {
     try p.renderer.startup();
     defer p.renderer.shutdown();
     try p.renderer.createMeasureContext(fx.dc);
-    try p.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), a.theme);
+    try p.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), a.theme);
     p.mode = .commands;
 
     const empty = p.inputCaretPos();
@@ -2680,7 +2680,7 @@ test "hit test columns never land inside a UTF-8 sequence" {
     app_local.renderer.tryUpgradeToD2d();
     defer app_local.renderer.shutdown();
     try app_local.renderer.createMeasureContext(dc);
-    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), app_local.theme);
+    try app_local.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), app_local.theme);
     app_local.viewport.char_advance = app_local.renderer.measureText("0");
 
     var panes = [_]Pane{.{ .editor_idx = 0 }};

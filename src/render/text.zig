@@ -19,7 +19,9 @@ const wchar = @import("../wchar.zig");
 const gdip = @import("../c.zig").w;
 
 // focus's default font, embedded into the binary (no external file dependency).
-pub const fira_code_ttf = @embedFile("../assets/FiraCode-Retina.ttf");
+/// Cascadia Mono (OFL, microsoft/cascadia-code): the mono variant WITHOUT
+/// ligatures — per-codepoint advance math needs no ligature caveats.
+pub const cascadia_mono_ttf = @embedFile("../assets/CascadiaMono.ttf");
 
 // focus's default line height scale (120%); render.zig multiplies the GDI+
 // font metrics by the same constant for the line grid.
@@ -186,7 +188,7 @@ pub fn ensureGraphicsGlobals() bool {
         var file: ?*gdip.IDWriteFontFile = null;
         // owner == null: DWrite keeps its own reference to @embedFile data,
         // which lives for the whole process (dwrite_3.h contract).
-        if (loader.?.lpVtbl[0].CreateInMemoryFontFileReference.?(loader.?, dw_factory.?, fira_code_ttf.ptr, @intCast(fira_code_ttf.len), null, &file) != 0) return false;
+        if (loader.?.lpVtbl[0].CreateInMemoryFontFileReference.?(loader.?, dw_factory.?, cascadia_mono_ttf.ptr, @intCast(cascadia_mono_ttf.len), null, &file) != 0) return false;
 
         var builder: ?*gdip.IDWriteFontSetBuilder = null;
         if (dw_factory3.?.lpVtbl[0].CreateFontSetBuilder.?(dw_factory3.?, &builder) != 0) return false;
@@ -202,7 +204,7 @@ pub fn ensureGraphicsGlobals() bool {
 
         // Find the family the collection actually registered (Fira Code's
         // RIBBI family for the Retina weight is "Fira Code Retina").
-        const candidates = [_][]const u8{ "Fira Code Retina", "Fira Code", "Consolas" };
+        const candidates = [_][]const u8{"Cascadia Mono"}; // the embedded asset's family
         for (candidates) |name| {
             var wname: [64:0]u16 = @splat(0);
             const wlen = wchar.toUtf16Z(wname[0..], name) catch continue;
@@ -223,7 +225,8 @@ pub fn ensureGraphicsGlobals() bool {
     return true;
 }
 
-/// Fallback mappings for the embedded family. Targets resolve in the SYSTEM
+/// Fallback mappings for the embedded family (Cascadia Mono covers Latin
+/// only; CJK/emoji resolve in the system collection). Targets resolve in the SYSTEM
 /// collection (AddMapping collection = null), so the custom collection stays
 /// embedded-font-only; each target list is tried in order, covering locale
 /// differences (YaHei is an optional feature on non-zh Windows, where the
@@ -458,7 +461,7 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
 }
 
 // ---- monospace advance fast path ----
-// The D2D backend always lays out on the embedded Fira Code collection
+// The D2D backend always lays out on the embedded Cascadia Mono collection
 // (makeDWriteFormat), which is monospaced: every base-font glyph carries
 // the same design advance. A run whose every codepoint the base font
 // covers at exactly that advance then measures as count x advance — no

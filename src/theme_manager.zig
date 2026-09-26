@@ -21,7 +21,7 @@ const invalidate = @import("app.zig").invalidate; // the painter bookkeeping liv
 /// font-size or theme change.
 pub fn rebuildRendererResources(a: *App) void {
     var font_name: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(font_name[0..], "Consolas") catch return;
+    _ = wchar.toUtf16Z(font_name[0..], "Cascadia Mono") catch return;
     render.font_size_pt = a.window.font_size_pt;
     a.renderer.makeResources(@ptrCast(&font_name), a.theme) catch {};
     // The overlay windows paint with their own GDI+ renderers, so their brushes

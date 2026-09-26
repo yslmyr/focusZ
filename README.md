@@ -1,5 +1,23 @@
 # focusZ (Zig + GDI+)
 
+## 主字体切换：Fira Code → Cascadia Mono（2026-09-27）
+
+内嵌字体改为 **Cascadia Mono**（OFL，microsoft/cascadia-code，取自
+系统 C:\Windows\Fonts\CascadiaMono.ttf）：选 **Mono** 变体而非 Code
+——无连字，逐码点 advance 数学无需连字特例（等宽测量快路径的 A/B
+等值断言从「连字对恰好总宽相等」的经验命题变为构造性成立）。
+
+改动面：embed 资产换名（fira_code_ttf → cascadia_mono_ttf）、
+DWrite 家族候选表收敛为单条 "Cascadia Mono"、GDI+ 回退族名 4 处
+调用点（main/notify/palette/theme_manager）与 21 处测试从
+Consolas 改为 Cascadia Mono——GDI+ 回退与内嵌字体的度量从此一致
+（此前 Consolas 回退与内嵌 Fira Code 度量不同）。中文字形仍走系统
+回退链（微软雅黑→Noto→宋体→日韩兜底），不受影响。
+
+验证：test 100/100、test-render 143/143（mono 快路径/CJK 行网格/
+滚动帧自洽全过——换字体零回归）、check_claims 45/45、check_layers
+PASS、fmt 零违规；exe 同步；安装包 1.0.1 重建。
+
 ## i18n（中/英）+ Windows 安装包（2026-09-27）
 
 **界面本地化**：`src/i18n.zig` 单表双语（en/zh-Hans），覆盖对话框

@@ -17,7 +17,7 @@ const token_kind_count = @typeInfo(highlight.TokenKind).@"enum".fields.len;
 
 // Font metrics (focus defaults: Fira Code, 14pt, line height scale 120%).
 // The embedded Fira Code TTF and the 120% line-height scale live in
-// render/text.zig (text.fira_code_ttf / text.line_height_scale).
+// render/text.zig (text.cascadia_mono_ttf / text.line_height_scale).
 pub var font_size_pt: f32 = 14.0; // runtime-adjustable (focus Ctrl+Plus/Minus/0)
 
 // mingw's gdiplusgpstubs.h declares handles as opaque types:
@@ -695,7 +695,7 @@ pub const Renderer = struct {
         var collection: ?*gdip.GpFontCollection = null;
         if (gdip.GdipNewPrivateFontCollection(&collection) != gdip.Ok)
             return error.GdiplusFailed;
-        if (gdip.GdipPrivateAddMemoryFont(collection, @ptrCast(&text.fira_code_ttf), @intCast(text.fira_code_ttf.len)) != gdip.Ok)
+        if (gdip.GdipPrivateAddMemoryFont(collection, @ptrCast(&text.cascadia_mono_ttf), @intCast(text.cascadia_mono_ttf.len)) != gdip.Ok)
             return error.GdiplusFailed;
 
         // Family: "Fira Code" from the private collection; fallback to system font.
@@ -842,7 +842,7 @@ pub const Renderer = struct {
     /// Flush pending drawing so a CPU readback sees it. D2D defers to its own
     /// EndDraw/Flush in readbackPixelsD2d.
     /// Font family the IME composition window should draw with: the
-    /// system-installed fallback family ("Consolas"), NOT the embedded Fira
+    /// system-installed fallback family ("Cascadia Mono"), NOT the embedded
     /// Code - the IME renders that window in another process, where our
     /// process-local font is not visible, and an unknown face would silently
     /// fall back to the tiny default this is meant to fix.

@@ -54,7 +54,7 @@ pub const Notify = struct {
     pub fn create(self: *Notify, theme: @import("theme.zig").Theme, owner: w.HWND) !void {
         self.owner = owner;
         try self.renderer.startup();
-        try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Consolas"), theme);
+        try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), theme);
 
         var class_buf: [64:0]u16 = @splat(0);
         try platform.registerToolWindowClass(&class_buf, "FocusedNotify", proc);
