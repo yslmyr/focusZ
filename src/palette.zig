@@ -85,10 +85,14 @@ pub const Palette = struct {
     input: input_mod.Input = .{},
     keymap: keymap_mod.Keymap = .{},
 
-    /// Own GDI+ renderer. The palette paints into its own 32bpp DIB and hands it
-    /// to UpdateLayeredWindow, which a D2D-backed renderer cannot do (it draws
-    /// through its device context and has no GDI+ Graphics), so this one is
-    /// never upgraded to D2D.
+    /// Own GDI+ renderer. UpdateLayeredWindow composites a 32bpp
+    /// premultiplied DIB, and this renderer's D2D path (device context +
+    /// frame bitmap) does not land on such a DIB — GDI+ draws into it
+    /// directly. D2D COULD drive a layered window (a DC render target on
+    /// the DIB's memory DC, a bitmap copy, or DirectComposition), but for
+    /// a <=16-row surface none of those pays for a third target shape:
+    /// GDI+ is the minimal path here, with cjk_font covering its lack of
+    /// automatic font fallback.
     renderer: render.Renderer = .{},
     owner: w.HWND = null,
     hwnd: w.HWND = null,
