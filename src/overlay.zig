@@ -381,6 +381,15 @@ pub fn replaceAll(a: *App) void {
         a.workspace.editor.insertText(a.overlay.replace_text[0..a.overlay.replace_len]) catch break;
         applied += 1;
     }
+    if (count > 0) {
+        // Park the caret BEFORE the group closes: endUndoGroup snapshots the
+        // group's after-caret, and this 0 IS the op's final caret state —
+        // closing first made the snapshot point at the last replacement,
+        // so every Ctrl+Z just moved the caret instead of reverting
+        // (report step #3's two-phase undo caught it).
+        a.workspace.editor.cursor = 0;
+        a.workspace.editor.anchor = 0;
+    }
     a.workspace.editor.endUndoGroup();
     if (applied < count) {
         // OOM mid-batch: the completed prefix stays (one undo group), but
@@ -392,9 +401,5 @@ pub fn replaceAll(a: *App) void {
         // (fixes-recheck r5 P3: `count == starts.len` alone fired on exactly
         // 1024 matches — no skip, false alarm).
         a.notify.push(i18n.t(.n_replace_limit));
-    }
-    if (count > 0) {
-        a.workspace.editor.cursor = 0;
-        a.workspace.editor.anchor = 0;
     }
 }

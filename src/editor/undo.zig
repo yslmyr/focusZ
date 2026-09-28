@@ -8,7 +8,7 @@ const Editor = ed.Editor;
 const std = @import("std");
 const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorPos = Editor.CursorPos;
+const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 const max_undo_entries = Editor.max_undo_entries;
 /// Group every push between here and endUndoGroup into one undo step.
@@ -18,6 +18,16 @@ pub fn beginUndoGroup(self: *Editor) void {
 }
 
 pub fn endUndoGroup(self: *Editor) void {
+    // Group-close snapshot (report step #3): the caret as it stands after
+    // the last member op IS the group's after-state — the writer knows it
+    // exactly (ops that park the caret explicitly are covered; a heuristic
+    // would lie). The back-fill in pushUndo handles the open-ended case.
+    if (self.undo_group != 0 and self.undo_stack.items.len > 0) {
+        const last = &self.undo_stack.items[self.undo_stack.items.len - 1];
+        if (last.group == self.undo_group and last.cursor_after == null) {
+            last.cursor_after = .{ .cursor = self.cursor, .anchor = self.anchor };
+        }
+    }
     self.undo_group = 0;
 }
 
@@ -40,6 +50,11 @@ pub fn endUndoGroup(self: *Editor) void {
 /// undo_group there scattered the rest of the batch into per-record
 /// undo steps with "text temporarily gone" intermediate states.
 pub fn checkForeignDrift(self: *Editor) void {
+    // Snapshot the caret BEFORE anything mutates: this is the group-start
+    // state pushUndo writes into the group's first record (report step #3).
+    // Taken unconditionally — a burnt ledger still starts a fresh group
+    // whose before-state is exactly the caret as it stands here.
+    self.undo_cursor_pending = .{ .cursor = self.cursor, .anchor = self.anchor };
     if (self.last_seen_serial != self.buffer.edit_serial) {
         const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
         const group = self.undo_group;
@@ -95,6 +110,21 @@ pub fn pushUndo(self: *Editor, edit_in: Edit) !void {
             self.next_group +%= 1;
         }
     }
+    // Group-start snapshot (report step #3): the FIRST record of a group —
+    // standalone edits are their own group — carries the caret as it stood
+    // at the edit primitive's entry (undo_cursor_pending). Two-phase undo
+    // lands here on replay; redo compares against it. The PREVIOUS group's
+    // last record also receives its after-caret here: the pending snapshot
+    // is exactly "after the old group, before this one".
+    const group_start = self.undo_stack.items.len == 0 or
+        self.undo_stack.items[self.undo_stack.items.len - 1].group != edit.group;
+    if (group_start) {
+        if (self.undo_stack.items.len > 0) {
+            const prev_last = &self.undo_stack.items[self.undo_stack.items.len - 1];
+            if (prev_last.cursor_after == null) prev_last.cursor_after = self.undo_cursor_pending;
+        }
+        edit.cursor_before = self.undo_cursor_pending;
+    }
     try self.undo_stack.append(self.allocator, edit);
     capLedger(self, &self.undo_stack, self.undo_group);
     // OUR mutation is now recorded: resync so the entry-level drift
@@ -124,11 +154,16 @@ pub fn clearRedo(self: *Editor) void {
     self.redo_stack.clearRetainingCapacity();
 }
 
+/// The caret a replayed record leaves behind: insert ends after its text,
+/// delete ends at the deletion start. The group's LAST record therefore
+/// describes where the user's caret stood when the group finished — the
+/// "after" snapshot without storing one (report step #3).
+fn afterCursorOf(e: *const Edit) CursorPos {
+    const c = if (e.kind == .insert) e.pos + e.text.len else e.pos;
+    return .{ .cursor = c, .anchor = c };
+}
+
 pub fn undo(self: *Editor) !void {
-    // Extra cursors hold absolute byte offsets that this content change
-    // invalidates — keeping them corrupted the next multi-cursor insert
-    // . Drop them; the primary caret lands on the edit.
-    self.clearExtraCursors();
     // Shared-buffer drift guard (fixes-recheck r4 P0-1: this comparison
     // is the guard r3 CLAIMED but never wrote): a split-pane sibling or
     // a wholesale replacement moved the buffer under our ledger — every
@@ -148,6 +183,27 @@ pub fn undo(self: *Editor) !void {
     for (self.undo_stack.items) |e| {
         if (e.group == group0) group_len += 1;
     }
+    // TWO-PHASE UNDO (report step #3, focus editors.jai:3104): when the
+    // caret does NOT sit at the group's after-state, the first Ctrl+Z only
+    // moves it there — "let people hit undo again to see the changes" —
+    // and the second press replays. A caret already at the after-state
+    // (the just-edited case) replays immediately, indistinguishable from
+    // the old one-phase behavior. The after-state is the STORED one
+    // (back-filled at group close / next push); the position heuristic
+    // only covers the newest group whose after is not yet known.
+    {
+        const last = &self.undo_stack.items[self.undo_stack.items.len - 1];
+        const after = last.cursor_after orelse afterCursorOf(last);
+        if (self.cursor != after.cursor or self.anchor != after.anchor) {
+            self.cursor = after.cursor;
+            self.anchor = after.anchor;
+            return;
+        }
+    }
+    self.clearExtraCursors(); // extra cursors hold absolute offsets this content change invalidates
+    // The group's FIRST record (deepest of the contiguous group segment)
+    // carries the before-caret; grab it before the pops dismantle the range.
+    const before: ?CursorPos = self.undo_stack.items[self.undo_stack.items.len - group_len].cursor_before;
     try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + group_len);
     const first = self.undo_stack.pop().?;
     const group = first.group;
@@ -157,6 +213,12 @@ pub fn undo(self: *Editor) !void {
         if (self.undo_stack.items[self.undo_stack.items.len - 1].group != group) break;
         const edit = self.undo_stack.pop().?;
         try self.applyUndoOne(edit);
+    }
+    // Land the caret on the group's before-state (null = constructed
+    // record: keep the replay's edit.pos landing).
+    if (before) |cb| {
+        self.cursor = cb.cursor;
+        self.anchor = cb.anchor;
     }
     self.last_seen_serial = self.buffer.edit_serial; // our replay is the observed state now
     self.dirty = true;
@@ -189,12 +251,13 @@ pub fn applyUndoOne(self: *Editor, edit_in: Edit) !void {
         .pos = edit.pos,
         .text = mirror_text,
         .group = edit.group,
+        .cursor_before = edit.cursor_before,
+        .cursor_after = edit.cursor_after,
     });
     capLedger(self, &self.redo_stack, edit.group); // exempt the group UNDER TRANSFER: undoing a >cap group must not truncate the redo side mid-build (self-review catch on r6 P2-8)
 }
 
 pub fn redo(self: *Editor) !void {
-    self.clearExtraCursors(); // same staleness argument as undo
     if (self.last_seen_serial != self.buffer.edit_serial) {
         const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
         self.clearUndoRedo();
@@ -207,6 +270,27 @@ pub fn redo(self: *Editor) !void {
     for (self.redo_stack.items) |e| {
         if (e.group == rgroup0) rgroup_len += 1;
     }
+    // TWO-PHASE REDO (mirror of undo): the replay must start from the
+    // group's before-caret — the redo stack's TOP record is the group's
+    // first and carries the snapshot. A caret elsewhere gets moved there
+    // first (visual feedback), a caret already there replays immediately.
+    const before = self.redo_stack.items[self.redo_stack.items.len - 1].cursor_before;
+    if (before) |cb| {
+        if (self.cursor != cb.cursor or self.anchor != cb.anchor) {
+            self.cursor = cb.cursor;
+            self.anchor = cb.anchor;
+            return;
+        }
+    }
+    self.clearExtraCursors(); // same staleness argument as undo
+    // The group's LAST record (deepest of the contiguous redo segment) is
+    // where the replay ends: land the caret at its after-state (stored, or
+    // the position heuristic for a group that never got back-filled). The
+    // value is COPIED before the replay — the pops invalidate the slot.
+    const deepest_after: CursorPos = blk: {
+        const d = self.redo_stack.items[self.redo_stack.items.len - rgroup_len];
+        break :blk d.cursor_after orelse afterCursorOf(&d);
+    };
     try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + rgroup_len);
     const first = self.redo_stack.pop().?;
     const group = first.group;
@@ -216,6 +300,8 @@ pub fn redo(self: *Editor) !void {
         const edit = self.redo_stack.pop().?;
         try self.applyRedoOne(edit);
     }
+    self.cursor = deepest_after.cursor;
+    self.anchor = deepest_after.anchor;
     self.last_seen_serial = self.buffer.edit_serial;
     self.dirty = true;
 }
@@ -249,6 +335,8 @@ pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
         .pos = edit.pos,
         .text = mirror_text,
         .group = edit.group,
+        .cursor_before = edit.cursor_before,
+        .cursor_after = edit.cursor_after,
     });
     capLedger(self, &self.undo_stack, edit.group); // same trailing-run exemption for the group being re-pushed
 }
@@ -342,7 +430,12 @@ test "4097th standalone keystroke keeps a rolling window (r5 P1-3)" {
         try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "k") });
     }
     try std.testing.expectEqual(cap, e.undo_stack.items.len); // not 0, not 1
-    // the just-pushed record is the newest: undo rewinds it
+    // the just-pushed record is the newest: undo rewinds it. (The caret is
+    // parked at the record's after-state first — these pushes bypass the
+    // edit primitives, so no caret snapshot was taken; a caret elsewhere
+    // makes the two-phase undo only MOVE the caret, by design.)
+    e.cursor = 1;
+    e.anchor = 1;
     try e.undo();
     try std.testing.expectEqual(cap - 1, e.undo_stack.items.len);
 }
@@ -365,7 +458,10 @@ test "closed huge group then keystroke: evicted as a WHOLE group, never cut mid-
     // half-reverts the op) — the keystroke's own record survives alone.
     try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "s") });
     try std.testing.expectEqual(@as(usize, 1), e.undo_stack.items.len);
-    // and that survivor is undoable
+    // and that survivor is undoable (caret parked at its after-state — see
+    // the rolling-window test's note on bypassing the edit primitives)
+    e.cursor = 1;
+    e.anchor = 1;
     try e.undo();
     try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
 }

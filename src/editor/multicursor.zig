@@ -8,7 +8,7 @@ const ed = @import("../editor.zig");
 const Editor = ed.Editor;
 const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorPos = Editor.CursorPos;
+const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 pub fn cursorCount(self: *Editor) usize {
     return 1 + self.extra_cursors.items.len;

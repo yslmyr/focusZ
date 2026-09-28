@@ -10,11 +10,28 @@ pub const ExtraCursor = struct {
     desired_col: usize = 0,
 };
 
+/// One caret position (file-level so Edit.cursor_before can reference it;
+/// `Editor.CursorPos` is an alias kept for the existing call sites).
+pub const CursorPos = struct { cursor: usize, anchor: usize, desired_col: usize = 0 };
+
 pub const Edit = struct {
     kind: enum { insert, delete },
     pos: usize,
     text: []u8, // owned copy
     group: u32 = 0, // undo group: entries with the same id undo as ONE step
+    /// The primary caret (cursor+anchor) when the GROUP started — set on the
+    /// group's FIRST record only (null = record without a snapshot: undo
+    /// falls back to the record pos). focus's cursors_before
+    /// (buffer.jai:1872): undo replays land here, redo's two-phase check
+    /// compares against it.
+    cursor_before: ?CursorPos = null,
+    /// The primary caret when the group FINISHED (focus's cursors_after).
+    /// Back-filled by the NEXT group's first push or endUndoGroup — the
+    /// writer knows where the caret stands after the last member op;
+    /// derived values would lie for ops that park the caret explicitly.
+    /// null on the newest group until then: undo falls back to the
+    /// position heuristic (pos + len for insert, pos for delete).
+    cursor_after: ?CursorPos = null,
 
     pub fn deinit(self: *Edit, allocator: Allocator) void {
         allocator.free(self.text);
@@ -147,6 +164,10 @@ pub const Editor = struct {
     /// (fixes-recheck r3 P1 + r5 P1-2: the r5 redesign — pushUndo only
     /// WRITES the resync, it never compares).
     last_seen_serial: u64 = 0,
+    /// Caret snapshot taken at EDIT-PRIMITIVE ENTRY (checkForeignDrift runs
+    /// before any mutation): the before-state for the group's first undo
+    /// record (report step #3, focus's cursors_before). Consumed by pushUndo.
+    undo_cursor_pending: CursorPos = .{ .cursor = 0, .anchor = 0 },
     /// Set when the drift guard dropped a ledger (surfaces as a notify via
     /// the action layer — the Editor has no UI access) and when the
     /// 64-cursor fixed arrays truncated extras (r5 P1-5).
@@ -183,7 +204,7 @@ pub const Editor = struct {
 
     // ---- multi-cursor ----
 
-    pub const CursorPos = struct { cursor: usize, anchor: usize, desired_col: usize };
+    // CursorPos now lives at file scope (Edit.cursor_before needs it).
 
     // ---- edits ----
 

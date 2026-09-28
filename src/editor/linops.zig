@@ -8,7 +8,7 @@ const ed = @import("../editor.zig");
 const Editor = ed.Editor;
 const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorPos = Editor.CursorPos;
+const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 const indent_unit = Editor.indent_unit;
 /// Copy [start, end) from the buffer without the silent-truncation data
@@ -358,6 +358,14 @@ pub fn deleteLine(self: *Editor, buf: *const Buffer) !void {
 /// delete_line_and_go_up: like deleteLine but the caret moves to the end
 /// of the previous line.
 pub fn deleteLineAndGoUp(self: *Editor, buf: *const Buffer) !void {
+    // Wrapped in a group so the parked caret below is SNAPSHOTTED as the
+    // after-state at close: the op deletes as one record then moves the
+    // caret OUTSIDE it — without the group the stored after is missing and
+    // the heuristic (deletion start) never matches, forcing every Ctrl+Z
+    // into the re-arm phase first (adversarial review of step #3, P2-2 —
+    // the replaceAll lesson).
+    self.beginUndoGroup();
+    defer self.endUndoGroup();
     const span = self.selectionLineSpan(buf);
     const r = lineBlockRange(buf, span.l1, span.l2);
     if (r.end > r.start) try self.deleteRangeRecorded(r.start, r.end);

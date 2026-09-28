@@ -915,3 +915,77 @@ test "edit notifications: full_replace flush clears the sibling ledger and clamp
     try std.testing.expectEqual(buffer.edit_serial, edB.last_seen_serial); // reconciled, not burnt
     try std.testing.expect(!edB.history_dropped); // silent clear, no notify (r5 stance)
 }
+
+test "two-phase undo: caret away from the edit re-arms before replay; redo mirrors" {
+    // Report step #3 (focus editors.jai:3104): undo with the caret NOT at
+    // the group's after-state only MOVES the caret ("hit undo again to see
+    // the changes"); the next undo replays. A caret already at the
+    // after-state replays immediately. Redo mirrors: caret must sit at the
+    // group's before-state for the replay to fire.
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+
+    // Edit at offset 5 (before the newline; the after-state is cursor 6).
+    editor.cursor = 5;
+    editor.anchor = 5;
+    try editor.insertText("X"); // "helloX\n"
+    try std.testing.expectEqual(@as(usize, 6), editor.cursor);
+    try std.testing.expectEqualStrings("helloX\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+    // A caret WANDER after the edit (the user clicked elsewhere).
+    editor.cursor = 0;
+    editor.anchor = 0;
+
+    // Phase 1: the caret moves to the group's after-state; text unchanged.
+    try editor.undo();
+    try std.testing.expectEqual(@as(usize, 6), editor.cursor);
+    try std.testing.expectEqual(@as(usize, 6), editor.anchor);
+    try std.testing.expectEqualStrings("helloX\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+
+    // Phase 2: the replay fires, and the caret lands on the group's
+    // before-state (offset 5 — where the edit began).
+    try editor.undo();
+    try std.testing.expectEqualStrings("hello\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+    try std.testing.expectEqual(@as(usize, 5), editor.cursor);
+    try std.testing.expectEqual(@as(usize, 5), editor.anchor);
+
+    // Redo with the caret at the before-state: replays IMMEDIATELY, landing
+    // at the after-state.
+    try editor.redo();
+    try std.testing.expectEqualStrings("helloX\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+    try std.testing.expectEqual(@as(usize, 6), editor.cursor);
+
+    // Undo again (caret is at the after-state: replays immediately), then
+    // redo with a WANDERED caret: phase 1 moves it to the before-state.
+    try editor.undo();
+    editor.cursor = 2;
+    editor.anchor = 2;
+    try editor.redo();
+    // phase 1 must have MOVED the caret to the before-state (5) without
+    // replaying; the text is still the undone one.
+    try std.testing.expectEqual(@as(usize, 5), editor.cursor); // before-state
+    try std.testing.expectEqual(@as(usize, 5), editor.anchor);
+    try std.testing.expectEqualStrings("hello\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+    try editor.redo(); // caret now matches: replay
+    try std.testing.expectEqualStrings("helloX\n", blk: {
+        var out: [16]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+}

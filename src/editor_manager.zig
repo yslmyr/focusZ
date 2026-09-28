@@ -153,7 +153,20 @@ fn migratePos(buf: *const Buffer, pos: usize, n: EditNotification) usize {
 }
 
 fn shiftLedger(stack: *std.ArrayList(@import("editor.zig").Edit), buf: *const Buffer, n: EditNotification) void {
-    for (stack.items) |*rec| rec.pos = migratePos(buf, rec.pos, n);
+    for (stack.items) |*rec| {
+        rec.pos = migratePos(buf, rec.pos, n);
+        // The caret snapshots ride along: a stale cursor_after would force
+        // the sibling's next undo into its "re-arm" phase with a one-byte
+        // caret jump-back (adversarial review of step #3, P2-1).
+        if (rec.cursor_before) |*cb| {
+            cb.cursor = migratePos(buf, cb.cursor, n);
+            cb.anchor = migratePos(buf, cb.anchor, n);
+        }
+        if (rec.cursor_after) |*ca| {
+            ca.cursor = migratePos(buf, ca.cursor, n);
+            ca.anchor = migratePos(buf, ca.anchor, n);
+        }
+    }
 }
 
 /// Apply one notification to a sibling editor.

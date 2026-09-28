@@ -3,6 +3,7 @@
 //! per-pane scrollbar. Plain fns on App, re-exported by paint.zig.
 
 const std = @import("std");
+const CursorPos = @import("../editor.zig").CursorPos;
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const Editor = @import("../editor.zig").Editor;
@@ -159,7 +160,7 @@ fn drawRowDecorations(
     line: usize,
     line_start: usize,
     cursor_lc: anytype,
-    all_cursors: []Editor.CursorPos,
+    all_cursors: []CursorPos,
     cursor_n: usize,
     y: f32,
     lh: f32,
@@ -263,7 +264,7 @@ fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
     }
 }
 
-pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []Editor.CursorPos, cursor_n: usize) void {
+pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []CursorPos, cursor_n: usize) void {
     const lh = lineHeight(
         a,
     );
@@ -362,7 +363,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     );
     const rows: usize = @intFromFloat(@max(1.0, a.layout.draw_h / lh));
     const extra: usize = if (a.workspace.editor.viewport.scroll_yoff < 0) 1 else 0; // partial row peeking in at the bottom
-    var all_cursors: [64]Editor.CursorPos = undefined;
+    var all_cursors: [64]CursorPos = undefined;
     const cursor_n = a.workspace.editor.getAllCursors(&all_cursors);
     const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
 

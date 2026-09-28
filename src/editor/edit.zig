@@ -7,7 +7,7 @@ const ed = @import("../editor.zig");
 const Editor = ed.Editor;
 const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorPos = Editor.CursorPos;
+const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 pub fn insertText(self: *Editor, text: []const u8) !void {
     self.checkForeignDrift(); // r5 P1-2: foreign drift dies HERE, not on undo
