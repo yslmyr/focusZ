@@ -305,6 +305,10 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
         @import("app.zig").invalidate(a, a.window.hwnd);
         return;
     }
+    // Anchor BEFORE openFile: the pick's return anchor is where the user
+    // CAME FROM (this file's line) — anchoring after the switch would
+    // record the target file's old caret (step-#5 review P1-1).
+    @import("history.zig").pushCurrentBeforeJump(a);
     openFile(a, res.file) catch {};
     // belt & braces: re-assert activation AND focus on the editor
     if (a.window.hwnd != null) {

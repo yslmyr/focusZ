@@ -827,5 +827,9 @@ pub fn main() !void {
         // wrap toggle) re-anchors a running IME composition here - one call per
         // input frame, and paint.syncImePos only touches IMM when the caret moved.
         _ = paint.syncImePos(a, false);
+        // Navigation-history thresholding (report step #5, focus
+        // history_update): decides per frame whether the caret's new
+        // position earned a history entry (idle >= 1s or a >= 10-line move).
+        @import("history.zig").update(a);
     }
 }

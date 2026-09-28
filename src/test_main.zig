@@ -1035,3 +1035,127 @@ test "build output joins the search cache as a private pseudo-file" {
     search.onSearchPick(a, results[0]);
     try std.testing.expect(a.build.visible);
 }
+
+test "navigation history: jump anchors, thresholds, edit shift, back/forward across buffers" {
+    // Report step #5 (focus history.jai): jumps push (slot,line) anchors,
+    // motion is thresholded, edits SHIFT entries, back/forward traverse
+    // and can cross buffers.
+    const alloc = std.testing.allocator;
+    const hist = @import("history.zig");
+    var buffer = try Buffer.init(alloc, "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n");
+    defer buffer.deinit();
+    var buffer2 = try Buffer.init(alloc, "other\nlines\nhere\n");
+    defer buffer2.deinit();
+    var edA = Editor.init(alloc, &buffer);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buffer2);
+    defer edB.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edA });
+    defer a.workspace.slots.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer2, .editor = &edB });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+
+    // A deliberate jump anchors the CURRENT position (line 0) and then the
+    // caller moves; simulate by pushing and landing elsewhere.
+    hist.pushCurrentBeforeJump(a);
+    try std.testing.expectEqual(@as(usize, 1), a.workspace.cursor_hist_len);
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(10, 0);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    hist.pushCurrentBeforeJump(a); // anchor for the NEXT jump: line 10 recorded
+    try std.testing.expectEqual(@as(usize, 2), a.workspace.cursor_hist_len);
+    const top = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % a.workspace.cursor_hist.len];
+    try std.testing.expectEqual(@as(usize, 10), top.line);
+
+    // Edits SHIFT the anchors: insert 2 newlines above line 10 -> it is now 12.
+    a.workspace.editor.cursor = 0;
+    a.workspace.editor.anchor = 0;
+    try edA.insertText("x\ny\n");
+    @import("editor_manager.zig").afterEdit(a, null);
+    const shifted = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % a.workspace.cursor_hist.len];
+    try std.testing.expectEqual(@as(usize, 12), shifted.line); // the ring entry moved (top is a snapshot copy)
+
+    // goBack: the newest anchor (line 12) IS where we'd come from — the
+    // caret stands at byte 4 (line 2) after the insert; the first entry
+    // equal-or-ahead is skipped, landing on the OLDEST anchor (line 2
+    // after the same shift — same line as here, skipped too if equal).
+    // Deterministically: walk lands on the first entry whose (slot,line)
+    // differs; from line 2 that is the line-12 anchor.
+
+    hist.goBack(a, null);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.cursor);
+    // and back again to the line-2 anchor.
+    hist.goBack(a, null);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.cursor);
+
+    // goForward returns to line 12.
+    hist.goForward(a, null);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.cursor);
+
+    // Cross-buffer: anchor buffer1's line 12, switch to buffer 2, land on
+    // its line 2, then goBack must CROSS BACK to buffer 1 at line 12.
+    hist.pushCurrentBeforeJump(a); // anchor = buffer1 line 12 (current spot)
+    a.workspace.active = 1;
+    a.workspace.buffer = &buffer2;
+    a.workspace.editor = &edB;
+    edB.cursor = a.workspace.buffer.lineColToByte(2, 0);
+    edB.anchor = edB.cursor;
+    hist.pushCurrentBeforeJump(a); // anchor = buffer2 line 2
+    edB.cursor = a.workspace.buffer.lineColToByte(0, 0);
+    edB.anchor = edB.cursor;
+    hist.goBack(a, null); // first hop: buffer2 line 2 (the anchor above us)
+    try std.testing.expectEqual(@as(usize, 1), a.workspace.active);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.cursor);
+    hist.goBack(a, null); // second hop: cross back to buffer 1, line 12
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.active);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.cursor);
+}
+
+test "navigation history: a frame-tick update after goBack keeps goForward alive" {
+    // Step-#5 review P0: update() ran unconditionally each frame; right
+    // after a goBack the caret sits on an older entry, the threshold path
+    // truncated the forward tail and re-pushed — goForward was dead within
+    // the same frame. update must be a NO-OP while a traversal is in
+    // flight (pos != len).
+    const alloc = std.testing.allocator;
+    const hist = @import("history.zig");
+    var buffer = try Buffer.init(alloc, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer a.workspace.slots.deinit(alloc);
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+
+    hist.pushCurrentBeforeJump(a); // anchor line 0
+    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(10, 0);
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    hist.pushCurrentBeforeJump(a); // anchor line 10 (we "jumped" here)
+    try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
+
+    // The user goes back to line 0, and THE SAME FRAME's tick runs.
+    hist.goBack(a, null);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
+    hist.update(a); // the frame tick — must not touch the forward tail
+
+    // goForward is alive: back to line 10.
+    hist.goForward(a, null);
+    try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
+}

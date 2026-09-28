@@ -14,7 +14,6 @@ const langs_data = @import("langs_data.zig");
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
-const cursor_history = app_mod.cursor_history;
 const closed_max = app_mod.closed_max;
 const build_stamp = app_mod.build_stamp;
 const WM_APP_LOAD_DONE = app_mod.WM_APP_LOAD_DONE;
@@ -214,6 +213,12 @@ fn flushSiblingEditors(a: *App) void {
 
 pub fn afterEdit(a: *App, hwnd: w.HWND) void {
     selfReportFlags(a); // every edit path converges here (r6 P1-4): flags surface at the operation, not three unrelated switch arms
+    // The navigation history on THIS buffer rides each edit's line delta
+    // BEFORE the flush clears the notification list (report step #5:
+    // history points must survive edits).
+    for (a.workspace.buffer.notifications.items) |n| {
+        @import("history.zig").shiftForEdit(a, n);
+    }
     flushSiblingEditors(a); // report #2: siblings reconcile BEFORE any scroll/clamp work
     // Strips are content-keyed; only real text edits make them stale.
     // Cursor-only keys (arrows/Home/End/selection) must keep the cache warm
@@ -289,14 +294,8 @@ pub fn stripCrlf(content: []u8) struct { len: usize, had_crlf: bool } {
     return .{ .len = out, .had_crlf = had };
 }
 
-/// Push a cursor position onto the history ring (called on jumps).
-pub fn cursorHistoryPush(a: *App, pos: usize) void {
-    if (a.workspace.cursor_hist_len > 0 and a.workspace.cursor_hist_pos > 0 and
-        a.workspace.cursor_hist[a.workspace.cursor_hist_pos - 1] == pos) return;
-    if (a.workspace.cursor_hist_len < cursor_history) a.workspace.cursor_hist_len += 1;
-    a.workspace.cursor_hist[a.workspace.cursor_hist_pos % cursor_history] = pos;
-    a.workspace.cursor_hist_pos += 1;
-}
+// (cursorHistoryPush removed: the byte-offset history was replaced by
+// history.zig's (slot,line) entries — report step #5.)
 
 pub fn rememberClosedEditor(a: *App, path: ?[]u8) void {
     if (path) |pp| {
@@ -479,7 +478,26 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // code freed here and rememberClosedEditor never ran, leaving the
     // reopen command permanently empty (architecture review 2026-09-23 #8).
     rememberClosedEditor(a, a.workspace.slots.items[a.workspace.active].path);
+    const closed_slot = a.workspace.active;
     removeSlot(a, a.workspace.active);
+    // History entries ride the same slot renumbering as panes: entries FOR
+    // the closed buffer die, higher slots shift down — a stale {slot=1}
+    // must not start pointing at the buffer that REPLACED it (step-#5
+    // review P1-3).
+    {
+        const ring = &a.workspace.cursor_hist;
+        var kept: usize = 0;
+        for (ring[0..ring.len]) |e| {
+            if (e.slot == closed_slot) continue; // dead entry: dropped
+            var out = e;
+            if (out.slot > closed_slot) out.slot -= 1;
+            ring[kept % ring.len] = out;
+            kept += 1;
+        }
+        const dropped = ring.len - kept;
+        a.workspace.cursor_hist_len -|= dropped;
+        a.workspace.cursor_hist_pos = @min(a.workspace.cursor_hist_pos, a.workspace.cursor_hist_len);
+    }
     // fix panes: the one pointing AT the removed editor moves to the
     // clamped index; higher indices shift down.
     {

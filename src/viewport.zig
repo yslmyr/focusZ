@@ -654,6 +654,14 @@ pub fn rectContains(r: anytype, x: f32, y: f32) bool {
 /// overlay and build-error navigation (architecture review 2026-09-26,
 /// B5); callers add their own invalidate/updateTitle extras.
 pub fn jumpToLine(a: *App, line: usize) void {
+    @import("history.zig").pushCurrentBeforeJump(a); // report step #5: every deliberate jump is a return anchor
+    jumpToLineNoAnchor(a, line);
+}
+
+/// The jump body without the history anchor — history traversal
+/// (history.zig gotoEntry) uses this: landing ON a history entry must not
+/// push into / truncate the very ring being traversed.
+pub fn jumpToLineNoAnchor(a: *App, line: usize) void {
     const target = @min(line, a.workspace.buffer.lineCount() -| 1);
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(target, 0);
     a.workspace.editor.anchor = a.workspace.editor.cursor;

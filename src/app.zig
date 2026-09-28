@@ -93,6 +93,14 @@ pub const BufferSlot = struct {
     encoding: file_io.Encoding = .utf8,
 };
 
+/// One navigation-history entry (report step #5, focus history.jai): the
+/// buffer the caret was in plus a LINE anchor — lines survive edits (the
+/// shift by EditNotification lines_delta), raw byte offsets do not.
+pub const HistoryEntry = struct {
+    slot: usize = 0, // index into Workspace.slots at record time
+    line: usize = 0,
+};
+
 /// Focus's multi-editor manager: one slot list + the active slot's entries
 /// mirrored into `buffer`/`editor` so hot paths avoid double indirection;
 /// switch via activate() keeps them in sync.
@@ -103,8 +111,12 @@ pub const Workspace = struct {
     buffer: *Buffer = undefined, // points at active slot's buffer
     editor: *Editor = undefined, // points at active slot's editor
 
-    // cursor position history (cursor_go_back / cursor_go_forward)
-    cursor_hist: [cursor_history]usize = @splat(0),
+    // cursor position history (cursor_go_back / cursor_go_forward).
+    // Report step #5 upgrades it to the focus history.jai model: entries
+    // carry the buffer + line (not just a byte offset — edits and buffer
+    // switches shift lines, not bytes), recording is thresholded
+    // (1s idle or a >=10-line jump; see history.zig) and jumps push.
+    cursor_hist: [cursor_history]HistoryEntry = @splat(.{}),
     cursor_hist_len: usize = 0,
     cursor_hist_pos: usize = 0,
 

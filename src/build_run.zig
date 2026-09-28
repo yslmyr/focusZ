@@ -251,6 +251,9 @@ pub fn gotoBuildError(a: *App, hwnd: w.HWND, forward: bool) void {
         a.build.error_idx,
         a.build.error_count,
     });
+    // Anchor BEFORE openFile (step-#5 review P1-1): F8's return anchor is
+    // the user's source position, not the error file's old caret.
+    @import("history.zig").pushCurrentBeforeJump(a);
     openFile(a, err.file) catch {
         // relative path? try as-is relative to cwd (already the case)
         return;

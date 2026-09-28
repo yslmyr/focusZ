@@ -27,7 +27,6 @@ const build_run = @import("build_run.zig");
 const overlay = @import("overlay.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
-const cursor_history = app_mod.cursor_history;
 const closed_max = app_mod.closed_max;
 
 const platform = @import("platform/mod.zig");
@@ -362,7 +361,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (!shift) a.workspace.editor.anchor = a.workspace.buffer.len;
         },
         .jump_to_matching_bracket => {
-            editor_manager.cursorHistoryPush(a, a.workspace.editor.cursor);
+            @import("history.zig").pushCurrentBeforeJump(a);
             a.workspace.editor.jumpToMatchingBracket(a.workspace.buffer);
         },
         .move_up_to_empty_line => a.workspace.editor.moveToEmptyLine(a.workspace.buffer, true, shift),
@@ -710,22 +709,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // always fails, so the command silently did nothing.
             editor_manager.newUntitledBuffer(a) catch {};
         },
-        .cursor_go_back => {
-            if (a.workspace.cursor_hist_pos > 1) {
-                a.workspace.cursor_hist_pos -= 1;
-                const pos = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % cursor_history];
-                a.workspace.editor.cursor = @min(pos, a.workspace.buffer.len);
-                a.workspace.editor.anchor = a.workspace.editor.cursor;
-            }
-        },
-        .cursor_go_forward => {
-            if (a.workspace.cursor_hist_pos < a.workspace.cursor_hist_len) {
-                a.workspace.cursor_hist_pos += 1;
-                const pos = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % cursor_history];
-                a.workspace.editor.cursor = @min(pos, a.workspace.buffer.len);
-                a.workspace.editor.anchor = a.workspace.editor.cursor;
-            }
-        },
+        .cursor_go_back => @import("history.zig").goBack(a, hwnd),
+        .cursor_go_forward => @import("history.zig").goForward(a, hwnd),
         .go_to_previous_buffer => editor_manager.activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
         .go_to_next_buffer => editor_manager.activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len),
         .toggle_line_wrap => {
