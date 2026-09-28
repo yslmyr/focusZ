@@ -604,6 +604,94 @@ test "mono fast path matches layout measurement" {
     }
 }
 
+test "session win: line parses (negative coords, flags, CRLF)" {
+    const em = @import("editor_manager.zig");
+    const p = em.parseWinLine("win:-1920,50,1000,700,1") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, -1920), p.x);
+    try std.testing.expectEqual(@as(i32, 50), p.y);
+    try std.testing.expectEqual(@as(i32, 1000), p.w);
+    try std.testing.expectEqual(@as(i32, 700), p.h);
+    try std.testing.expect(p.maximized);
+    // CRLF tolerance and the unmaximized form
+    const p2 = em.parseWinLine("win:5,6,7,8,0\r") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!p2.maximized);
+    // Malformed lines must yield null (fall back to default position),
+    // not a crash or a zeroed placement.
+    try std.testing.expect(em.parseWinLine("win:1,2,3") == null);
+    try std.testing.expect(em.parseWinLine("win:a,b,c,d,e") == null);
+    try std.testing.expect(em.parseWinLine("active:2") == null);
+    try std.testing.expect(em.parseWinLine("") == null);
+}
+
+test "saved window placement validates against the monitor topology" {
+    // Two monitors: 1080p left of primary (negative coords), 2560x1440
+    // primary — the canonical multi-monitor layout.
+    const mons = [_]platform.Rect{
+        .{ .x = -1920, .y = 0, .w = 1920, .h = 1080 },
+        .{ .x = 0, .y = 0, .w = 2560, .h = 1440 },
+    };
+    const P = platform.Placement;
+    // Fully on either monitor
+    try std.testing.expect(platform.validatePlacement(P{ .x = 100, .y = 100, .w = 1000, .h = 700 }, &mons));
+    try std.testing.expect(platform.validatePlacement(P{ .x = -1500, .y = 50, .w = 1000, .h = 700 }, &mons));
+    // Spanning the seam is fine as long as a strip sits on a monitor
+    try std.testing.expect(platform.validatePlacement(P{ .x = -100, .y = 100, .w = 1200, .h = 700 }, &mons));
+    // Edge overlap of exactly the title strip (min(w,100) x min(h,40))
+    try std.testing.expect(platform.validatePlacement(P{ .x = 2460, .y = 0, .w = 1000, .h = 700 }, &mons));
+    // 90px sliver past the right edge: nothing grabbable
+    try std.testing.expect(!platform.validatePlacement(P{ .x = 2470, .y = 0, .w = 1000, .h = 700 }, &mons));
+    // Saved on a monitor that no longer exists (far left / below)
+    try std.testing.expect(!platform.validatePlacement(P{ .x = -4000, .y = 0, .w = 1000, .h = 700 }, &mons));
+    try std.testing.expect(!platform.validatePlacement(P{ .x = 100, .y = 2000, .w = 1000, .h = 700 }, &mons));
+    // Degenerate inputs
+    try std.testing.expect(!platform.validatePlacement(P{ .x = 0, .y = 0, .w = 0, .h = 700 }, &mons));
+    try std.testing.expect(!platform.validatePlacement(P{ .x = 0, .y = 0, .w = 1000, .h = 700 }, &[_]platform.Rect{}));
+}
+
+test "createWindow honors saved placement; capture round-trips" {
+    // Live end-to-end: create a hidden window AT a placement (the restore
+    // path), read its rect back, capture it through the persistence path
+    // (workspace->screen conversion) and validate against the real
+    // monitors — on whatever machine runs the suite.
+    const proc = struct {
+        fn p(hwnd: platform.Handle, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+            return platform.defaultProc(hwnd, msg, wp, lp);
+        }
+    }.p;
+    var mons: [16]platform.Rect = undefined;
+    const nm = platform.monitorRects(&mons);
+    try std.testing.expect(nm > 0);
+    const mon = mons[0];
+    const pos = platform.Rect{ .x = mon.x + 40, .y = mon.y + 40, .w = 480, .h = 320 };
+    const win = try platform.createWindow(.{
+        .class_name = std.unicode.utf8ToUtf16LeStringLiteral("FocusZPlacementTest"),
+        .title = std.unicode.utf8ToUtf16LeStringLiteral("placement"),
+        .client_w = 100,
+        .client_h = 100,
+        .proc = proc,
+        .pos = pos,
+    });
+    defer platform.destroyWindow(win);
+
+    var wr: w.RECT = undefined;
+    _ = w.GetWindowRect(win.handle, &wr);
+    if (wr.left != pos.x or wr.top != pos.y or wr.right - wr.left != pos.w or wr.bottom - wr.top != pos.h) {
+        std.debug.print("placement drift: asked {d},{d} {d}x{d} got {d},{d} {d}x{d}\n", .{ pos.x, pos.y, pos.w, pos.h, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top });
+    }
+    try std.testing.expectEqual(pos.x, wr.left);
+    try std.testing.expectEqual(pos.y, wr.top);
+    try std.testing.expectEqual(pos.w, wr.right - wr.left);
+    try std.testing.expectEqual(pos.h, wr.bottom - wr.top);
+
+    const pl = platform.capturePlacement(win.handle) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(pos.x, pl.x);
+    try std.testing.expectEqual(pos.y, pl.y);
+    try std.testing.expectEqual(pos.w, pl.w);
+    try std.testing.expectEqual(pos.h, pl.h);
+    try std.testing.expect(!pl.maximized);
+    try std.testing.expect(platform.validatePlacement(pl, mons[0..nm]));
+}
+
 test "confirm dialog hover lifts the hovered button" {
     // focus draw_button: hovering a button lifts its fill (alpha 0.6 -> 0.7).
     // The port paints the lift as a light wash over the tone color; drive the

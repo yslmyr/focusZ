@@ -701,6 +701,26 @@ pub fn main() !void {
     _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
 
+    // Session (paths + window placement) is read ONCE here: the placement
+    // must be known before the window exists, and the path restore below
+    // reuses the same read. With a file argument only the placement applies
+    // (paths/project root stay untouched).
+    const sess = if (file_arg == null) editor_manager.loadSession(a, allocator) else null;
+    var saved_pos: ?platform.Rect = null;
+    var saved_max = false;
+    const saved_pl: ?platform.Placement = if (sess) |s| s.win else editor_manager.loadWinPlacement(allocator);
+    if (saved_pl) |pl| {
+        // Multi-monitor: the monitor the window lived on may be gone (or
+        // shrank) since last close — fall back to the default position
+        // unless a grabbable strip lands on a CURRENT monitor.
+        var mons: [16]platform.Rect = undefined;
+        const nm = platform.monitorRects(&mons);
+        if (platform.validatePlacement(pl, mons[0..nm])) {
+            saved_pos = .{ .x = pl.x, .y = pl.y, .w = pl.w, .h = pl.h };
+            saved_max = pl.maximized;
+        }
+    }
+
     // Window (platform layer owns class registration + creation)
     const win: platform.Window = try platform.createWindow(.{
         .class_name = std.unicode.utf8ToUtf16LeStringLiteral("FocusedEditorZig"),
@@ -709,6 +729,7 @@ pub fn main() !void {
         .client_h = @intFromFloat(700.0 * a.renderer.dpi_scale),
         .proc = wndProc,
         .user = a,
+        .pos = saved_pos,
     });
     a.window.hwnd = win.handle;
     // focus platform_set_border_color: recolor the native caption to the theme
@@ -747,42 +768,42 @@ pub fn main() !void {
     }
     // focus's char_size (font advance): sizes the scrollbar (floor(1.5 * char))
     a.viewport.char_advance = a.renderer.measureText("0");
-    // restore the last session when launched without a file argument
-    if (file_arg == null) {
-        if (editor_manager.loadSession(a, allocator)) |sess| {
-            defer {
-                for (sess.paths) |pp| allocator.free(pp);
-                allocator.free(sess.paths);
-            }
-            // The session restored a project root (its "project:" line):
-            // the early loadConfig ran with an empty root and skipped the
-            // project's focus-config — reload now so the project's keymap,
-            // settings and build commands shape this launch too (and the
-            // first restored paint, not just manual project switches).
-            config.loadConfig(a);
-            for (sess.paths) |sp| {
-                editor_manager.openFile(a, sp) catch {};
-            }
-            // drop the pristine untitled placeholder (session files start at 0).
-            // editor_manager.closeBuffer removes the ACTIVE buffer, and editor_manager.openFile just made
-            // the last restored file active — point back at the placeholder.
-            var dropped_placeholder = false;
-            if (a.workspace.slots.items.len > 1 and a.workspace.slots.items[0].path == null and !a.workspace.slots.items[0].editor.dirty) {
-                a.workspace.active = 0;
-                editor_manager.closeBuffer(a, win.handle);
-                dropped_placeholder = true;
-            }
-            if (a.workspace.slots.items.len > 0) {
-                // sess.active was saved against the WITH-placeholder layout
-                // (it is the live a.workspace.active); the drop shifted every buffer
-                // down by one, so shift the restored index too .
-                const active = if (dropped_placeholder and sess.active > 0) sess.active - 1 else sess.active;
-                editor_manager.activateBuffer(a, @min(active, a.workspace.slots.items.len - 1));
-            }
+    // restore the last session (paths/project/active; the placement was
+    // already applied at createWindow above) when launched without a file
+    // argument
+    if (sess) |s| {
+        defer {
+            for (s.paths) |pp| allocator.free(pp);
+            allocator.free(s.paths);
+        }
+        // The session restored a project root (its "project:" line):
+        // the early loadConfig ran with an empty root and skipped the
+        // project's focus-config — reload now so the project's keymap,
+        // settings and build commands shape this launch too (and the
+        // first restored paint, not just manual project switches).
+        config.loadConfig(a);
+        for (s.paths) |sp| {
+            editor_manager.openFile(a, sp) catch {};
+        }
+        // drop the pristine untitled placeholder (session files start at 0).
+        // editor_manager.closeBuffer removes the ACTIVE buffer, and editor_manager.openFile just made
+        // the last restored file active — point back at the placeholder.
+        var dropped_placeholder = false;
+        if (a.workspace.slots.items.len > 1 and a.workspace.slots.items[0].path == null and !a.workspace.slots.items[0].editor.dirty) {
+            a.workspace.active = 0;
+            editor_manager.closeBuffer(a, win.handle);
+            dropped_placeholder = true;
+        }
+        if (a.workspace.slots.items.len > 0) {
+            // sess.active was saved against the WITH-placeholder layout
+            // (it is the live a.workspace.active); the drop shifted every buffer
+            // down by one, so shift the restored index too .
+            const active = if (dropped_placeholder and s.active > 0) s.active - 1 else s.active;
+            editor_manager.activateBuffer(a, @min(active, a.workspace.slots.items.len - 1));
         }
     }
 
-    platform.showWindow(win);
+    platform.showWindow(win, saved_max);
     platform.setTimer(win, .disk_poll, 1000); // disk-modification poll
     editor_manager.updateTitle(a, win.handle);
 

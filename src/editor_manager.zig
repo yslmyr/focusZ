@@ -633,29 +633,65 @@ pub fn doPaste(a: *App, hwnd: w.HWND) void {
 }
 
 /// Message pump used while a build runs (keeps the UI responsive).
-// ---- session (save/restore open buffers) ----
+// ---- session (save/restore open buffers + window placement) ----
+
+/// Parse one "win:x,y,w,h,maximized" session line (platform.Placement).
+/// Fields tolerate trailing \r; anything malformed returns null and the
+/// launch falls back to the default window position.
+pub fn parseWinLine(line_in: []const u8) ?platform.Placement {
+    if (!std.mem.startsWith(u8, line_in, "win:")) return null;
+    const line = std.mem.trim(u8, line_in, " \t\r");
+    var it = std.mem.splitScalar(u8, line[4..], ',');
+    var v: [5]i32 = undefined;
+    var n: usize = 0;
+    while (it.next()) |f| {
+        if (n >= v.len) return null;
+        v[n] = std.fmt.parseInt(i32, f, 10) catch return null;
+        n += 1;
+    }
+    if (n != v.len) return null;
+    return .{ .x = v[0], .y = v[1], .w = v[2], .h = v[3], .maximized = v[4] != 0 };
+}
+
 pub fn saveSession(a: *App) void {
-    if (a.workspace.slots.items.len == 0) return;
-    // Dynamic buffer : the old fixed 64KB stack buffer truncated the
-    // session when a project had many/long paths.
     var list = std.ArrayList(u8).empty;
     const alloc = a.allocator;
     defer list.deinit(alloc);
-    for (a.workspace.slots.items) |slot| {
-        if (slot.path) |path| {
-            list.appendSlice(alloc, path) catch break;
-            list.append(alloc, '\n') catch break;
-        }
+    // Window placement goes FIRST and survives even when no file paths do:
+    // "open where it was last closed" holds for a no-files quit too.
+    // Quitting in fullscreen must save the PRE-toggle rect (fs_saved_rect),
+    // not the live cover-the-monitor geometry.
+    var placed: ?platform.Placement = null;
+    if (a.window.fullscreen) {
+        const sr = a.window.fs_saved_rect;
+        if (sr.right > sr.left and sr.bottom > sr.top)
+            placed = .{ .x = sr.left, .y = sr.top, .w = sr.right - sr.left, .h = sr.bottom - sr.top, .maximized = false };
     }
-    if (list.items.len == 0) return; // nothing persistent
-    if (a.layout.project_root) |pr| {
-        var pbuf: [1200]u8 = undefined;
-        const pline = std.fmt.bufPrint(&pbuf, "project:{s}\n", .{pr}) catch "";
+    if (placed == null) placed = platform.capturePlacement(a.window.hwnd);
+    if (placed) |p| {
+        var pbuf: [96]u8 = undefined;
+        const pline = std.fmt.bufPrint(&pbuf, "win:{d},{d},{d},{d},{d}\n", .{ p.x, p.y, p.w, p.h, @intFromBool(p.maximized) }) catch "";
         if (pline.len > 0) list.appendSlice(alloc, pline) catch {};
     }
-    var abuf: [32]u8 = undefined;
-    const active_line = std.fmt.bufPrint(&abuf, "active:{d}\n", .{a.workspace.active}) catch return;
-    list.appendSlice(alloc, active_line) catch {};
+    if (a.workspace.slots.items.len > 0) {
+        // Dynamic buffer : the old fixed 64KB stack buffer truncated the
+        // session when a project had many/long paths.
+        for (a.workspace.slots.items) |slot| {
+            if (slot.path) |path| {
+                list.appendSlice(alloc, path) catch break;
+                list.append(alloc, '\n') catch break;
+            }
+        }
+        if (a.layout.project_root) |pr| {
+            var pbuf: [1200]u8 = undefined;
+            const pline = std.fmt.bufPrint(&pbuf, "project:{s}\n", .{pr}) catch "";
+            if (pline.len > 0) list.appendSlice(alloc, pline) catch {};
+        }
+        var abuf: [32]u8 = undefined;
+        const active_line = std.fmt.bufPrint(&abuf, "active:{d}\n", .{a.workspace.active}) catch "";
+        list.appendSlice(alloc, active_line) catch {};
+    }
+    if (list.items.len == 0) return; // nothing persistent
     const n = list.items.len;
     const buf = list.items;
     var wname: [64:0]u16 = @splat(0);
@@ -663,7 +699,7 @@ pub fn saveSession(a: *App) void {
     _ = platform.writeSmallFile(@ptrCast(&wname), buf[0..n]);
 }
 
-pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u8, active: usize } {
+pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u8, active: usize, win: ?platform.Placement } {
     var wname: [64:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
     const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
@@ -671,9 +707,14 @@ pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u
 
     var list = std.ArrayList([]u8).empty;
     var active: usize = 0;
+    var win: ?platform.Placement = null;
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
+        if (parseWinLine(line)) |p| {
+            win = p;
+            continue;
+        }
         if (std.mem.startsWith(u8, line, "active:")) {
             active = std.fmt.parseUnsigned(usize, line[7..], 10) catch 0;
             continue;
@@ -684,12 +725,27 @@ pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u
         }
         list.append(allocator, allocator.dupe(u8, line) catch continue) catch break;
     }
-    if (list.items.len == 0) {
+    if (list.items.len == 0 and win == null) {
         list.deinit(allocator);
         return null;
     }
     const paths = list.toOwnedSlice(allocator) catch return null;
-    return .{ .paths = paths, .active = active };
+    return .{ .paths = paths, .active = active, .win = win };
+}
+
+/// Placement-only read for launches WITH a file argument: paths and the
+/// project root must not be restored there, but the window should still
+/// open where it was last closed.
+pub fn loadWinPlacement(allocator: std.mem.Allocator) ?platform.Placement {
+    var wname: [64:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
+    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
+    defer allocator.free(content);
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |line| {
+        if (parseWinLine(line)) |p| return p;
+    }
+    return null;
 }
 
 /// focus's auto_close_brackets + auto_surround_with_brackets_and_quotes.

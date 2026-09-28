@@ -23,6 +23,10 @@ pub const TimerId = impl.TimerId;
 pub const Window = impl.Window;
 pub const PaintSession = impl.PaintSession;
 pub const CreateOptions = impl.CreateOptions;
+pub const Placement = impl.Placement;
+pub const capturePlacement = impl.capturePlacement;
+pub const monitorRects = impl.monitorRects;
+pub const validatePlacement = impl.validatePlacement;
 
 pub const setup = impl.setup;
 pub const createWindow = impl.createWindow;

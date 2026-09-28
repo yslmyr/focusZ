@@ -62,6 +62,10 @@ pub const CreateOptions = struct {
     user: ?*anyopaque = null,
     /// RT_ICON resource id embedded by src/assets/icon.rc
     icon_resource: u16 = 2,
+    /// Restored outer placement in screen coordinates (validatePlacement
+    /// already vetted it against the current monitors); null = Windows
+    /// default position + the computed client size.
+    pos: ?Rect = null,
 };
 
 pub fn createWindow(o: CreateOptions) !Window {
@@ -107,15 +111,20 @@ pub fn createWindow(o: CreateOptions) !Window {
     out.instance = hinstance;
     out.client_w = o.client_w;
     out.client_h = o.client_h;
+    // Restored placement wins over the default-position + computed-size path.
+    const px: i32 = if (o.pos) |p| p.x else w.CW_USEDEFAULT;
+    const py: i32 = if (o.pos) |p| p.y else w.CW_USEDEFAULT;
+    const pw: i32 = if (o.pos) |p| p.w else rect.right - rect.left;
+    const ph: i32 = if (o.pos) |p| p.h else rect.bottom - rect.top;
     out.handle = w.CreateWindowExW(
         0,
         o.class_name,
         o.title,
         style,
-        w.CW_USEDEFAULT,
-        w.CW_USEDEFAULT,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
+        px,
+        py,
+        pw,
+        ph,
         null,
         null,
         hinstance,
@@ -124,9 +133,94 @@ pub fn createWindow(o: CreateOptions) !Window {
     return out;
 }
 
-pub fn showWindow(win: Window) void {
-    _ = w.ShowWindow(win.handle, w.SW_SHOW);
+pub fn showWindow(win: Window, maximized: bool) void {
+    _ = w.ShowWindow(win.handle, if (maximized) w.SW_MAXIMIZE else w.SW_SHOW);
     _ = w.UpdateWindow(win.handle);
+}
+
+// ---- window placement persistence (multi-monitor aware) ----
+
+/// Saved outer placement in SCREEN coordinates plus the maximized flag.
+pub const Placement = struct { x: i32, y: i32, w: i32, h: i32, maximized: bool = false };
+
+/// Capture the window's placement for persistence. GetWindowPlacement is
+/// used (not GetWindowRect) because it also reports where a MAXIMIZED
+/// window would restore to; its rcNormalPosition is in workspace
+/// coordinates (origin = primary monitor work area), converted here by
+/// offsetting with the primary work-area origin.
+pub fn capturePlacement(hwnd: Handle) ?Placement {
+    if (hwnd == null) return null;
+    var wp: w.WINDOWPLACEMENT = undefined;
+    wp.length = @sizeOf(w.WINDOWPLACEMENT);
+    if (w.GetWindowPlacement(hwnd, &wp) == 0) return null;
+
+    var ox: i32 = 0;
+    var oy: i32 = 0;
+    const primary = w.MonitorFromPoint(.{ .x = 0, .y = 0 }, w.MONITOR_DEFAULTTOPRIMARY);
+    if (@intFromPtr(primary) != 0) {
+        var mi = std.mem.zeroes(w.MONITORINFO);
+        mi.cbSize = @sizeOf(w.MONITORINFO);
+        if (w.GetMonitorInfoW(primary, &mi) != 0) {
+            ox = mi.rcWork.left;
+            oy = mi.rcWork.top;
+        }
+    }
+    const n = wp.rcNormalPosition;
+    return .{
+        .x = n.left + ox,
+        .y = n.top + oy,
+        .w = n.right - n.left,
+        .h = n.bottom - n.top,
+        .maximized = wp.showCmd == w.SW_SHOWMAXIMIZED,
+    };
+}
+
+/// Fill `buf` with the current monitors' full rects; returns the count.
+/// max_monitors is a hard cap: Windows supports 64 display devices.
+const max_monitors: usize = 16;
+pub fn monitorRects(buf: []Rect) usize {
+    var ctx = struct { out: []Rect, n: usize }{ .out = buf, .n = 0 };
+    const Ctx = @TypeOf(ctx);
+    const cb = struct {
+        fn enumProc(hmon: w.HMONITOR, hdc: w.HDC, rect: ?*w.RECT, data: w.LPARAM) callconv(.winapi) w.BOOL {
+            _ = hmon;
+            _ = hdc;
+            const c: *Ctx = @ptrFromInt(@as(usize, @intCast(data)));
+            if (c.n < c.out.len) {
+                if (rect) |r| {
+                    c.out[c.n] = .{
+                        .x = r.left,
+                        .y = r.top,
+                        .w = r.right - r.left,
+                        .h = r.bottom - r.top,
+                    };
+                    c.n += 1;
+                }
+            }
+            return 1;
+        }
+    }.enumProc;
+    _ = w.EnumDisplayMonitors(null, null, cb, @intCast(@intFromPtr(&ctx)));
+    return ctx.n;
+}
+
+/// Multi-monitor sanity check for a saved placement: at least one CURRENT
+/// monitor must hold a grabbable strip of the window — min(w,100) x
+/// min(h,40) px of intersection (a title-bar-sized region). Rejects a
+/// window whose monitor was unplugged or whose resolution shrank past
+/// reachability; pure so the multi-monitor matrix is unit-testable.
+pub fn validatePlacement(p: Placement, monitors: []const Rect) bool {
+    if (monitors.len == 0 or p.w <= 0 or p.h <= 0) return false;
+    const need_w = @min(p.w, @as(i32, 100));
+    const need_h = @min(p.h, @as(i32, 40));
+    for (monitors) |m| {
+        const ix0 = @max(p.x, m.x);
+        const ix1 = @min(p.x + p.w, m.x + m.w);
+        const iy0 = @max(p.y, m.y);
+        const iy1 = @min(p.y + p.h, m.y + m.h);
+        if (ix1 - ix0 >= need_w and iy1 - iy0 >= need_h) return true;
+    }
+    return false;
 }
 
 pub fn destroyWindow(win: Window) void {
