@@ -211,6 +211,16 @@ pub fn rerunSearch(self: *Palette) void {
     self.select_idx = 0;
     self.scroll = 0;
     self.total_matches = 0;
+    // Disk changed since the cache was built (watcher flagged, report
+    // step #7): rebuild before scanning — focus finder.jai's
+    // need_to_refresh_results semantics.
+    {
+        const a: *@import("../app.zig").App = @ptrCast(@alignCast(self.host));
+        if (a.search.cache_stale) {
+            a.search.cache_stale = false;
+            @import("../search.zig").buildSearchCache(a);
+        }
+    }
     self.result_count = if (self.run_search) |cb|
         cb(self.host, self.text_buf[0..self.text_len], self.effectiveCaseSensitive(), self.whole_word, self.regex_search, &self.results, &self.total_matches)
     else

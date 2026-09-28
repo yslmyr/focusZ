@@ -1159,3 +1159,45 @@ test "navigation history: a frame-tick update after goBack keeps goForward alive
     hist.goForward(a, null);
     try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
 }
+
+test "watcher flags the search cache stale; next keystroke rebuilds" {
+    // Report step #7 (low-risk half): a disk change while the search
+    // palette is open must not leave it searching the old snapshot — the
+    // ping flags cache_stale, rerunSearch rebuilds before scanning.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        @import("search.zig").freeSearchCache(a);
+        app_local.build.out.deinit(alloc);
+    }
+
+    // Build a cache knowing only the old content.
+    a.build.name = "cmd";
+    a.build.out.appendSlice(alloc, "oldmarker\n") catch unreachable;
+    a.build.text = a.build.out.items;
+    const search = @import("search.zig");
+    search.buildSearchCache(a);
+    try std.testing.expect(!a.search.cache_stale);
+
+    // Disk change ping: the flag goes up WITHOUT touching the cache.
+    a.search.cache_stale = false;
+    editor_manager.checkAllDiskModifications(a);
+    try std.testing.expect(a.search.cache_stale);
+
+    // rerunSearch consumes the flag and rebuilds — the build output now
+    // carries newmarker (simulating the change), so the new query hits it.
+    a.build.out.clearRetainingCapacity();
+    a.build.out.appendSlice(alloc, "newmarker\n") catch unreachable;
+    a.build.text = a.build.out.items;
+    a.palette.host = a;
+    a.palette.run_search = null; // rebuild path is what we assert; scanning via runSearch directly below
+    a.palette.rerunSearch();
+    try std.testing.expect(!a.search.cache_stale); // consumed
+    var found_new = false;
+    for (a.search.cache) |sf| {
+        if (sf.kind == .build and std.mem.indexOf(u8, sf.content, "newmarker") != null) found_new = true;
+    }
+    try std.testing.expect(found_new);
+}

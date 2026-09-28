@@ -239,6 +239,10 @@ pub const Search = struct {
     arena_len: usize = 0,
     cache: []SearchFile = &.{},
     truncated: bool = false, // regex budget ran out: results incomplete
+    /// The watcher saw disk changes since this cache was built (report
+    /// step #7): the next keystroke rebuilds instead of searching a stale
+    /// snapshot (focus finder.jai's need_to_refresh_results).
+    cache_stale: bool = false,
 
     // finder (Ctrl+P) file list cache
     file_list: [][]u8 = &.{},

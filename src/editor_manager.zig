@@ -643,6 +643,11 @@ pub fn checkDiskModification(a: *App) void {
 // tab now lights its dirty flag too.
 pub fn checkAllDiskModifications(a: *App) void {
     var wbuf: [1024:0]u16 = @splat(0);
+    // The open search palette's cache is now stale (focus finder.jai's
+    // need_to_refresh_results): flag it so the next keystroke rebuilds
+    // instead of searching last session's snapshot (report step #7 — the
+    // low-risk half of the request-generation model).
+    a.search.cache_stale = true;
     for (a.workspace.slots.items) |*slot| {
         const path = slot.path orelse continue;
         _ = wchar.toUtf16Z(wbuf[0..], path) catch continue;
