@@ -3,6 +3,7 @@ const std = @import("std");
 
 const render = @import("render.zig");
 const Buffer = @import("buffer.zig").Buffer;
+const EditNotification = @import("buffer.zig").EditNotification;
 const Editor = @import("editor.zig").Editor;
 const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
@@ -118,15 +119,89 @@ pub fn selfReportFlags(a: *App) void {
 
 /// Clamp to a codepoint boundary (r6 P3): a byte-granular @min can land a
 /// cursor mid-UTF-8-sequence after a wholesale replace shrank the buffer —
-/// the next keystroke would split the character.
+/// the next keystroke would split the character. p == buf.len is legal
+/// (EOF cursor): at() would read text[text.len] out of bounds there, and
+/// migratePos's full_replace branch feeds it exactly that for every
+/// sibling cursor parked at EOF (adversarial review of step #2, P1-2).
 pub fn clampToCodepoint(buf: *const Buffer, pos: usize) usize {
     const p = @min(pos, buf.len);
-    if (p > 0 and (buf.at(p) & 0xC0) == 0x80) return buf.prevChar(p);
+    if (p > 0 and p < buf.len and (buf.at(p) & 0xC0) == 0x80) return buf.prevChar(p);
     return p;
+}
+
+// ---- Edit_Notification consumers (report step #2, focus buffer.jai:1903) ----
+// One {offset, delta} notification per text mutation, collected by the
+// Buffer primitives and applied here to every editor that SHARES the buffer
+// but didn't perform the edit: cursors/anchors migrate, the viewport anchor
+// follows the line delta, and the undo ledger SHIFTS instead of being burnt
+// by the drift guard — the sibling keeps its history across the other
+// pane's edits.
+
+/// Where one position lands after the edit. Deletion start stays put; a
+/// position inside the deleted range clamps to its start; positions at or
+/// after an insertion follow it.
+fn migratePos(buf: *const Buffer, pos: usize, n: EditNotification) usize {
+    if (n.full_replace) return clampToCodepoint(buf, pos);
+    if (n.delta >= 0) {
+        if (pos >= n.offset) return pos + @as(usize, @intCast(n.delta));
+        return pos;
+    }
+    const d: usize = @intCast(-n.delta);
+    if (pos > n.offset + d) return pos - d;
+    if (pos > n.offset) return n.offset; // inside the deleted range
+    return pos; // at or before the deletion start: stays
+}
+
+fn shiftLedger(stack: *std.ArrayList(@import("editor.zig").Edit), buf: *const Buffer, n: EditNotification) void {
+    for (stack.items) |*rec| rec.pos = migratePos(buf, rec.pos, n);
+}
+
+/// Apply one notification to a sibling editor.
+pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void {
+    e.cursor = migratePos(buf, e.cursor, n);
+    e.anchor = migratePos(buf, e.anchor, n);
+    for (e.extra_cursors.items) |*x| {
+        x.cursor = migratePos(buf, x.cursor, n);
+        x.anchor = migratePos(buf, x.anchor, n);
+    }
+    // Viewport anchor (line-based): edits above the top row move it by the
+    // line delta, then clamp to the new row count. Edits below don't move it.
+    if (n.lines_delta != 0) {
+        const top = @min(e.viewport.scroll_line, buf.lineCount() -| 1);
+        if (n.offset <= buf.lineStart(top)) {
+            const moved = @as(isize, @intCast(e.viewport.scroll_line)) + n.lines_delta;
+            e.viewport.scroll_line = if (moved < 0) 0 else @intCast(moved);
+        }
+        e.viewport.scroll_line = @min(e.viewport.scroll_line, buf.lineCount() -| 1);
+    }
+    if (n.full_replace) {
+        e.clearUndoRedo(); // one {offset, delta} cannot shift a ledger across a whole new document
+    } else {
+        shiftLedger(&e.undo_stack, buf, n);
+        shiftLedger(&e.redo_stack, buf, n);
+    }
+    // The sibling is now RECONCILED with reality: the drift guard must treat
+    // the serial as observed, not as foreign change to burn the ledger over.
+    e.last_seen_serial = buf.edit_serial;
+}
+
+/// Consume the active buffer's pending notifications for every OTHER editor
+/// on the same buffer (the editing pane manages its own cursor). Runs at
+/// the head of afterEdit, before any scroll/clamp work.
+fn flushSiblingEditors(a: *App) void {
+    const buf = a.workspace.buffer;
+    if (buf.notifications.items.len == 0) return;
+    for (a.workspace.slots.items) |slot| {
+        if (slot.buffer != buf) continue;
+        if (slot.editor == a.workspace.editor) continue;
+        for (buf.notifications.items) |n| applyEditNotification(slot.editor, buf, n);
+    }
+    buf.notifications.clearRetainingCapacity();
 }
 
 pub fn afterEdit(a: *App, hwnd: w.HWND) void {
     selfReportFlags(a); // every edit path converges here (r6 P1-4): flags surface at the operation, not three unrelated switch arms
+    flushSiblingEditors(a); // report #2: siblings reconcile BEFORE any scroll/clamp work
     // Strips are content-keyed; only real text edits make them stale.
     // Cursor-only keys (arrows/Home/End/selection) must keep the cache warm
     // or every scroll frame re-rasterizes ~40 rows against a strip budget

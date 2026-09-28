@@ -761,3 +761,157 @@ test "deferred quit pipeline: conflict parks the action, the answer re-enters" {
     defer alloc.free(untouched);
     try std.testing.expectEqualStrings("external again\n", untouched);
 }
+
+test "edit notifications migrate a sibling editor's cursor, viewport and ledger" {
+    // Report step #2 (focus Edit_Notification): a pane editing a SHARED
+    // buffer must move the sibling pane's cursors, viewport anchor and undo
+    // ledger instead of leaving them stale (old behavior: the drift guard
+    // burnt the sibling's whole history on its next keystroke).
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "alpha\nbeta\ngamma\n");
+    defer buffer.deinit();
+    var edA = Editor.init(alloc, &buffer);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buffer);
+    defer edB.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edA });
+    defer a.workspace.slots.deinit(alloc);
+    defer a.deferred.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edB });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer a.layout.panes.deinit(alloc);
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+    // B sits on "gamma" (line 2, byte 10) with a viewport parked at line 2
+    // and a ledger recording an edit at byte 12 — built through the REAL
+    // edit path (Editor owns its stack; poking it directly fights the
+    // ownership and segfaults the flush).
+    edB.viewport.scroll_line = 2;
+    a.workspace.active = 1;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edB;
+    edB.cursor = 12;
+    edB.anchor = 12;
+    try edB.insertText("x"); // ledger record {pos=12}; cursor now 13
+    editor_manager.afterEdit(a, null); // real frame tail: B's own notification flushes to A and is consumed
+    edB.viewport.scroll_line = 2; // re-pin AFTER the frame tail: ensureCursorVisible retargets the ACTIVE pane's scroll (B was active)
+    edB.cursor = 10;
+    edB.anchor = 10;
+    edB.extra_cursors.append(alloc, .{ .cursor = 14, .anchor = 14 }) catch unreachable; // freed by edB.deinit
+
+    // A inserts at byte 0 (BEFORE everything): B's cursors and ledger shift
+    // by +6, the viewport anchor follows the +1 line delta.
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+    try edA.insertText("delta\n");
+    editor_manager.afterEdit(a, null);
+
+    try std.testing.expectEqual(@as(usize, 16), edB.cursor);
+    try std.testing.expectEqual(@as(usize, 16), edB.anchor);
+    try std.testing.expectEqual(@as(usize, 20), edB.extra_cursors.items[0].cursor);
+    try std.testing.expectEqual(@as(usize, 3), edB.viewport.scroll_line);
+    try std.testing.expectEqual(@as(usize, 18), edB.undo_stack.items[0].pos);
+    // The sibling is reconciled: the drift guard must NOT burn its ledger.
+    try std.testing.expectEqual(buffer.edit_serial, edB.last_seen_serial);
+    try std.testing.expect(!edB.history_dropped);
+
+    // A deletes [0,6) ("delta\n"): everything shifts back; a cursor INSIDE
+    // the deleted range clamps to its start.
+    edB.cursor = 3; // inside "delta\n"
+    try edA.deleteRangePublic(0, 6);
+    editor_manager.afterEdit(a, null);
+    try std.testing.expectEqual(@as(usize, 0), edB.cursor);
+    try std.testing.expectEqual(@as(usize, 10), edB.anchor); // was 16, back to 10
+    try std.testing.expectEqual(@as(usize, 2), edB.viewport.scroll_line);
+
+    // Notifications are consumed: nothing pending after the flush.
+    try std.testing.expectEqual(@as(usize, 0), buffer.notifications.items.len);
+
+    // B (now reconciled) can edit at its migrated cursor without the drift
+    // guard firing, and the edit lands where the cursor says. The extra
+    // cursor from the migration check is gone first — with it present,
+    // insertText is a MULTI-cursor insert (focusZ semantics).
+    a.workspace.active = 1;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edB;
+    edB.extra_cursors.clearRetainingCapacity();
+    edB.cursor = 0;
+    edB.anchor = 0;
+    try edB.insertText("Z");
+    try std.testing.expect(editor_manager.clampToCodepoint(&buffer, 1) == 1); // "Zalpha..."
+    try std.testing.expectEqualStrings("Zalpha\nbeta\ngxamma\n", blk: {
+        // Final content: B's "x" landed inside gamma (gamma -> gxamma), A's
+        // delta round-trip cancelled out, and B's Z sits at migrated
+        // cursor 0. Three lines total — the x REPLACED the gamma line's
+        // name, no fourth line exists.
+        var out: [32]u8 = undefined;
+        break :blk buffer.copyRange(0, buffer.len, &out);
+    });
+    try std.testing.expect(!edB.history_dropped);
+}
+
+test "edit notifications: full_replace flush clears the sibling ledger and clamps an EOF cursor" {
+    // Adversarial review of step #2, P1-2: the full_replace branch feeds
+    // EVERY sibling cursor to clampToCodepoint — a sibling parked at EOF
+    // (p == buf.len) used to read text[text.len] out of bounds in
+    // ReleaseSafe. The replaceAll content is SHORTER than the old text.
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "one\ntwo\nthree\n");
+    defer buffer.deinit();
+    var edA = Editor.init(alloc, &buffer);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buffer);
+    defer edB.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edA });
+    defer a.workspace.slots.deinit(alloc);
+    defer a.deferred.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edB });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+    // Sibling with a ledger record built through the REAL edit path (Editor
+    // owns its stack — manual pokes double-free in the teardown), then
+    // parked at EOF: the OOB trigger for the full_replace clamp.
+    a.workspace.active = 1;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edB;
+    edB.cursor = 7;
+    edB.anchor = 7;
+    try edB.insertText("q"); // ledger record {pos=7}; consumed by this frame tail
+    editor_manager.afterEdit(a, null);
+    edB.cursor = buffer.len;
+    edB.anchor = buffer.len;
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+
+    // Wholescale replace (the indent-conversion / reload path's primitive):
+    // shorter content, and the swap must be a full_replace notification.
+    try buffer.replaceAll("hi\n");
+    try std.testing.expect(buffer.notifications.items.len == 1);
+    try std.testing.expect(buffer.notifications.items[0].full_replace);
+    editor_manager.afterEdit(a, null); // flush to the sibling
+
+    try std.testing.expectEqual(@as(usize, 3), edB.cursor); // clamped to the new EOF
+    try std.testing.expectEqual(@as(usize, 3), edB.anchor);
+    try std.testing.expectEqual(@as(usize, 0), edB.undo_stack.items.len); // ledger cleared (one {offset,delta} can't shift it)
+    try std.testing.expectEqual(@as(usize, 0), buffer.notifications.items.len); // consumed
+    try std.testing.expectEqual(buffer.edit_serial, edB.last_seen_serial); // reconciled, not burnt
+    try std.testing.expect(!edB.history_dropped); // silent clear, no notify (r5 stance)
+}

@@ -13,6 +13,33 @@ const Allocator = std.mem.Allocator;
 
 const line_block = 256;
 
+/// One text mutation in the {offset, delta} form (focus's Edit_Notification,
+/// buffer.jai:1903): the uniform description every position-state consumer
+/// applies — sibling editors' cursors, viewport anchors and undo ledgers.
+/// Collected by insert/deleteRange/replaceAll, consumed and cleared by
+/// editor_manager.flushSiblingEditors (report step #2).
+pub const EditNotification = struct {
+    /// Byte offset the edit happened AT (replaceAll: the old/new common
+    /// prefix point, focus's normalization).
+    offset: usize,
+    /// Byte delta: +len inserted, -len deleted.
+    delta: isize,
+    /// Line delta for viewport anchors (newlines inside the edited text).
+    lines_delta: isize,
+    /// replaceAll / wholesale content swap: one {offset, delta} cannot shift
+    /// an undo ledger across a whole new document — the consumer drops the
+    /// ledger (the long-standing r5 stance) and only clamps cursors.
+    full_replace: bool = false,
+};
+
+fn countNewlines(s: []const u8) isize {
+    var n: isize = 0;
+    for (s) |c| {
+        if (c == '\n') n += 1;
+    }
+    return n;
+}
+
 pub const Buffer = struct {
     allocator: Allocator,
     /// Per-document language (file-extension detect or manual pick); the
@@ -25,6 +52,9 @@ pub const Buffer = struct {
     len: usize = 0, // logical content length
     line_lens: std.ArrayList(u32) = .empty, // per-line byte length incl. newline
     block_sums: std.ArrayList(u64) = .empty, // sum of line_lens per line_block lines
+    /// Pending edit notifications (see EditNotification). Consumed and
+    /// cleared by the flush point in editor_manager.afterEdit.
+    notifications: std.ArrayList(EditNotification) = .empty,
     /// Bumped on every content mutation (insert/deleteRange/replaceAll).
     /// Render caches key strips by CONTENT, so consumers (afterEdit) use this
     /// to distinguish real edits from cursor-only movement: dropping the
@@ -37,6 +67,10 @@ pub const Buffer = struct {
     pub fn init(allocator: Allocator, initial_content: []const u8) !Buffer {
         var self = Buffer{ .allocator = allocator };
         try self.replaceAll(initial_content);
+        // The initial load is not a CHANGE: no sibling ever held positions in
+        // a not-yet-existing buffer, and the full_replace notification would
+        // wrongly wipe the first consumer's ledger (double-free in tests).
+        self.notifications.clearRetainingCapacity();
         return self;
     }
 
@@ -44,6 +78,7 @@ pub const Buffer = struct {
         if (self.text.len > 0) self.allocator.free(self.text);
         self.line_lens.deinit(self.allocator);
         self.block_sums.deinit(self.allocator);
+        self.notifications.deinit(self.allocator);
     }
 
     // ---- gap machinery ----
@@ -104,6 +139,7 @@ pub const Buffer = struct {
         // than a loud failure, and callers catch {} (adversarial review r2,
         // P2-19).
         self.rebuildLines(p, @intCast(s.len), p + s.len) catch @panic("line index rebuild failed after insert");
+        self.notifications.append(self.allocator, .{ .offset = p, .delta = @intCast(s.len), .lines_delta = countNewlines(s) }) catch {};
     }
 
     pub fn deleteRange(self: *Buffer, start: usize, end: usize) void {
@@ -113,6 +149,19 @@ pub const Buffer = struct {
         // bumping before this early return was a latent drift trap, only
         // saved by every caller resyncing afterwards).
         if (s >= e) return;
+        // Count the removed newlines BEFORE the gap move — via the GAP-AWARE
+        // logical reader, not text[s..e]: the gap can sit INSIDE [s,e) (any
+        // insert leaves it right after the insertion point), and a physical
+        // slice then mixes stale gap bytes with a missed tail segment
+        // (adversarial review of step #2, P1-1). The gap move carries the
+        // range away, so this is the last chance.
+        var removed_nl: isize = 0;
+        {
+            var i = s;
+            while (i < e) : (i += 1) {
+                if (self.at(i) == '\n') removed_nl += 1;
+            }
+        }
         self.edit_serial +%= 1;
         self.moveGap(s);
         self.gap_len += e - s;
@@ -122,6 +171,7 @@ pub const Buffer = struct {
         // exists (garbage reads downstream). OOM inside this operation is
         // not recoverable — fail loudly .
         self.rebuildLines(s, -@as(isize, @intCast(e - s)), s) catch @panic("line index rebuild failed after delete");
+        self.notifications.append(self.allocator, .{ .offset = s, .delta = -@as(isize, @intCast(e - s)), .lines_delta = -removed_nl }) catch {};
     }
 
     pub fn replaceAll(self: *Buffer, content: []const u8) !void {
@@ -135,6 +185,13 @@ pub const Buffer = struct {
         // undo (fixes-recheck r5 P2-6).
         const cap = @max(content.len, min_capacity);
         const new_text = try self.allocator.alloc(u8, cap);
+        // Common-prefix point BEFORE the old text is freed (focus's
+        // normalization): cursors/anchors before it survive the swap, so
+        // that is where the notification anchors.
+        var pfx: usize = 0;
+        const m = @min(self.len, content.len);
+        while (pfx < m and self.text[pfx] == content[pfx]) pfx += 1;
+        const old_lines: isize = @intCast(self.lineCount());
         self.edit_serial +%= 1;
         if (self.text.len > 0) self.allocator.free(self.text);
         self.text = new_text;
@@ -148,6 +205,12 @@ pub const Buffer = struct {
         // a silent index failure would describe a buffer that no longer
         // exists.
         self.rebuildLinesFull() catch @panic("line index rebuild failed after replaceAll");
+        self.notifications.append(self.allocator, .{
+            .offset = pfx,
+            .delta = @as(isize, @intCast(content.len)) - @as(isize, @intCast(m)),
+            .lines_delta = @as(isize, @intCast(self.lineCount())) - old_lines,
+            .full_replace = true,
+        }) catch {};
     }
 
     fn rebuildLinesFull(self: *Buffer) !void {
@@ -190,7 +253,7 @@ pub const Buffer = struct {
     }
 
     /// Byte offset where line \n starts (O(#blocks + line_block)).
-    fn lineStart(self: *const Buffer, n: usize) usize {
+    pub fn lineStart(self: *const Buffer, n: usize) usize {
         var acc: u64 = 0;
         const b = n / line_block;
         for (self.block_sums.items[0..b]) |s| acc += s;
