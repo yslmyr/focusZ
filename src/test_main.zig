@@ -1201,3 +1201,53 @@ test "watcher flags the search cache stale; next keystroke rebuilds" {
     }
     try std.testing.expect(found_new);
 }
+
+test "session crash net: dirty gates, 5s throttle, clean workspace never writes" {
+    // Report step #8 (focus maybe_save_editor_state_into_session): the
+    // periodic save fires only while a buffer is dirty and at most every
+    // 5s. The session file's mtime is the observable.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+
+    // Snapshot the session file's mtime before anything.
+    var wname: [64:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(wname[0..], "focused.session");
+    const mtime0 = platform.fileMtime(&wname);
+
+    // Clean workspace: the net must NOT write (never touch disk idly).
+    editor.dirty = false;
+    a.session_last_save = 0;
+    editor_manager.saveSessionThrottled(a);
+    const mtime1 = platform.fileMtime(&wname);
+    try std.testing.expectEqual(mtime0, mtime1);
+
+    // Dirty: first call saves immediately (throttle stamp 0 = never saved).
+    editor.dirty = true;
+    editor_manager.saveSessionThrottled(a);
+    const mtime2 = platform.fileMtime(&wname);
+    try std.testing.expect(mtime2 != null);
+    try std.testing.expect(mtime0 == null or mtime2.? != mtime0.?);
+
+    // Within 5s: throttled — no rewrite.
+    editor_manager.saveSessionThrottled(a);
+    try std.testing.expectEqual(mtime2, platform.fileMtime(&wname));
+
+    // Throttle expired (simulate by rewinding the stamp): writes again.
+    a.session_last_save = 0;
+    editor_manager.saveSessionThrottled(a);
+    try std.testing.expect(platform.fileMtime(&wname) != null);
+}

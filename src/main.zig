@@ -280,6 +280,13 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                 editor_manager.checkDiskModification(
                     a,
                 );
+                // Crash safety net (report step #8, focus
+                // maybe_save_editor_state_into_session): the session is
+                // re-saved periodically while ANY buffer is dirty, not
+                // only at WM_DESTROY — a crash keeps the file list + the
+                // window placement. 1 Hz rewrite of a small text file is
+                // nothing next to the mtime poll above.
+                editor_manager.saveSessionThrottled(a);
             } else if (wparam == 2) {
                 // Frame pump (focus runs a continuous vsynced loop; the port
                 // approximates it with a 10ms timer). The per-frame widget

@@ -862,6 +862,27 @@ pub fn parseWinLine(line_in: []const u8) ?platform.Placement {
     return .{ .x = v[0], .y = v[1], .w = v[2], .h = v[3], .maximized = v[4] != 0 };
 }
 
+/// Crash safety net (report step #8, focus maybe_save_editor_state_into_
+/// session): the 1s timer calls this; a rewrite happens at most every
+/// 5s AND only while some buffer is dirty — a crash then loses at most
+/// the file-list state of 5 seconds, and a clean workspace never touches
+/// the disk. WM_DESTROY keeps its unconditional saveSession.
+pub fn saveSessionThrottled(a: *App) void {
+    var any_dirty = false;
+    for (a.workspace.slots.items) |slot| {
+        if (slot.editor.dirty) {
+            any_dirty = true;
+            break;
+        }
+    }
+    if (!any_dirty) return;
+    const now = viewport.qpcNow();
+    const freq = viewport.qpcFreqCached(a);
+    if (a.session_last_save != 0 and (now - a.session_last_save) * 1000 / freq < 5000) return;
+    a.session_last_save = now;
+    saveSession(a);
+}
+
 pub fn saveSession(a: *App) void {
     var list = std.ArrayList(u8).empty;
     const alloc = a.allocator;

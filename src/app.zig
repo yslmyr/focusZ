@@ -508,6 +508,10 @@ pub const App = struct {
     /// modal dialog parks the front action via the ticket below.
     deferred: std.ArrayList(@import("deferred.zig").Action) = .empty,
     deferred_next_id: u64 = 1,
+    /// Crash safety net throttle (report step #8): qpcNow() stamp of the
+    /// last periodic session save; 0 = never (save immediately when a
+    /// dirty buffer first appears).
+    session_last_save: u64 = 0,
     /// The dialog parked on a deferred action (ticket protocol): its answer
     /// is only RECORDED by the dialog glue; the parked action consumes it on
     /// re-entry. 0 = no ticket (dialog answers take their legacy paths).
