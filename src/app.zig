@@ -111,7 +111,7 @@ pub const Workspace = struct {
     buffer: *Buffer = undefined, // points at active slot's buffer
     editor: *Editor = undefined, // points at active slot's editor
 
-    // cursor position history (cursor_go_back / cursor_go_forward).
+    /// Navigation history — see history.zig (report step #5).
     // Report step #5 upgrades it to the focus history.jai model: entries
     // carry the buffer + line (not just a byte offset — edits and buffer
     // switches shift lines, not bytes), recording is thresholded
@@ -470,6 +470,9 @@ pub const App = struct {
     frames: FrameStats = .{},
     themes: Themes = .{},
     loader: AsyncLoader = .{},
+    /// Directory watchers for the open files' folders (report step #6):
+    /// bounded small — distinct dirs of open files usually 1-3.
+    dir_watchers: std.ArrayList(*platform.DirWatcher) = .empty,
     palette: palette_mod.Palette = .{},
     notify: notify_mod.Notify = .{},
 

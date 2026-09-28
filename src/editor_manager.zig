@@ -244,13 +244,20 @@ pub fn afterEdit(a: *App, hwnd: w.HWND) void {
 
 pub fn updateTitle(a: *App, hwnd: w.HWND) void {
     // focus update_window_title: "file.name • file.path • <project> - Focus".
+    // [modified on disk] rides here too (report step #6): the state-bar
+    // banner only covers the ACTIVE file; the title must answer "has
+    // anything changed underneath me" for the window as a whole.
     var buf: [1024:0]u16 = @splat(0);
     var utf8buf: [512]u8 = undefined;
     const base = if (a.workspace.slots.items[a.workspace.active].path) |fp| fp else "untitled";
     const name = std.fs.path.basename(base);
     const dir = std.fs.path.dirname(base) orelse "";
-    const title = std.fmt.bufPrint(&utf8buf, "{s}{s} • {s} • Focused [build {s}]", .{
-        name, if (a.workspace.editor.dirty) " *" else "", dir, build_stamp,
+    const title = std.fmt.bufPrint(&utf8buf, "{s}{s}{s} • {s} • Focused [build {s}]", .{
+        name,
+        if (a.workspace.editor.dirty) " *" else "",
+        if (a.workspace.disk_modified) " [modified on disk]" else "",
+        dir,
+        build_stamp,
     }) catch return;
     _ = wchar.toUtf16Z(buf[0..], title) catch return;
     platform.setTitle(.{ .handle = hwnd }, @ptrCast(&buf));
@@ -610,6 +617,7 @@ pub fn removeSlot(a: *App, idx: usize) void {
 
 /// Compare the active file's mtime with the recorded one (1s timer).
 pub fn checkDiskModification(a: *App) void {
+    syncDirWatchers(a); // report step #6: keep the watcher set in step with open files
     if (a.workspace.slots.items.len == 0) return;
     const path = a.workspace.slots.items[a.workspace.active].path orelse {
         if (a.workspace.disk_modified) {
@@ -626,6 +634,96 @@ pub fn checkDiskModification(a: *App) void {
     if (modified != a.workspace.disk_modified) {
         a.workspace.disk_modified = modified;
         invalidate(a, a.window.hwnd);
+    }
+}
+
+/// Re-check EVERY open file's mtime and refresh the [modified on disk]
+/// state — the directory watcher's WM_APP+5 handler. Event-driven replaces
+/// the 1s-per-active-file-only poll: a background write to a BACKGROUND
+// tab now lights its dirty flag too.
+pub fn checkAllDiskModifications(a: *App) void {
+    var wbuf: [1024:0]u16 = @splat(0);
+    for (a.workspace.slots.items) |*slot| {
+        const path = slot.path orelse continue;
+        _ = wchar.toUtf16Z(wbuf[0..], path) catch continue;
+        const now_mtime = platform.fileMtime(@ptrCast(&wbuf));
+        if (now_mtime != null and slot.mtime != null and now_mtime.? != slot.mtime.?) {
+            slot.editor.dirty = true; // surface on the tab/status like an unsaved edit
+            // The active file keeps its softer [modified on disk] banner.
+            if (slot == &a.workspace.slots.items[a.workspace.active]) {
+                a.workspace.disk_modified = true;
+            }
+            updateTitle(a, a.window.hwnd); // the flag rides the title now (report step #6)
+            invalidate(a, a.window.hwnd);
+        }
+    }
+}
+
+/// Sync the directory watcher set with the open files' distinct folders
+/// (report step #6): start watchers for unseen dirs, stop watchers whose
+/// dir no open file uses anymore. Called from the 1s timer (cheap: a few
+/// wide-string compares; the 1s cadence only bounds NEW-file latency).
+fn syncDirWatchers(a: *App) void {
+    if (a.window.hwnd == null) return;
+    var wbuf: [1024:0]u16 = @splat(0);
+
+    // Desired set: distinct parent dirs of open files.
+    const max_dirs = 8;
+    var wanted: [max_dirs][520:0]u16 = undefined;
+    var wanted_n: usize = 0;
+    for (a.workspace.slots.items) |slot| {
+        const path = slot.path orelse continue;
+        const dir = std.fs.path.dirname(path) orelse continue;
+        const n = wchar.toUtf16Z(wbuf[0..], dir) catch continue;
+        var known = false;
+        for (wanted[0..wanted_n]) |wd| {
+            if (std.mem.eql(u16, wd[0..std.mem.len(@as([*:0]const u16, @ptrCast(&wd)))], wbuf[0..n])) {
+                known = true;
+                break;
+            }
+        }
+        if (!known and wanted_n < max_dirs) {
+            wanted[wanted_n] = @splat(0);
+            @memcpy(wanted[wanted_n][0..n], wbuf[0..n]);
+            wanted_n += 1;
+        }
+    }
+
+    // Stop watchers whose dir left the set.
+    var i: usize = 0;
+    while (i < a.dir_watchers.items.len) {
+        const dw = a.dir_watchers.items[i];
+        var still_wanted = false;
+        for (wanted[0..wanted_n]) |wd| {
+            if (std.mem.eql(u16, dw.dir_path[0..std.mem.len(@as([*:0]const u16, @ptrCast(&dw.dir_path)))], wd[0..std.mem.len(@as([*:0]const u16, @ptrCast(&wd)))])) {
+                still_wanted = true;
+                break;
+            }
+        }
+        if (still_wanted) {
+            i += 1;
+        } else {
+            platform.stopDirWatcher(dw);
+            _ = a.dir_watchers.swapRemove(i);
+        }
+    }
+    // Start watchers for new dirs.
+    for (wanted[0..wanted_n]) |wd| {
+        var have = false;
+        for (a.dir_watchers.items) |dw| {
+            if (std.mem.eql(u16, dw.dir_path[0..std.mem.len(@as([*:0]const u16, @ptrCast(&dw.dir_path)))], wd[0..std.mem.len(@as([*:0]const u16, @ptrCast(&wd)))])) {
+                have = true;
+                break;
+            }
+        }
+        if (!have) {
+            if (platform.startDirWatcher(wd[0..std.mem.len(@as([*:0]const u16, @ptrCast(&wd)))], a.window.hwnd)) |dw| {
+                a.dir_watchers.append(a.allocator, dw) catch {
+                    platform.stopDirWatcher(dw);
+                };
+            }
+            // start failure (network dir etc.): the 1s mtime check still covers the active file.
+        }
     }
 }
 

@@ -348,6 +348,139 @@ pub fn nowTicks() u64 {
     return w.GetTickCount64();
 }
 
+// ---- directory watcher (report step #6, focus file_watcher.jai) ----
+// One background thread per watched DIRECTORY, ReadDirectoryChangesW in
+// blocking mode; each accepted event posts WM_APP+4 to the main window,
+// whose handler re-checks the affected files' mtimes. Watching
+// per-directory (not per-file): every open file's directory dedupes to a
+// couple of handles, and one handle covers saves/renames/deletes of all
+// files in it.
+
+/// Page allocator for the watcher's control blocks (process-lifetime
+/// objects; the app allocator is arena-flavored in places).
+const w_global_alloc = std.heap.page_allocator;
+
+pub const watch_notify_code: u32 = w.WM_APP + 4; // 1=async load, 2/3=build, 0x51=test keys
+
+/// Opaque watcher state; the app layer owns one per distinct directory.
+pub const DirWatcher = struct {
+    dir: w.HANDLE = null,
+    thread: ?std.Thread = null,
+    /// Set by stop(); the thread checks it after each wake.
+    stopping: bool = false,
+    notify_hwnd: w.HWND = null,
+    /// The watched directory's path (for matching events to slots).
+    dir_path: [520:0]u16 = @splat(0),
+
+    const buffer_len = 64 * 1024;
+
+    fn threadMain(self: *DirWatcher) void {
+        var buf: [buffer_len]u8 = undefined;
+        var bytes: w.DWORD = 0;
+        while (!self.stopping) {
+            const ok = w.ReadDirectoryChangesW(
+                self.dir,
+                &buf,
+                buf.len,
+                0, // non-recursive: one dir covers its files (focus external_watcher model)
+                w.FILE_NOTIFY_CHANGE_FILE_NAME | w.FILE_NOTIFY_CHANGE_LAST_WRITE | w.FILE_NOTIFY_CHANGE_SIZE,
+                &bytes,
+                null,
+                null,
+            );
+            if (ok == 0) return; // directory handle died (unplugged/removed)
+            // Parse the FILE_NOTIFY_INFORMATION chain. Offsets are relative
+            // to the record start; a zero next-entry offset ends the batch.
+            // ANY action posts (the handler re-stats and filters): trying
+            // to pre-filter actions here lost events — the E2E test showed
+            // batches whose FIRST record was not MODIFIED and whose next
+            // offset was 0, skimming them posted nothing.
+            var off: usize = 0;
+            var posted = false;
+            while (off + 12 <= bytes) {
+                const name_len = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
+                if (off + 12 + name_len > bytes) break;
+                if (!posted) {
+                    if (self.notify_hwnd) |h| {
+                        _ = w.PostMessageW(h, watch_notify_code, 0, 0);
+                    }
+                    posted = true; // one post per batch: the handler re-stats
+                }
+                const next = std.mem.readInt(u32, buf[off + 4 ..][0..4], .little);
+                if (next == 0) break;
+                off += next;
+            }
+        }
+    }
+};
+
+/// Start watching `dir_path_w` (a native UTF-16 directory path, no trailing
+/// slash). Returns null when the dir cannot be opened (network/removed).
+pub fn startDirWatcher(dir_path_w: []const u16, notify_hwnd: w.HWND) ?*DirWatcher {
+    const self = w_global_alloc.create(DirWatcher) catch return null;
+    self.* = .{};
+    self.notify_hwnd = notify_hwnd;
+    const n = @min(dir_path_w.len, self.dir_path.len - 1);
+    @memcpy(self.dir_path[0..n], dir_path_w[0..n]);
+
+    // FILE_SHARE_ALL: other writers must keep full access to the directory.
+    self.dir = w.CreateFileW(
+        @ptrCast(&self.dir_path),
+        w.FILE_LIST_DIRECTORY,
+        w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE,
+        null,
+        w.OPEN_EXISTING,
+        w.FILE_FLAG_BACKUP_SEMANTICS | w.FILE_FLAG_OVERLAPPED,
+        null,
+    );
+    if (@intFromPtr(self.dir) == 0 or @intFromPtr(self.dir) == std.math.maxInt(usize)) {
+        w_global_alloc.destroy(self);
+        return null;
+    }
+    // The flags need an event association to not block CancelIoEx paths;
+    // plain blocking ReadDirectoryChangesW (null OVERLAPPED) is fine for
+    // the thread, and stop() closes the handle which fails the pending
+    // call on modern Windows.
+    self.thread = std.Thread.spawn(.{}, DirWatcher.threadMain, .{self}) catch {
+        _ = w.CloseHandle(self.dir);
+        w_global_alloc.destroy(self);
+        return null;
+    };
+    return self;
+}
+
+pub fn stopDirWatcher(dw: *DirWatcher) void {
+    dw.stopping = true;
+    if (dw.dir != null) _ = w.CloseHandle(dw.dir); // fails the pending read; the thread exits
+    if (dw.thread) |t| t.join();
+    w_global_alloc.destroy(dw);
+}
+
+/// Split a full file path into (dir_w, name) for watcher matching.
+pub fn splitDirOfFile(full_path: []const u8, dir_out: []u16) ?[]const u16 {
+    const dir = std.fs.path.dirname(full_path) orelse return null;
+    const n = wchar_toUtf16Dir(dir, dir_out) catch return null;
+    return dir_out[0..n];
+}
+
+fn wchar_toUtf16Dir(s: []const u8, out: []u16) !usize {
+    var i: usize = 0;
+    var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
+    while (it.nextCodepoint()) |cp| {
+        if (i + 2 >= out.len) return error.NoSpace;
+        if (cp < 0x10000) {
+            out[i] = @intCast(cp);
+            i += 1;
+        } else {
+            const v = cp - 0x10000;
+            out[i] = @intCast(0xD800 + (v >> 10));
+            out[i + 1] = @intCast(0xDC00 + (v & 0x3FF));
+            i += 2;
+        }
+    }
+    return i;
+}
+
 /// Sleep the calling thread. The editor itself never sleeps on the UI thread;
 /// tests use this to pace a real-world delay (an input budget that must
 /// expire, a blink phase, ...).

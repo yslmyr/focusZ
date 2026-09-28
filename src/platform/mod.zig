@@ -51,6 +51,10 @@ pub const classIcon = impl.classIcon;
 pub const setMinTrackSize = impl.setMinTrackSize;
 
 pub const nowTicks = impl.nowTicks;
+pub const DirWatcher = impl.DirWatcher;
+pub const watch_notify_code = impl.watch_notify_code;
+pub const startDirWatcher = impl.startDirWatcher;
+pub const stopDirWatcher = impl.stopDirWatcher;
 pub const sleepMs = impl.sleepMs;
 pub const userDefaultUiLangId = impl.userDefaultUiLangId;
 pub const writeSmallFile = impl.writeSmallFile;

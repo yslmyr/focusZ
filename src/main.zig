@@ -231,6 +231,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // An async load still in flight would write into App state after
             // main returns (adversarial review r2, P1-5): join it first.
             editor_manager.joinAsyncLoad(a);
+            // Directory watchers own threads: stop+join before teardown
+            // (report step #6).
+            for (a.dir_watchers.items) |dw| platform.stopDirWatcher(dw);
+            a.dir_watchers.deinit(a.allocator);
             editor_manager.saveSession(
                 a,
             );
@@ -253,7 +257,13 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             @import("widgets/dialog.zig").requestQuit(a);
             return 0;
         },
-        w.WM_APP + 1 => {
+        platform.watch_notify_code => {
+            // Directory-watcher ping (report step #6): some file in a
+            // watched dir changed — re-check every open file's mtime.
+            editor_manager.checkAllDiskModifications(a);
+            return 0;
+        },
+        app_mod.WM_APP_LOAD_DONE => {
             editor_manager.finishAsyncLoad(a, hwnd);
             return 0;
         },
