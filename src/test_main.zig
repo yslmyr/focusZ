@@ -13,6 +13,7 @@ const main = @import("main.zig");
 const App = @import("app.zig").App;
 const Buffer = @import("buffer.zig").Buffer;
 const app_mod = @import("app.zig");
+const confirm_mod = @import("widgets/confirm.zig");
 const viewport = @import("viewport.zig");
 const paint = @import("paint.zig");
 const platform = @import("platform/mod.zig");
@@ -51,6 +52,7 @@ test "one input frame drives the key table, the overlay and the buffer" {
     // read the layout: both exist exactly like they do after main()'s setup.
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -137,6 +139,7 @@ test "plain characters typed in an overlay reach its field" {
     app_local.renderer.dpi_scale = 1.0;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -239,6 +242,7 @@ test "Enter in the editor breaks the line and inherits the auto-indent" {
     app_local.renderer.dpi_scale = 1.0;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -278,6 +282,7 @@ test "converting indentation to tabs emits tabs and keeps the tail honest" {
     app_local.workspace.editor = &editor;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -324,12 +329,14 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     app_local.workspace.editor = &editor;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
     // Dirty buffer: the quit turns into the dialog (no prompt bar anymore).
     editor.dirty = true;
     dlg.requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: run the pipeline to its first park/done
     try std.testing.expect(a.quit_pending);
     try std.testing.expect(a.quit_confirm.isActive());
     try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
@@ -357,6 +364,7 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     // inert with no window; the state says it went through).
     editor.dirty = true;
     dlg.requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: run the pipeline to its first park/done
     try std.testing.expect(a.quit_confirm.isActive());
     a.input.beginFrame();
     a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('N'), .vk = 'N' });
@@ -369,6 +377,7 @@ test "quitting with a dirty buffer asks first, and Cancel keeps the session" {
     // destroy step is inert; the point is no confirm appears).
     editor.dirty = false;
     dlg.requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: run the pipeline to its first park/done
     try std.testing.expect(!a.quit_confirm.isActive());
     try std.testing.expect(!a.quit_pending);
 }
@@ -395,6 +404,7 @@ test "confirm dialog buttons track mouse hover" {
     app_local.workspace.editor = &editor;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     app_local.window.client_w = 1200;
@@ -402,6 +412,7 @@ test "confirm dialog buttons track mouse hover" {
 
     editor.dirty = true;
     dlg.requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: run the pipeline to its first park/done
     try std.testing.expect(a.quit_confirm.isActive());
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), a.confirm_hover); // armed clean
 
@@ -457,6 +468,7 @@ test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean
         alloc.free(app_local.workspace.slots.items[0].path.?);
         _ = app_local.workspace.slots.pop();
         app_local.workspace.slots.deinit(alloc);
+        app_local.deferred.deinit(alloc);
     }
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
@@ -466,6 +478,7 @@ test "quitting with Save (Y) writes dirty buffers, then the gate sees them clean
 
     editor.dirty = true;
     dlg.requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: run the pipeline to its first park/done
     try std.testing.expect(a.quit_confirm.isActive());
     // 'Y' = Save: writes the buffer, then the re-run gate finds it clean.
     a.input.beginFrame();
@@ -502,6 +515,7 @@ test "a consumed chord does not eat the next typed character" {
     app_local.renderer.dpi_scale = 1.0;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
 
@@ -568,6 +582,7 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     app_local.window.client_h = 1529;
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor }); // editor_manager.updateTitle reads the path
     defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
     try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
     defer app_local.layout.panes.deinit(alloc);
     defer app_local.workspace.editor.viewport.scroll_anim_active = false;
@@ -615,4 +630,134 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     try std.testing.expectEqual(target, vp.scroll_px_target);
     try std.testing.expect(!vp.scroll_anim_active);
     try std.testing.expect(!a.window.ime_composing); // the one thing it does do
+}
+
+test "deferred quit pipeline: conflict parks the action, the answer re-enters" {
+    // Report step #1: the quit flow is a deferred pipeline [save_all, quit].
+    // A save-conflict (mtime guard) parks save_all on the dialog via the
+    // TICKET; Overwrite consumes it on re-entry and saves past the guard;
+    // Cancel skips the file (still dirty) and the trailing quit action asks.
+    const alloc = std.testing.allocator;
+    const file_io = @import("file_io.zig");
+    // CWD-relative names (the suite runs from the repo root): these tests
+    // need REAL files for the mtime guard and the save round-trip, and the
+    // 0.16 std.fs lost cwd — file ops go through the platform primitives,
+    // same as production. Sequential execution makes fixed names safe; both
+    // flows' files are deleted on exit.
+    const p1 = "test_dq_a.txt";
+    const p2 = "test_dq_b.txt";
+    var w1: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(w1[0..], p1);
+    var w2: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(w2[0..], p2);
+    defer _ = platform.deleteFile(&w1);
+    defer _ = platform.deleteFile(&w2);
+    try std.testing.expect(platform.writeSmallFile(&w1, "one\n"));
+    try std.testing.expect(platform.writeSmallFile(&w2, "two\n"));
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buf1 = try Buffer.init(alloc, "one\n");
+    defer buf1.deinit();
+    var ed1 = Editor.init(alloc, &buf1);
+    defer ed1.deinit();
+    var buf2 = try Buffer.init(alloc, "two\n");
+    defer buf2.deinit();
+    var ed2 = Editor.init(alloc, &buf2);
+    defer ed2.deinit();
+    const path1 = try alloc.dupe(u8, p1);
+    defer alloc.free(path1);
+    const path2 = try alloc.dupe(u8, p2);
+    defer alloc.free(path2);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf1, .editor = &ed1, .path = path1, .mtime = platform.fileMtime(&w1) });
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf2, .editor = &ed2, .path = path2, .mtime = platform.fileMtime(&w2) });
+    defer a.workspace.slots.deinit(alloc);
+    defer a.deferred.deinit(alloc);
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf1;
+    a.workspace.editor = &ed1;
+
+    // Both dirty; a.txt is ALSO changed on disk (rewrite until the mtime
+    // actually moves — file-system timestamp granularity is not contractual).
+    ed1.dirty = true;
+    ed2.dirty = true;
+    var bumped = false;
+    var guard: usize = 0;
+    while (!bumped and guard < 100) : (guard += 1) {
+        try std.testing.expect(platform.writeSmallFile(&w1, "external edit\n"));
+        bumped = platform.fileMtime(&w1) != a.workspace.slots.items[0].mtime;
+    }
+    try std.testing.expect(bumped);
+
+    // requestQuit arms the gate; the frame tail shows the confirm. Save
+    // grows the pipeline into [save_all, quit]; save_all then runs into the
+    // mtime conflict and parks on the save-conflict dialog.
+    dlg.requestQuit(a);
+    @import("deferred.zig").execute(a);
+    try std.testing.expect(a.quit_confirm.isActive()); // confirm FIRST
+    try std.testing.expect(a.deferred_ticket != 0);
+    try std.testing.expectEqual(confirm_mod.ActiveDialog.quit, a.deferred_ticket_dialog);
+    try std.testing.expect(!a.save_conflict.isActive()); // nothing saved yet
+    a.quit_confirm.close(.ok);
+    @import("deferred.zig").execute(a);
+    try std.testing.expect(a.save_conflict.isActive()); // parked on the conflict
+    try std.testing.expectEqual(confirm_mod.ActiveDialog.save_conflict, a.deferred_ticket_dialog);
+
+    // Overwrite: the parked action consumes the answer, saves past the guard,
+    // saves b.txt too, and the trailing quit gate finds everything clean.
+    a.save_conflict.close(.ok);
+    @import("deferred.zig").execute(a);
+    try std.testing.expect(!ed1.dirty);
+    try std.testing.expect(!ed2.dirty);
+    // Overwrite writes the EDITOR's content over the external change — the
+    // whole point of the confirmation.
+    const saved1 = try file_io.loadFile(alloc, &w1);
+    defer alloc.free(saved1);
+    try std.testing.expectEqualStrings("one\n", saved1);
+    try std.testing.expect(!a.save_conflict.isActive());
+    try std.testing.expect(!a.quit_confirm.isActive());
+    try std.testing.expect(a.deferred_ticket == 0);
+    try std.testing.expectEqual(@as(usize, 0), a.deferred.items.len); // drained: trailing gate finalQuitted (inert headless)
+
+    // Second flow: Cancel on the conflict SKIPS the file; the quit action
+    // then asks, and Don't Save discards and finishes.
+    try std.testing.expect(platform.writeSmallFile(&w1, "one\n"));
+    a.workspace.slots.items[0].mtime = platform.fileMtime(&w1);
+    ed1.dirty = true;
+    ed2.dirty = true;
+    bumped = false;
+    guard = 0;
+    while (!bumped and guard < 100) : (guard += 1) {
+        try std.testing.expect(platform.writeSmallFile(&w1, "external again\n"));
+        bumped = platform.fileMtime(&w1) != a.workspace.slots.items[0].mtime;
+    }
+    try std.testing.expect(bumped);
+    dlg.requestQuit(a);
+    @import("deferred.zig").execute(a);
+    try std.testing.expect(a.quit_confirm.isActive());
+    a.quit_confirm.close(.ok); // Save: grows into [save_all, gate]
+    @import("deferred.zig").execute(a);
+    try std.testing.expect(a.save_conflict.isActive());
+    a.save_conflict.close(.cancel);
+    @import("deferred.zig").execute(a);
+    // b.txt was saved (its pass continued), a.txt was skipped -> the trailing
+    // gate re-asks; Don't Save finishes the quit headlessly.
+    try std.testing.expect(!ed2.dirty);
+    try std.testing.expect(ed1.dirty); // skipped, still dirty
+    try std.testing.expect(a.quit_confirm.isActive());
+    try std.testing.expectEqual(confirm_mod.ActiveDialog.quit, a.deferred_ticket_dialog);
+    a.quit_confirm.close(.no_to_all);
+    @import("deferred.zig").execute(a);
+    try std.testing.expectEqual(@as(usize, 0), a.deferred.items.len);
+    try std.testing.expect(!a.quit_pending);
+    try std.testing.expect(ed1.dirty); // Don't Save discards in memory only
+    // And the skipped file was NOT clobbered by the pipeline.
+    const untouched = try file_io.loadFile(alloc, &w1);
+    defer alloc.free(untouched);
+    try std.testing.expectEqualStrings("external again\n", untouched);
 }

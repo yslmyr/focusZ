@@ -476,6 +476,21 @@ pub const App = struct {
     /// A quit is waiting on the quit_confirm answer (drawn as the confirm
     /// overlay with the quit wording, withdrawn by Cancel).
     quit_pending: bool = false,
+    /// Deferred action queue (focus deferred_actions.jai, report step #1):
+    /// re-run from the front each frame at the tail of drainInputFrame; a
+    /// modal dialog parks the front action via the ticket below.
+    deferred: std.ArrayList(@import("deferred.zig").Action) = .empty,
+    deferred_next_id: u64 = 1,
+    /// The dialog parked on a deferred action (ticket protocol): its answer
+    /// is only RECORDED by the dialog glue; the parked action consumes it on
+    /// re-entry. 0 = no ticket (dialog answers take their legacy paths).
+    deferred_ticket: u64 = 0,
+    deferred_ticket_dialog: confirm_mod.ActiveDialog = .none,
+    /// Re-entrancy latch (deferred.zig): true while execute() walks the
+    /// queue; requestQuit arriving in that window (nested Save-As message
+    /// pump) latches quit_requested instead of mutating the live queue.
+    deferred_executing: bool = false,
+    quit_requested: bool = false,
     /// Confirm-dialog button under the pointer (index into the active
     /// dialog's buttons; maxInt = none). Tracked by dialog.handleEvent's
     /// mouse_move so drawConfirmDialog can lift the hovered button - focus

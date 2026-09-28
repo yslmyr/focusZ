@@ -123,89 +123,56 @@ fn resolve(a: *App, which: ActiveDialog, result: ?Result) void {
     }
 }
 
-/// The save-conflict dialog's answer (rectification re-review #11):
-/// Overwrite re-runs the save past the mtime guard; Cancel drops back with
-/// the buffer untouched (still dirty — a pending quit gate simply re-asks).
+/// The save-conflict dialog's answer (rectification re-review #11).
+/// TICKETED (parked on a deferred action): the answer is only recorded —
+/// the parked quit_save_all action consumes it on re-entry. Legacy direct
+/// path (Ctrl+S): Overwrite re-runs the save past the mtime guard.
 pub fn saveConflictAnswered(a: *App, result: ?Result) void {
     if (result == null or result.? == .pending) return;
     const r = result.?;
     a.save_conflict.close(r);
     a.confirm_hover = std.math.maxInt(usize);
+    if (a.deferred_ticket != 0 and a.deferred_ticket_dialog == .save_conflict) {
+        @import("../app.zig").invalidate(a, a.window.hwnd);
+        return; // the parked action consumes the answer next execute()
+    }
     if (r == .ok or r == .ok_to_all) {
         @import("../editor_manager.zig").saveFileOverwrite(a);
     }
     @import("../app.zig").invalidate(a, a.window.hwnd);
 }
 
-/// Apply the quit dialog's answer (focus's deferred quit: save-all first,
-/// the discard skips saving, cancel withdraws). Re-entrant: saving runs the
-/// quit gate again, so a cancelled/failed save re-asks instead of quitting.
+/// Apply the quit dialog's answer. The dialog is TICKETED: every quit
+/// confirm is armed by the deferred quit action, so the answer is only
+/// recorded here and the action consumes it on re-entry (deferred.zig
+/// runQuit) — the old save-all / re-entry logic lives there now.
 fn quitAnswered(a: *App, result: ?Result) void {
     if (result == null or result.? == .pending) return;
-    const r = result.?;
-    a.quit_confirm.close(r);
-    a.quit_pending = false;
+    a.quit_confirm.close(result.?);
+    a.confirm_hover = std.math.maxInt(usize);
     @import("../app.zig").closeOverlay(a); // canonical reset (fixes-recheck r2 P3)
-
-    switch (r) {
-        .ok, .ok_to_all => saveAllDirtyForQuit(a),
-        .no_to_all => finalQuit(a),
-        else => @import("../app.zig").invalidate(a, a.window.hwnd),
-    }
+    @import("../app.zig").invalidate(a, a.window.hwnd);
 }
 
 /// Save every dirty buffer (untitled ones prompt for a path, exactly like
 /// Ctrl+S), then run the quit gate again: all clean -> quit; anything still
 /// dirty (a cancelled prompt, a failed save) -> the dialog re-arms.
-fn saveAllDirtyForQuit(a: *App) void {
-    const em = @import("../editor_manager.zig");
-    const saved = a.workspace.active;
-    var i: usize = 0;
-    while (i < a.workspace.slots.items.len) : (i += 1) {
-        if (!a.workspace.slots.items[i].editor.dirty) continue;
-        em.activateBuffer(a, i); // switches buffer/editor too - saveFile must see THIS buffer
-        em.saveFileNotify(a);
-    }
-    if (a.workspace.active != saved) em.activateBuffer(a, saved);
-    requestQuit(a);
-}
-
+/// (Moved into deferred.zig's quit_save_all action, report step #1.)
 /// The ONE place a quit may proceed (adversarial review r2, P0-6): every
 /// path (X button's WM_CLOSE, Alt+F4's .quit action, the dialog's Y) funnels
 /// here, and teardown always happens through DestroyWindow -> WM_DESTROY so
 /// shutdownBuild / saveSession / destroyBackBuffer / cleanupGlobals cannot
 /// be skipped the way a raw PostQuitMessage did.
-pub fn finalQuit(a: *App) void {
-    a.quit_pending = false;
-    if (a.window.hwnd) |h| {
-        platform.destroyWindowRaw(h);
-    }
-    // No window (unit tests): nothing to destroy; the caller's session
-    // simply carries on.
-}
+/// (Body lives in deferred.zig beside the actions that call it.)
+pub const finalQuit = @import("../deferred.zig").finalQuit;
 
-/// Entry point for every quit request. Dirty buffers get the confirm first.
+/// Entry point for every quit request: arm the deferred pipeline
+/// [save_all, quit]. The confirm — when any buffer is dirty — appears at the
+/// tail of THIS frame's drainInputFrame (deferred.execute), preserving the
+/// synchronous-first-paint contract below.
 pub fn requestQuit(a: *App) void {
     @import("../render.zig").trace("requestQuit: already_active={}", .{a.quit_confirm.isActive()});
-    for (a.workspace.slots.items) |slot| {
-        if (slot.editor.dirty) {
-            a.quit_pending = true;
-            a.quit_confirm.show();
-            a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
-            // The dialog is its own surface now: any open command-bar overlay
-            // comes down (focus closes its overlays for a modal dialog).
-            @import("../overlay.zig").closeOverlay(a);
-            a.window.last_input_tick = platform.nowTicks();
-            // SYNCHRONOUS paint: the user report (2026-09-22) was that the
-            // confirm never showed on the FIRST quit attempt - a queued
-            // WM_PAINT can sit behind caption-button tracking on the real
-            // X-button path. UpdateWindow bypasses the queue entirely.
-            @import("../app.zig").invalidateNow(a, a.window.hwnd);
-            @import("../render.zig").trace("requestQuit: armed + invalidateNow done", .{});
-            return;
-        }
-    }
-    finalQuit(a);
+    @import("../deferred.zig").requestQuit(a);
 }
 
 /// Apply the close-buffer answer (focus's unsaved dialog on Ctrl+W):

@@ -414,6 +414,11 @@ pub fn drainInputFrame(a: *App) void {
         const handled = widgets.dispatch(a, ev);
         a.input.noteKeyboardOutcome(ev, handled);
     }
+    // Deferred actions (report step #1): run AFTER event dispatch so an
+    // action pushed while handling an event (requestQuit from WM_CLOSE)
+    // advances THIS frame, and a dialog answer written during dispatch is
+    // consumed by its parked action the same frame.
+    @import("deferred.zig").execute(a);
 }
 
 // ---- file ops ----

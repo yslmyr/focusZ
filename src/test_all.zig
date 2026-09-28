@@ -22,6 +22,7 @@ test {
     _ = @import("input/input.zig");
     _ = @import("input/keymap.zig");
     _ = @import("viewport.zig");
+    _ = @import("test_main.zig");
 }
 
 test "language detection" {

@@ -67,9 +67,11 @@ const qpcNow = viewport.qpcNow;
 
 test {
     // Include main.zig (and its remaining input-frame test) in this root.
+    // test_main.zig is NOT aggregated here: its tests live in test_all.zig
+    // (their only host), and a second host re-running the file-based tests
+    // (test_dq_*.txt) races the `zig build test test-render` parallel steps
+    // (adversarial review of deferred.zig, P2).
     _ = @import("main.zig");
-    // main.zig's input-frame/integration tests (A6: moved out of main.zig).
-    _ = @import("test_main.zig");
 }
 
 test "scroll frames match a clean repaint at fractional positions in both directions" {
@@ -737,6 +739,7 @@ test "confirm dialog hover lifts the hovered button" {
 
     editor.dirty = true;
     @import("widgets/dialog.zig").requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: the gate dialog is up
     try std.testing.expect(a.quit_confirm.isActive());
     const lay = @import("paint.zig").confirmDialogLayout(a).?;
     const btn = lay.buttons[1]; // "Don't Save" (destructive tone)
@@ -860,6 +863,7 @@ test "confirm dialog colors follow the loaded theme" {
 
     editor.dirty = true;
     @import("widgets/dialog.zig").requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: the gate dialog is up
     try std.testing.expect(a.quit_confirm.isActive());
     const lay = @import("paint.zig").confirmDialogLayout(a).?;
     const btn = lay.buttons[1]; // "Don't Save" -> themed ui_error FC32FF
@@ -949,6 +953,7 @@ test "confirm dialog button text is vertically centered" {
 
     editor.dirty = true;
     @import("widgets/dialog.zig").requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: the gate dialog is up
     try std.testing.expect(a.quit_confirm.isActive());
     const lay = @import("paint.zig").confirmDialogLayout(a).?;
     const btn = lay.buttons[1]; // "Don't Save": light text on the red tone
@@ -1043,6 +1048,7 @@ test "confirm dialog button fill blends with the box like focus" {
 
     editor.dirty = true;
     @import("widgets/dialog.zig").requestQuit(a);
+    @import("deferred.zig").execute(a); // frame tail: the gate dialog is up
     const lay = @import("paint.zig").confirmDialogLayout(a).?;
     const cancel = lay.buttons[2]; // "Cancel" (neutral tone)
     const bw: usize = @intCast(a.renderer.backSize().w);
@@ -2788,6 +2794,68 @@ test "IME anchor follows the overlay input row while an overlay is open" {
     a.overlay.kind = .confirm;
     try std.testing.expectEqual(editor_pos.y, caretClientPos(a).y);
     a.overlay.kind = .none;
+}
+
+test "status bar text is vertically centered" {
+    // User report: the status bar text sat low (a sb_h*0.12 nudge put the
+    // glyph box bottom past the bar's bottom edge). The bar is 0.9x the
+    // line grid; drawText's y is the top of a line_height cell, so centering
+    // means (sb_h - line_height)*0.5. Pixel lock: the INK bounding box of a
+    // descender-free sample must sit centered in the bar (tolerance 3px —
+    // digits' cap ink rides ~1-2px above the box center) and must not cross
+    // either bar edge.
+    var fx: CaretFx = .{};
+    try fx.setup("hello world abcdefgh\n" ** 40);
+    defer fx.teardown();
+    const a = &fx.app;
+    a.window.show_status_bar = true;
+
+    if (!ensureBackBuffer(a, fx.dc, a.window.client_w, a.window.client_h)) return error.NoBackBuffer;
+    try a.renderer.beginBackFrame();
+    a.renderer.beginFrame();
+    a.renderer.clear(a.theme.background);
+    fx.syncLayout();
+    const sb_h = viewport.statusBarHeight(a);
+    try std.testing.expect(sb_h > 0);
+    @import("paint.zig").paintStatusBar(a, a.window.client_w, a.window.client_h);
+    a.renderer.flushGraphics();
+    platform.gdiFlush();
+    const px = try a.renderer.readbackPixels(std.testing.allocator);
+    defer std.testing.allocator.free(px);
+    const bw: usize = @intCast(a.renderer.backSize().w);
+    const bh: usize = @intCast(a.renderer.backSize().h);
+
+    // Ink scan across the bar's TEXT rows only, against the BAR's own
+    // background (theme.overlay_bg — the bar is painted with overlay_bg_brush,
+    // NOT theme.background; comparing against the editor background reads the
+    // whole bar as "ink" and the test degenerates to a no-op). Skip the 1px
+    // top separator rule (gutter brush at bar_top) and its AA halo. Left
+    // text region only (right side has the filename block on the same row).
+    const bar_top: usize = @intFromFloat(@as(f32, @floatFromInt(bh)) - sb_h);
+    const scan_from = bar_top + 2;
+    const bar_bg = a.theme.overlay_bg & 0x00FFFFFF;
+    var min_y: usize = std.math.maxInt(usize);
+    var max_y: usize = 0;
+    for (scan_from..bh) |y| {
+        var x: usize = 0;
+        while (x < bw / 2) : (x += 1) {
+            if ((px[y * bw + x] & 0x00FFFFFF) != bar_bg) {
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                break;
+            }
+        }
+    }
+    try std.testing.expect(max_y > min_y); // there IS text
+    try std.testing.expect(max_y - min_y < @as(usize, @intFromFloat(sb_h))); // ink is not the whole bar
+    const ink_top_f: f32 = @floatFromInt(min_y);
+    const ink_bot_f: f32 = @floatFromInt(max_y + 1);
+    const bar_top_f: f32 = @as(f32, @floatFromInt(bh)) - sb_h;
+    const center_off = (ink_top_f + ink_bot_f) * 0.5 - (bar_top_f + @as(f32, @floatFromInt(bh))) * 0.5;
+    std.debug.print("statusbar ink y=[{d},{d}] bar_top={d:.1} center_off={d:.2}px\n", .{ min_y, max_y, bar_top_f, center_off });
+    try std.testing.expect(@abs(center_off) < 3.0);
+    try std.testing.expect(min_y >= scan_from); // no ink above the text rows
+    try std.testing.expect(max_y < bh); // no ink below the client
 }
 
 test "palette command count agrees with the bilingual filter (zh input)" {
