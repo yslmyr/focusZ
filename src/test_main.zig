@@ -1251,3 +1251,67 @@ test "session crash net: dirty gates, 5s throttle, clean workspace never writes"
     editor_manager.saveSessionThrottled(a);
     try std.testing.expect(platform.fileMtime(&wname) != null);
 }
+
+test "chord disarmed when a widget switch happens mid-chord" {
+    // Report step #9 (focus keymap.jai:156): a chord prefix armed in the
+    // editors must not survive a widget switch — a key typed in the dialog
+    // must not complete the editor chord once the dialog closes.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Arm the split chord (Ctrl+Alt+X): prefix consumed, machine armed.
+    a.input.beginFrame();
+    a.input.collectSyntheticKey('X', .{ .ctrl = true, .alt = true });
+    drainInputFrame(a);
+    try std.testing.expect(a.keymap.chord == .split);
+
+    // An event opens a modal (Ctrl+F find bar) WITHOUT going through the
+    // key table's chord arm (the modal swallows keys on its own). Opening
+    // a widget is a widget switch: the armed chord must not survive into
+    // the modal — the next key press there must never complete an editor
+    // chord behind the dialog. The disarm lands at the NEXT dispatch's
+    // entry guard (a modal opened at a frame tail is only visible then).
+    a.keymap.chord = .split; // armed
+    a.quit_confirm.show(); // activeWidget flips .editors -> .dialog
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('S'), // the dialog answers with S...
+        .vk = 'S',
+        .text_input_count = 1,
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@import("input/keymap.zig").ChordPrefix.none, a.keymap.chord); // DISARMED by the switch
+    try std.testing.expectEqual(@import("widgets/confirm.zig").Result.ok_to_all, a.quit_confirm.result); // 'S' = Save All answered the dialog
+
+    // The DEFER half of the guard (same-event switch): a key whose action
+    // opens a modal synchronously — armed chord still set when the widget
+    // flips INSIDE dispatch. openClose (Ctrl+W) is such an action.
+    a.keymap.chord = .split;
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('W'),
+        .vk = 'W',
+        .mods = .{ .ctrl = true },
+        .text_input_count = 1,
+    });
+    drainInputFrame(a);
+    try std.testing.expect(a.keymap.chord == .none); // same-event switch disarmed
+}

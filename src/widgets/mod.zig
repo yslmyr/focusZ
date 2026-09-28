@@ -41,7 +41,25 @@ pub fn activeWidget(a: *const App) ActiveWidget {
 /// order). Returns true when the event was consumed - which also drives the
 /// TEXT_INPUT bookkeeping in Input.noteKeyboardOutcome.
 pub fn dispatch(a: *App, ev: input_mod.Event) bool {
-    switch (activeWidget(a)) {
+    const widget_before = activeWidget(a);
+    // A WIDGET SWITCH invalidates an armed chord (focus keymap.jai:156
+    // "Remember the current active widget. If it changes as a result of an
+    // event, we want to reset any key sequence in progress"): the chord
+    // prefix belongs to the editors' table; a modal that opened after the
+    // prefix would otherwise leave the machine armed, and the first key in
+    // the dialog could complete the editor chord on close. Covers switches
+    // in EITHER direction within one event (modal opened mid-frame by a
+    // deferred action, modal consumed its last key and closed, ...).
+    defer {
+        if (activeWidget(a) != widget_before) a.keymap.chord = .none;
+    }
+    // The modal opened in an EARLIER frame (deferred quit parked on its
+    // dialog at a frame tail): the chord armed back then is stale from the
+    // moment a non-editors widget owns the keyboard — disarm on first
+    // dispatch, so no key can ever complete an editor chord while a modal
+    // is up.
+    if (widget_before != .editors and a.keymap.chord != .none) a.keymap.chord = .none;
+    switch (widget_before) {
         .dialog => {
             if (dialog.handleEvent(a, ev)) return true;
         },
