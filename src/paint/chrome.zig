@@ -93,9 +93,16 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
         i18n.bufFmt(&buf, .sb_pos_cursors, .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 })
     else
         i18n.bufFmt(&buf, .sb_pos, .{ lc.line + 1, lc.col + 1 });
+    // Vertical centering (user report: the text sat low and its box even
+    // crossed the bar's bottom edge): drawText's y is the TOP of a
+    // line_height cell (the renderer centers the glyph box inside it), so
+    // centering means centering that cell in the bar — same formula as the
+    // button labels (primitives.drawTextInput's height - line_height) * 0.5.
+    // The old sb_h * 0.12 nudge put the glyph box bottom past the bar.
+    const text_y = sb_y + (sb_h - a.renderer.line_height) * 0.5;
     _ = a.renderer.drawText(left, padLeft(
         a,
-    ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
+    ), text_y, a.renderer.line_no_brush);
 
     // right: file name + dirty + total lines (file_paths can be empty in
     // headless test setups; the app itself keeps it parallel to buffers)
@@ -111,7 +118,7 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
     const rw = a.renderer.measureText(right);
     _ = a.renderer.drawText(right, @as(f32, @floatFromInt(wpx)) - rw - padLeft(
         a,
-    ), sb_y + sb_h * 0.12, a.renderer.line_no_brush);
+    ), text_y, a.renderer.line_no_brush);
 }
 
 /// Draw the command palette (Alt+X) or go-to-line (Ctrl+G) overlay.
