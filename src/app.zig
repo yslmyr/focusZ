@@ -63,9 +63,17 @@ pub fn displayPath(a: *App, full: []const u8) []const u8 {
 }
 
 /// One workspace-search snapshot entry (path borrowed from the file list).
+/// Search-cache entry kind (report step #4): file = a real workspace file
+/// (path is the open/jump target); build = the build panel's output as a
+/// pseudo-file (a pick shows the panel; the content is a private dupe —
+/// the live a.build.out reallocs under a running build). Named at file
+/// scope so palette.SearchResult can carry it across the close/free.
+pub const SearchFileKind = enum { file, build };
+
 pub const SearchFile = struct {
     path: []const u8,
     content: []const u8, // owned
+    kind: SearchFileKind = .file,
 };
 
 /// One open-document slot (architecture review 2026-09-26, A3): the former

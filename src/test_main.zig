@@ -989,3 +989,49 @@ test "two-phase undo: caret away from the edit re-arms before replay; redo mirro
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
 }
+
+test "build output joins the search cache as a private pseudo-file" {
+    // Report step #4 (cheap half of focus's "the panel IS a buffer"): the
+    // build output is searchable; a pick shows the panel instead of trying
+    // to open a file. The cache entry is a PRIVATE DUPE (a running build
+    // reallocs a.build.out while the palette holds the cache — a borrow
+    // would dangle, step-#4 review P0-2) and carries kind=.build; the pick
+    // checks the FLAG because the real close path frees the cache BEFORE
+    // onSearchPick runs (P0-1) — simulated here.
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer app_local.build.out.deinit(alloc);
+
+    a.build.name = "testcmd";
+    a.build.out.appendSlice(alloc, "error TS1: something failed\nok line\n") catch unreachable;
+    a.build.text = a.build.out.items;
+
+    const search = @import("search.zig");
+    search.buildSearchCache(a);
+
+    var found = false;
+    for (a.search.cache) |sf| {
+        if (sf.kind == .build) {
+            found = true;
+            try std.testing.expectEqualStrings(a.build.out.items, sf.content);
+        }
+    }
+    try std.testing.expect(found);
+
+    // The pseudo-file is searchable and reports real line numbers.
+    var results: [@import("palette.zig").max_results]@import("palette.zig").SearchResult = undefined;
+    var total: usize = 0;
+    const n = search.runSearch(a, "failed", false, false, false, &results, &total);
+    try std.testing.expectEqual(@as(usize, 1), total);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(@as(usize, 1), results[0].line);
+    try std.testing.expectEqual(@import("app.zig").SearchFileKind.build, results[0].kind);
+
+    // THE REAL ORDER: close (frees the cache — the result's .file dangles)
+    // THEN pick. The kind flag must survive and route to the panel.
+    search.freeSearchCache(a);
+    search.onSearchPick(a, results[0]);
+    try std.testing.expect(a.build.visible);
+}

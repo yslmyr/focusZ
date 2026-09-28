@@ -16,6 +16,7 @@ const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
+const SearchFileKind = @import("app.zig").SearchFileKind;
 
 pub const Mode = enum { commands, files, search, projects, themes, languages, ui_langs };
 
@@ -23,6 +24,10 @@ pub const SearchResult = struct {
     file: []const u8, // borrowed from main's file list (persists)
     line: usize, // 1-based
     text: []const u8, // borrowed from main's search arena
+    /// file = open the path; build = show the build panel (report step #4).
+    /// Copied from SearchFile.kind — checked AFTER the palette closed, so a
+    /// flag beats a string compare on possibly-freed bytes.
+    kind: SearchFileKind = .file,
 };
 
 pub const max_results = 256;

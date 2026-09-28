@@ -57,10 +57,32 @@ pub fn buildSearchCache(a: *App) void {
         const content = alloc.alloc(u8, buf.len) catch continue;
         _ = buf.copyRange(0, buf.len, content);
         total += content.len;
-        list.append(alloc, .{ .path = path, .content = content }) catch {
+        list.append(alloc, .{ .path = path, .content = content, .kind = .file }) catch {
             alloc.free(content);
             break;
         };
+    }
+
+    // 1b) the build panel's output (report step #4, the cheap half of
+    // focus's "the panel IS a buffer/editor"): it becomes one searchable
+    // pseudo-file of kind .build named "[Build] <name>", so matches route
+    // through onSearchPick's build branch instead of openFile. The bytes
+    // are DUPED: a build running while the palette is open keeps streaming
+    // into a.build.out, whose appendSlice reallocs — a borrowed pointer
+    // would dangle mid-session (adversarial review of step #4, P0-2).
+    if (a.build.text.len > 0) {
+        const vname = std.fmt.allocPrint(alloc, "[Build] {s}", .{a.build.name}) catch null;
+        const vcontent = alloc.dupe(u8, a.build.text) catch null;
+        if (vname != null and vcontent != null) {
+            total += vcontent.?.len;
+            list.append(alloc, .{ .path = vname.?, .content = vcontent.?, .kind = .build }) catch {
+                alloc.free(vname.?);
+                alloc.free(vcontent.?);
+            };
+        } else {
+            if (vname) |vn| alloc.free(vn);
+            if (vcontent) |vc| alloc.free(vc);
+        }
     }
 
     // 2) remaining workspace files from disk
@@ -85,7 +107,7 @@ pub fn buildSearchCache(a: *App) void {
             continue;
         }
         total += content.len;
-        list.append(alloc, .{ .path = path, .content = content }) catch {
+        list.append(alloc, .{ .path = path, .content = content, .kind = .file }) catch {
             alloc.free(content);
             break :outer;
         };
@@ -95,7 +117,14 @@ pub fn buildSearchCache(a: *App) void {
 }
 
 pub fn freeSearchCache(a: *App) void {
-    for (a.search.cache) |sf| a.allocator.free(sf.content);
+    // Everything is owned now (the build entry's bytes are a private dupe
+    // since the step-#4 review): path and content free symmetrically. The
+    // file entries' PATHS are borrowed from a.search.file_list — only the
+    // content is ours.
+    for (a.search.cache) |sf| {
+        if (sf.kind == .build) a.allocator.free(sf.path);
+        a.allocator.free(sf.content);
+    }
     if (a.search.cache.len > 0) a.allocator.free(a.search.cache);
     a.search.cache = &.{};
     a.search.arena_len = 0;
@@ -192,7 +221,7 @@ pub fn runSearch(
                                 var s: usize = 0;
                                 while (s < line.len and (line[s] == ' ' or line[s] == '\t')) s += 1;
                                 const text = arenaPut(a, line[s..]) orelse break :outer_re;
-                                out[count] = .{ .file = sf.path, .line = line_no, .text = text };
+                                out[count] = .{ .file = sf.path, .line = line_no, .text = text, .kind = sf.kind };
                                 count += 1;
                             }
                         }
@@ -241,7 +270,7 @@ pub fn runSearch(
                             var s: usize = 0;
                             while (s < line.len and (line[s] == ' ' or line[s] == '\t')) s += 1;
                             const text = arenaPut(a, line[s..]) orelse break :outer;
-                            out[count] = .{ .file = sf.path, .line = line_no, .text = text };
+                            out[count] = .{ .file = sf.path, .line = line_no, .text = text, .kind = sf.kind };
                             count += 1;
                         }
                     }
@@ -266,6 +295,16 @@ pub fn openSearchPalette(a: *App) void {
 }
 
 pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
+    // Build-output matches: show the panel and reset the error cursor —
+    // there is no file to open. Kind FLAG, not a string compare: by the
+    // time the pick runs, the palette has closed and freed the cache —
+    // res.file may be dangling, but res.kind was copied by value
+    // (adversarial review of step #4, P0-1).
+    if (res.kind == .build) {
+        a.build.visible = true;
+        @import("app.zig").invalidate(a, a.window.hwnd);
+        return;
+    }
     openFile(a, res.file) catch {};
     // belt & braces: re-assert activation AND focus on the editor
     if (a.window.hwnd != null) {

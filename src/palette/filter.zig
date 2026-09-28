@@ -244,10 +244,15 @@ pub fn commit(self: *Palette) void {
         },
         .search => {
             // Live search: Enter always jumps to the selected result.
+            // Callback BEFORE close: the pick handler must see the result
+            // while the cache (its .file borrow) is still alive — close
+            // frees the search cache, and a kind-checked but still-dangling
+            // file pointer would be read by openFile afterwards
+            // (adversarial review of step #4, P0-1).
             if (self.result_count == 0) return;
             const res = self.results[@min(self.select_idx, self.result_count - 1)];
-            self.close(true);
             if (self.on_search_pick) |cb| cb(self.host, res);
+            self.close(true);
         },
         .projects => {
             if (self.project_list.len == 0) {
