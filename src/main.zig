@@ -1,4 +1,4 @@
-// Focus editor re-implementation (Zig 0.16 + GDI+)
+// Focus editor re-implementation (Zig 0.17 + GDI+/D2D)
 // editing core: cursor, selection, undo/redo, file load/save.
 const std = @import("std");
 
@@ -36,7 +36,7 @@ const widgets = @import("widgets/mod.zig");
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
 
-var gpa: std.heap.DebugAllocator(.{}) = undefined;
+var gpa: std.heap.SafeAllocator = undefined;
 
 // ---- multi-buffer ----
 // Per-buffer: the file on disk used CRLF endings. Buffers are always
@@ -62,7 +62,7 @@ var gpa: std.heap.DebugAllocator(.{}) = undefined;
 
 /// Cache of the font's character advance (focus char_size), for scrollbarWidth.
 const sample_text =
-    \\// Focus editor re-implementation (Zig 0.16 + GDI+)
+    \\// Focus editor re-implementation (Zig 0.17 + GDI+/D2D)
     \\// M1: editing core — type, select, undo/redo (Ctrl+Z/Y), save (Ctrl+S)
     \\
     \\const std = @import("std");
@@ -575,7 +575,7 @@ pub fn main() !void {
     // (GWLP_USERDATA) and every function as `a: *App`. No global state.
     var app_instance: App = .{};
     const a: *App = &app_instance;
-    gpa = std.heap.DebugAllocator(.{}){};
+    gpa = .init(std.heap.page_allocator, .{});
     defer _ = gpa.deinit();
     app_instance.allocator = gpa.allocator();
     // focus-config: user keymap + settings (project config overrides the

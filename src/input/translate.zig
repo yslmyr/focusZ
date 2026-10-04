@@ -32,8 +32,8 @@ pub fn keyCodeFromVk(vk: u32) KeyCode {
         w.VK_HOME => .home,
         w.VK_END => .end,
         w.VK_INSERT => .insert,
-        w.VK_F1...w.VK_F12 => @enumFromInt(@as(u16, @intFromEnum(KeyCode.f1)) + (vk - w.VK_F1)),
-        w.VK_NUMPAD0...w.VK_NUMPAD9 => @enumFromInt(@as(u16, @intFromEnum(KeyCode.numpad_0)) + (vk - w.VK_NUMPAD0)),
+        w.VK_F1...w.VK_F12 => @fromBackingInt(@intCast(@as(u16, @backingInt(KeyCode.f1)) + (vk - w.VK_F1))),
+        w.VK_NUMPAD0...w.VK_NUMPAD9 => @fromBackingInt(@intCast(@as(u16, @backingInt(KeyCode.numpad_0)) + (vk - w.VK_NUMPAD0))),
         w.VK_MULTIPLY => .numpad_multiply,
         w.VK_ADD => .numpad_add,
         w.VK_SUBTRACT => .numpad_subtract,
@@ -81,7 +81,7 @@ pub fn keyCodeFromName(name: []const u8) ?KeyCode {
     // F1..F12
     if (name.len >= 2 and (name[0] == 'F' or name[0] == 'f')) {
         const n = std.fmt.parseUnsigned(u8, name[1..], 10) catch return null;
-        if (n >= 1 and n <= 12) return @enumFromInt(@as(u16, @intFromEnum(KeyCode.f1)) + (n - 1));
+        if (n >= 1 and n <= 12) return @fromBackingInt(@as(u16, @backingInt(KeyCode.f1)) + (n - 1));
     }
     return null;
 }

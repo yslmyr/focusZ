@@ -8,6 +8,7 @@
 // exception in tools/check_layers.ps1.
 
 const std = @import("std");
+const repeatBytes = @import("test_support.zig").repeatBytes;
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -83,7 +84,7 @@ test "scroll frames match a clean repaint at fractional positions in both direct
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, ("const value = 123; // scrolling text and highlights\n\n" ** 40));
+    var buffer = try Buffer.init(alloc, repeatBytes("const value = 123; // scrolling text and highlights\n\n", 40));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -243,7 +244,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, ("const value = 123; // scrolling text and highlights\n\n" ** 60));
+    var buffer = try Buffer.init(alloc, repeatBytes("const value = 123; // scrolling text and highlights\n\n", 60));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -1126,7 +1127,7 @@ test "horizontal scroll never draws text over the line numbers" {
         app_local.workspace.editor = undefined;
         app_local.layout.panes.deinit(alloc);
     }
-    const long_line = "A" ** 300;
+    const long_line = repeatBytes("A", 300);
     var buffer = try Buffer.init(alloc, long_line ++ "\n");
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
@@ -1194,7 +1195,7 @@ test "wrap-aware Up/Down move by visual row" {
     // within-segment column; at segment 0 up goes to the PREVIOUS logical
     // line's LAST segment.
     var fx: CaretFx = .{};
-    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30));
+    try fx.setup(repeatBytes("abcdefghij", 12) ++ "\n" ++ repeatBytes("x\n", 30));
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -1240,7 +1241,7 @@ test "wrap mode never scrolls horizontally in ensureCursorVisible" {
     // pushed scroll_x up - shoving every row left over the numbers. Wrap
     // pins scroll_x to zero.
     var fx: CaretFx = .{};
-    try fx.setup(("abcdefghij" ** 40) ++ "\n" ++ ("x\n" ** 30));
+    try fx.setup(repeatBytes("abcdefghij", 40) ++ "\n" ++ repeatBytes("x\n", 30));
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -1260,7 +1261,7 @@ test "wrap fills the editor width with CJK text" {
     // CJK glyph is 3 bytes but ~1.7 ASCII columns wide. Width-based segments
     // must fill the text area (>= 85%) without overflowing it.
     var fx: CaretFx = .{};
-    try fx.setup("中" ** 60 ++ "\n");
+    try fx.setup(repeatBytes("中", 60) ++ "\n");
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -1282,7 +1283,7 @@ test "wrap row table: totals, row->line, click mapping" {
     // absolute visual row; the row table backs totals, row->line-segment and
     // click mapping.
     var fx: CaretFx = .{};
-    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30)); // line 0 wraps
+    try fx.setup(repeatBytes("abcdefghij", 12) ++ "\n" ++ repeatBytes("x\n", 30)); // line 0 wraps
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -1323,7 +1324,7 @@ test "ensureCursorVisible scrolls by absolute visual row in wrap" {
     // (abs row nsegs+1) is inside the first screen — no scroll; a caret
     // beyond the window scrolls exactly to abs - (R - 1).
     var fx: CaretFx = .{};
-    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 60));
+    try fx.setup(repeatBytes("abcdefghij", 12) ++ "\n" ++ repeatBytes("x\n", 60));
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -1503,7 +1504,7 @@ test "strip cache entries are pixel buffers (Linux-port refactor)" {
             app_local.workspace.buffer = undefined;
             app_local.workspace.editor = undefined;
         }
-        var buffer = try Buffer.init(alloc, "const alpha = 1;\n" ** 40);
+        var buffer = try Buffer.init(alloc, repeatBytes("const alpha = 1;\n", 40));
         defer buffer.deinit();
         var editor = Editor.init(alloc, &buffer);
         defer editor.deinit();
@@ -1573,7 +1574,7 @@ test "overlay input bar casts a shadow and border above the editor" {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, "some text\n" ** 30);
+    var buffer = try Buffer.init(alloc, repeatBytes("some text\n", 30));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -1651,7 +1652,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, "hello\n" ** 100);
+    var buffer = try Buffer.init(alloc, repeatBytes("hello\n", 100));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -1720,7 +1721,7 @@ test "arrow-key cursor follow starts a tween that survives afterEdit" {
     // clampScroll -> syncScrollPx(a, ) cancelled the cursor-chasing tween and
     // snapped px back to the stale app_local.workspace.editor.viewport.scroll_line, so holding Down moved the
     // caret off-screen without the viewport ever scrolling.
-    var buffer = try Buffer.init(alloc, ("line of text\n") ** 200);
+    var buffer = try Buffer.init(alloc, repeatBytes("line of text\n", 200));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -1819,7 +1820,7 @@ test "last line is fully visible at max scroll" {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, ("bottom line\n") ** 100);
+    var buffer = try Buffer.init(alloc, repeatBytes("bottom line\n", 100));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -1911,7 +1912,7 @@ test "click column mapping accounts for the pane origin" {
         app_local.layout.panes = .empty;
         app_local.layout.active_pane = 0;
     }
-    var buffer = try Buffer.init(alloc, "abcdefabcdefabcdef\n" ** 40);
+    var buffer = try Buffer.init(alloc, repeatBytes("abcdefabcdefabcdef\n", 40));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -1974,7 +1975,7 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
         app_local.layout.active_pane = 0;
         app_local.layout.two_vertical = false;
     }
-    var buffer = try Buffer.init(alloc, "line number 000 of the file\n" ** 200);
+    var buffer = try Buffer.init(alloc, repeatBytes("line number 000 of the file\n", 200));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -2099,11 +2100,11 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
         app_local.layout.active_pane = 0;
         app_local.layout.two_vertical = false;
     }
-    var buffer_l = try Buffer.init(alloc, ("LEFT left left left left\n") ** 120);
+    var buffer_l = try Buffer.init(alloc, repeatBytes("LEFT left left left left\n", 120));
     defer buffer_l.deinit();
     var editor_l = Editor.init(alloc, &buffer_l);
     defer editor_l.deinit();
-    var buffer_r = try Buffer.init(alloc, ("RIGHT right right right\n") ** 120);
+    var buffer_r = try Buffer.init(alloc, repeatBytes("RIGHT right right right\n", 120));
     defer buffer_r.deinit();
     var editor_r = Editor.init(alloc, &buffer_r);
     defer editor_r.deinit();
@@ -2450,7 +2451,7 @@ test "caret client position matches the painted cursor block" {
     // pinned to, so it must equal the cursor block's top-left, gutter/pad and
     // the line offset included.
     var fx: CaretFx = .{};
-    try fx.setup("hello world abcdefgh\n" ** 40);
+    try fx.setup(repeatBytes("hello world abcdefgh\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     const line: usize = 2;
@@ -2504,7 +2505,7 @@ test "caret client position follows the active pane origin in a split" {
     // the window origin, so in a split the candidate list belonged to the
     // wrong pane's corner.
     var fx: CaretFx = .{};
-    try fx.setup("0123456789 abcdefghij\n" ** 40);
+    try fx.setup(repeatBytes("0123456789 abcdefghij\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     a.layout.panes.items = &fx.panes;
@@ -2538,7 +2539,7 @@ test "caret client position follows the active pane origin in a split" {
 
 test "caret client position tracks the gutter toggle and horizontal scroll" {
     var fx: CaretFx = .{};
-    try fx.setup("aa bb cc dd ee ff\n" ** 40);
+    try fx.setup(repeatBytes("aa bb cc dd ee ff\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(1, 6);
@@ -2561,7 +2562,7 @@ test "caret client position uses the wrap segment row" {
     // Soft wrap: the caret's VISUAL row is the wrap segment, not the logical
     // line, or the candidate list would sit rows above the caret.
     var fx: CaretFx = .{};
-    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30));
+    try fx.setup(repeatBytes("abcdefghij", 12) ++ "\n" ++ repeatBytes("x\n", 30));
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -2596,7 +2597,7 @@ test "caret x resets to the wrap segment start when crossing a wrap boundary" {
     // measure within the segment: one char into segment 1 = one char from the
     // text origin. caretClientPos is the shared geometry (paint + IME anchor).
     var fx: CaretFx = .{};
-    try fx.setup(("abcdefghij" ** 12) ++ "\n" ++ ("x\n" ** 30));
+    try fx.setup(repeatBytes("abcdefghij", 12) ++ "\n" ++ repeatBytes("x\n", 30));
     defer fx.teardown();
     const a = &fx.app;
     a.layout.line_wrap = true;
@@ -2626,7 +2627,7 @@ test "caret client position keeps the sub-row scroll remainder" {
     // anchor must carry that remainder, otherwise the candidate list lags a
     // row behind while the view slides.
     var fx: CaretFx = .{};
-    try fx.setup("line abcdefghij\n" ** 60);
+    try fx.setup(repeatBytes("line abcdefghij\n", 60));
     defer fx.teardown();
     const a = &fx.app;
     const lh = lineHeight(a);
@@ -2652,7 +2653,7 @@ test "IME anchor sync only pushes when the caret moved" {
     // last pushed. The fixture has no HWND, so what is pinned here is the
     // cache and the return value every caller uses.
     var fx: CaretFx = .{};
-    try fx.setup("hello world abcdefgh\n" ** 40);
+    try fx.setup(repeatBytes("hello world abcdefgh\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(3, 2);
@@ -2692,7 +2693,7 @@ test "the scrollbar hold skips repaints until the fade starts" {
     // must skip the paint - and must still notice the expiry that starts the
     // fade (that transition is what sbPaintNeeded runs sbOpacity for).
     var fx: CaretFx = .{};
-    try fx.setup("hello world abcdefgh\n" ** 40);
+    try fx.setup(repeatBytes("hello world abcdefgh\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     viewport.noteScrollActivity(a);
@@ -2762,7 +2763,7 @@ test "IME anchor follows the overlay input row while an overlay is open" {
     // the composition window must sit on that row (user report: the other
     // widgets still show the same problem).
     var fx: CaretFx = .{};
-    try fx.setup("hello world abcdefgh\n" ** 40);
+    try fx.setup(repeatBytes("hello world abcdefgh\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     a.window.ime_composing = true;
@@ -2805,7 +2806,7 @@ test "status bar text is vertically centered" {
     // digits' cap ink rides ~1-2px above the box center) and must not cross
     // either bar edge.
     var fx: CaretFx = .{};
-    try fx.setup("hello world abcdefgh\n" ** 40);
+    try fx.setup(repeatBytes("hello world abcdefgh\n", 40));
     defer fx.teardown();
     const a = &fx.app;
     a.window.show_status_bar = true;
@@ -2884,7 +2885,7 @@ test "palette IME anchor sits on the palette's own input row" {
     // The palette is a separate top-level window with its own renderer and its
     // own coordinates; its composition window has to be pinned there.
     var fx: CaretFx = .{};
-    try fx.setup("hello\n" ** 10);
+    try fx.setup(repeatBytes("hello\n", 10));
     defer fx.teardown();
     const a = &fx.app;
     var p: palette.Palette = .{};
@@ -2941,7 +2942,7 @@ test "a full repaint after a focus loss keeps the last line's pixels on screen" 
     // "the cursor-follow tween lands on the last row and a focus loss leaves it
     // there".
     var fx: CaretFx = .{};
-    try fx.setup(("line of text\n" ** 1110) ++ "THE LAST LINE");
+    try fx.setup(repeatBytes("line of text\n", 1110) ++ "THE LAST LINE");
     defer fx.teardown();
     const a = &fx.app;
     a.window.client_w = 700;
@@ -3121,7 +3122,7 @@ test "appendSlot failure is a clean no-op (nothing added, nothing popped)" {
         e1.* = Editor.init(alloc, b1);
         backing[0] = .{ .buffer = b0, .editor = e0 };
         backing[1] = .{ .buffer = b1, .editor = e1 };
-        a.workspace.slots = .{ .items = backing[0..2], .capacity = 2 };
+        a.workspace.slots = .fromOwnedSlice(backing);
         defer {
             for (a.workspace.slots.items) |slot| {
                 slot.editor.deinit();
@@ -3314,7 +3315,7 @@ test "save conflict arms on the edited slot and Overwrite lands there" {
     // (fixes-recheck r2 P2: the assertion was spinning idle).
     const modified: []const u8 = "modified\n";
     for (0..2) |i| {
-        paths[i] = try std.fmt.allocPrint(alloc, "._sconf_{d}.txt", .{i});
+        paths[i] = try alloc.print("._sconf_{d}.txt", .{i});
         var wbuf: [64:0]u16 = @splat(0);
         _ = try wchar.toUtf16Z(wbuf[0..], paths[i]);
         const disk_init: []const u8 = if (i == 1) "external\n" else "aaa\n";

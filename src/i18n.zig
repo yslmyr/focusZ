@@ -144,15 +144,15 @@ const table = [_]Entry{
 };
 
 comptime {
-    if (table.len != @typeInfo(Key).@"enum".fields.len)
+    if (table.len != @typeInfo(Key).@"enum".field_names.len)
         @compileError("i18n table out of sync with Key enum");
 }
 
 /// Localized text for `key` in the current language.
 pub fn t(key: Key) []const u8 {
     return switch (lang) {
-        .en => table[@intFromEnum(key)].en,
-        .zh => table[@intFromEnum(key)].zh,
+        .en => table[@backingInt(key)].en,
+        .zh => table[@backingInt(key)].zh,
     };
 }
 

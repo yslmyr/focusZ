@@ -4,6 +4,7 @@
 //! in by test_render.zig (the tests need the Win32 message helpers and the
 //! real paint/IME paths test_render already exercises).
 const std = @import("std");
+const repeatBytes = @import("test_support.zig").repeatBytes;
 const Editor = @import("editor.zig").Editor;
 const keymap_mod = @import("input/keymap.zig");
 const wchar = @import("wchar.zig");
@@ -40,7 +41,7 @@ test "one input frame drives the key table, the overlay and the buffer" {
         app_local.workspace.editor = undefined;
     }
     // long enough that the wheel has somewhere to scroll (maxScrollPx > 0)
-    var buffer = try Buffer.init(alloc, "hello const world\n" ++ ("const again\n" ** 200));
+    var buffer = try Buffer.init(alloc, "hello const world\n" ++ repeatBytes("const again\n", 200));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -129,7 +130,7 @@ test "plain characters typed in an overlay reach its field" {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, "hello const world\n" ** 40);
+    var buffer = try Buffer.init(alloc, repeatBytes("hello const world\n", 40));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -505,7 +506,7 @@ test "a consumed chord does not eat the next typed character" {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
-    var buffer = try Buffer.init(alloc, "hello const world\n" ** 40);
+    var buffer = try Buffer.init(alloc, repeatBytes("hello const world\n", 40));
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();
@@ -570,7 +571,7 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     // The geometry of the report: 200% DPI, real Consolas line height
     // (55.138466px), 1529px client area -> 26 visible rows. The LAST line
     // carries text, so a row that is not drawn is visible as missing pixels.
-    var buffer = try Buffer.init(alloc, ("line of text\n" ** 1110) ++ "THE LAST LINE");
+    var buffer = try Buffer.init(alloc, repeatBytes("line of text\n", 1110) ++ "THE LAST LINE");
     defer buffer.deinit();
     var editor = Editor.init(alloc, &buffer);
     defer editor.deinit();

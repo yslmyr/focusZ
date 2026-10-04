@@ -71,7 +71,7 @@ pub fn buildSearchCache(a: *App) void {
     // into a.build.out, whose appendSlice reallocs — a borrowed pointer
     // would dangle mid-session (adversarial review of step #4, P0-2).
     if (a.build.text.len > 0) {
-        const vname = std.fmt.allocPrint(alloc, "[Build] {s}", .{a.build.name}) catch null;
+        const vname = alloc.print("[Build] {s}", .{a.build.name}) catch null;
         const vcontent = alloc.dupe(u8, a.build.text) catch null;
         if (vname != null and vcontent != null) {
             total += vcontent.?.len;

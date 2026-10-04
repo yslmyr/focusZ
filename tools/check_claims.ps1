@@ -134,7 +134,9 @@ $anchorOk = ($caretSrc -match 'pub fn caretClientPos') -and ($caretSrc -match 'p
             ($caretSrc -match 'pub fn syncImePos') -and ($caretSrc -match '@floor\(p\.x\)')
 Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint/caret.zig: caretRowOffset/caretOrigin/caretClientPos/syncImePos (paint re-exports)'
 $cSrc = ReadText (Join-Path $SrcDir 'c.zig')
-Check 'A10c c.zig includes imm.h' ($cSrc -match '@cInclude\("imm\.h"\)') 'imm.h import present'
+$cHeader = ReadText (Join-Path $SrcDir 'c.h')
+$cBindingsOk = ($cSrc -match '@import\("win32"\)') -and ($cHeader -match '#include\s+<imm\.h>')
+Check 'A10c shared C bindings include imm.h' $cBindingsOk 'c.zig imports win32; c.h includes imm.h'
 $buildSrc = ReadText (Join-Path $root 'build.zig')
 # The three targets share ONE sys_libs array (B7, 6b28a34): the quoted
 # name appears once in the array and every target links via the loop.

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 /// Every system library the exe and both test targets link (gdi/gdi+,
 /// user32, shell (drag-drop), common dialogs (Save As), IME, ole, dwm,
@@ -11,26 +12,42 @@ const sys_libs = [_][]const u8{
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    // Default to ReleaseFast: a plain `zig build` should produce the fast
+    // Default to fast (formerly ReleaseFast): `zig build` produces the fast
     // binary users run (Debug is 5-10x slower and visibly janks animations;
-    // focus ships optimized). Override with -Doptimize=Debug for debugging.
+    // focus ships optimized). Override with -Doptimize=debug for debugging.
     //
     // ADVERSARIAL-REVIEW L6 decision: the review suggested defaulting to
     // ReleaseSafe so latent overflow/OOB bugs panic loudly. Deliberate
     // deviation: those bugs (H1-H5, N1...) are FIXED with regression tests
     // now, and the ReleaseFast default underpins the editor's smooth
     // scrolling at 200% DPI (an explicit requirement of this project).
-    // Run `zig build -Doptimize=ReleaseSafe` when auditing new code.
+    // Run `zig build -Doptimize=safe` when auditing new code.
     // (standardOptimizeOption's preferred_optimize_mode only applies to a
     // bare `--release`, so use a direct option with a ReleaseFast default.)
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size") orelse .ReleaseFast;
+    const optimize = b.option(std.lang.Optimize, "optimize", "Prioritize performance, safety, or binary size") orelse .fast;
     // TEST targets get their OWN mode, defaulting to ReleaseSafe (adversarial
     // review r2, P1-1b): tests used to inherit `optimize`, so the default
     // ReleaseFast run had runtime safety (and the debug allocator's leak
     // detection) compiled out - "69/69 green" proved nothing about OOB/overflow.
     // Safe-by-default tests keep the audit mode on every plain `zig build test`
-    // without slowing the shipped binary. Override with -Dtest-optimize=Debug.
-    const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimize mode for the TEST targets (default ReleaseSafe)") orelse .ReleaseSafe;
+    // without slowing the shipped binary. Override with -Dtest-optimize=debug.
+    const test_optimize = b.option(std.lang.Optimize, "test-optimize", "Optimize mode for the TEST targets (default safe)") orelse .safe;
+
+    // Zig 0.17 removed @cImport. Each target graph uses one translated
+    // Win32 module, preserving C type identity across every source file.
+    const translate_c = b.dependency("translate_c", .{});
+    const bindings = Translator.init(translate_c, .{
+        .c_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = optimize,
+        .default_init = true, // Preserve @cImport's zero-default C struct fields.
+    });
+    const test_bindings = Translator.init(translate_c, .{
+        .c_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = test_optimize,
+        .default_init = true,
+    });
 
     const exe = b.addExecutable(.{
         .name = "focusZ",
@@ -40,6 +57,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    exe.root_module.addImport("win32", bindings.mod);
 
     // Windows subsystem: WINDOWS hides the console window, matching the Jai
     // build (first.jai links /SUBSYSTEM:windows for release). CLI modes that
@@ -66,7 +84,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the editor");
     run_step.dependOn(&run_cmd.step);
 
@@ -78,6 +96,7 @@ pub fn build(b: *std.Build) void {
             .optimize = test_optimize,
         }),
     });
+    tests.root_module.addImport("win32", test_bindings.mod);
     // The test build now covers file_io/build (Win32 bindings), so it needs
     // libc + the same system libraries as the executable.
     tests.root_module.link_libc = true;
@@ -96,6 +115,7 @@ pub fn build(b: *std.Build) void {
             .optimize = test_optimize,
         }),
     });
+    render_tests.root_module.addImport("win32", test_bindings.mod);
     // comdlg32 is here for the same reason it is on the exe: the render tests now
     // reach src/actions.zig (input dispatch guard), which references the Save As
     // dialog through the platform layer.

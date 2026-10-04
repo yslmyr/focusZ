@@ -74,7 +74,7 @@ pub fn createWindow(o: CreateOptions) !Window {
     // Debug-only dodge: LoadImageW's shared icon handles are not always 8-aligned,
     // and Zig's safe-mode pointer casts assert alignment (the value is a real
     // HICON at C level, so ReleaseFast is fine without).
-    const dbg = builtin.mode == .Debug;
+    const dbg = builtin.optimize == .debug;
     const icon_big = w.LoadImageW(hinstance, @ptrFromInt(o.icon_resource), w.IMAGE_ICON, 0, 0, w.LR_DEFAULTSIZE);
     const sm_w = w.GetSystemMetrics(w.SM_CXSMICON);
     const sm_h = w.GetSystemMetrics(w.SM_CYSMICON);
@@ -271,12 +271,12 @@ pub fn post(win: Window, code: u32, wparam: usize, lparam: isize) void {
 
 pub fn setTimer(win: Window, id: TimerId, ms: u32) void {
     if (win.handle == null) return;
-    _ = w.SetTimer(win.handle, @intFromEnum(id), ms, null);
+    _ = w.SetTimer(win.handle, @backingInt(id), ms, null);
 }
 
 pub fn killTimer(win: Window, id: TimerId) void {
     if (win.handle == null) return;
-    _ = w.KillTimer(win.handle, @intFromEnum(id));
+    _ = w.KillTimer(win.handle, @backingInt(id));
 }
 
 pub fn invalidate(win: Window) void {

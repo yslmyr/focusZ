@@ -13,7 +13,7 @@ const wchar = @import("wchar.zig");
 pub const gdip = @import("c.zig").w;
 const Theme = @import("theme.zig").Theme;
 const highlight = @import("token.zig");
-const token_kind_count = @typeInfo(highlight.TokenKind).@"enum".fields.len;
+const token_kind_count = @typeInfo(highlight.TokenKind).@"enum".field_names.len;
 
 // Font metrics (focus defaults: Fira Code, 14pt, line height scale 120%).
 // The embedded Fira Code TTF and the 120% line-height scale live in
@@ -809,7 +809,7 @@ pub const Renderer = struct {
 
         // One brush per token kind (focus Token_Type -> code_* theme colors).
         for (&self.token_brushes, 0..) |*b, i| {
-            self.makeBrush(tokenColor(theme, @enumFromInt(i)), b);
+            self.makeBrush(tokenColor(theme, @fromBackingInt(@intCast(i))), b);
         }
     }
 
@@ -855,7 +855,7 @@ pub const Renderer = struct {
 
     /// Brush for a token kind (used by the highlighter).
     pub fn tokenBrush(self: *Renderer, kind: highlight.TokenKind) ?Brush {
-        return self.token_brushes[@intFromEnum(kind)];
+        return self.token_brushes[@backingInt(kind)];
     }
 
     /// Antialiasing mode for *geometric* primitives. GDI+ needs its per-draw

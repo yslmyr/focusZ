@@ -1,5 +1,60 @@
 # focusZ (Zig + GDI+)
 
+## Zig 0.17.0 工具链
+
+当前构建要求 **Zig 0.17.0**，Windows 原生平台及 GDI+/D2D 双后端保持不变。
+迁移依据：[0.17.0 发布说明](https://ziglang.org/download/0.17.0/release-notes.html)。
+下方历史记录中的 0.16 构建命令与 API 说明不代表当前工具链。
+
+- `@cImport` 已移除：原预处理定义与头文件移入 `src/c.h`，`build.zig`
+  使用官方 `translate-c` 包生成 `win32` 模块；`src/c.zig` 保留统一导入门面。
+  显式启用 `default_init`，保持原 C 结构体字段的零初始化行为。程序和测试
+  分别使用自身优化级别的绑定，所有源码共享同一组 C 类型。
+- `build.zig.zon` 固定兼容 0.17 的 `translate-c` 提交与内容哈希，避免跟随
+  已升级到 0.18 开发版的上游 main。首次构建需要获取它及其 Aro 依赖；
+  `zig-pkg/` 是 0.17 的本地依赖缓存，不纳入版本控制。
+- 构建 API 改用 `std.lang.Optimize` 与小写 `debug/safe/fast/small`；
+  `zig build run -- ...` 改由 `addPassthruArgs` 转发参数。
+- 枚举反射改用 `field_names`；堆分配格式化改用 `Allocator.print`；
+  枚举整数转换改用 `@backingInt` / `@fromBackingInt`，主分配器改用
+  `SafeAllocator`；已移除的数组重复语法由 `@splat` / 编译期测试文本构造替代。
+- `@bitCast` 已审计：项目现有调用均为标量整数/浮点转换，不涉及此次改变
+  语义的数组、向量或被禁止的 extern struct/union 转换。
+- Windows 图标资源编译 API 在 0.17 仅被弃用、尚未移除，本轮保留；未来
+  升级 0.18 时再迁移外部资源编译包。
+
+```sh
+zig version                         # 应为 0.17.0；多版本共存时用该版本完整路径
+zig build                           # fast，产物 zig-out/bin/focusZ.exe
+zig build -Doptimize=debug           # 调试构建
+zig build -Doptimize=safe            # 安全检查构建
+zig build test test-render           # 测试默认 safe，与主程序优化级别独立
+zig build run -- --bench             # 验证运行参数转发并执行性能基准
+zig fmt --check build.zig build.zig.zon src
+```
+
+若冷启动获取依赖时报 `HttpConnectionClosing` 或旧全局包缓存解包后哈希不匹配，
+可使用 Windows 备用引导流程（需要系统 `curl.exe` 和 `tar.exe`）：
+
+```powershell
+# $zig 可设为 Zig 0.17.0 的 zig.exe 完整路径；不需要修改系统 PATH。
+$zig = 'zig'
+.\tools\bootstrap-zig-deps.ps1 -Zig $zig
+& $zig build
+```
+
+脚本从两级 `build.zig.zon` 读取锁定提交和哈希，下载官方提交归档，
+校验归档及解包目录的 Zig 内容哈希，再填充 `zig-pkg/`。它不会覆盖已有的
+无效包缓存；遇到此情况会给出路径，供人工移走后重试。该流程仍需网络，
+不代表项目已供应商化或支持无依赖缓存的离线构建。
+
+本次迁移验证：fast/debug 构建通过，单元测试 **120/120**，渲染测试
+**143/143**，`run -- --bench` 通过，`check_layers` PASS，`check_claims`
+**45/45**。备用脚本已在空依赖目录完成下载、双重哈希校验及构建验证。
+当前 Windows 工作区文件为 CRLF，直接 `zig fmt --check` 会将行尾差异报为
+需要格式化；只读归一化为 LF 后，63 个 Zig/ZON 文件的格式内容检查全部通过，
+本轮未做全库行尾重写。
+
 ## Linux 移植第 1 步：strip 缓存像素化（2026-09-27）
 
 Linux 移植评估（见对话归档）的第 1 步：**strip 缓存的规范表示从原生
@@ -2171,8 +2226,9 @@ D2D 批量字形渲染预期整帧 <3ms；flip-model swapchain + waitable object
 ## 构建
 
 ```
-zig build          # Debug 构建 -> zig-out/bin/focusZ.exe
+zig build          # Zig 0.17.0，默认 fast -> zig-out/bin/focusZ.exe
 zig build run      # 构建并运行
+zig build test test-render # 默认 safe 的逻辑/渲染测试
 ```
 
 ## Zig 0.16.0 踩坑记录（迁移笔记）

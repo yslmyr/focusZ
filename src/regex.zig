@@ -473,8 +473,8 @@ test "negated class" {
 test "H6: catastrophic pattern terminates and reports exhaustion" {
     var re = try compile(std.testing.allocator, "(a*)*x", false);
     defer re.deinit();
-    const big = "a" ** 4000;
-    const m = re.find(big, 0); // must return (fast), not crash or freeze
+    const big: [4000]u8 = @splat('a');
+    const m = re.find(&big, 0); // must return (fast), not crash or freeze
     try std.testing.expect(m == null);
     try std.testing.expect(re.last_exhausted);
 }

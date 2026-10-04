@@ -96,13 +96,13 @@ pub const KeyCode = enum(u16) {
 
     /// ASCII letter/digit/punctuation -> its own code point (focus semantics).
     pub fn fromAscii(ch: u8) KeyCode {
-        if (ch >= 0x20 and ch < 0x7F) return @enumFromInt(@as(u16, ch));
+        if (ch >= 0x20 and ch < 0x7F) return @fromBackingInt(@as(u16, ch));
         return .unknown;
     }
 
     /// Printable single-character name (the focus-config key maps use these).
     pub fn ascii(self: KeyCode) ?u8 {
-        const v = @intFromEnum(self);
+        const v = @backingInt(self);
         if (v >= 0x20 and v < 0x7F) return @intCast(v);
         return null;
     }
@@ -115,7 +115,7 @@ pub const KeyCode = enum(u16) {
     /// WM_CHAR: with the batched pump a spurious 1 would swallow the next
     /// real character typed in the same frame.
     pub fn isPrintable(self: KeyCode) bool {
-        const v = @intFromEnum(self);
+        const v = @backingInt(self);
         return v >= 0x20 and v < 0x7F;
     }
 };
@@ -165,14 +165,14 @@ pub const Event = struct {
 
 test "ascii round trip and named block are disjoint" {
     const try_ = std.testing;
-    try try_.expectEqual(KeyCode.fromAscii('A'), @as(KeyCode, @enumFromInt(0x41)));
+    try try_.expectEqual(KeyCode.fromAscii('A'), @as(KeyCode, @fromBackingInt(@intCast(0x41))));
     try try_.expectEqual(KeyCode.fromAscii('z').ascii().?, 'z');
     try try_.expectEqual(KeyCode.fromAscii(0x0D), .unknown); // control chars are not printable keys
-    try try_.expectEqual(@intFromEnum(KeyCode.arrow_up), 0x100);
-    try try_.expectEqual(@intFromEnum(KeyCode.f1), 0x200);
-    try try_.expectEqual(@intFromEnum(KeyCode.numpad_0), 0x300);
-    try try_.expectEqual(@intFromEnum(KeyCode.mouse_left), 0x400);
-    try try_.expectEqual(@intFromEnum(KeyCode.oem_1), 0x500);
+    try try_.expectEqual(@backingInt(KeyCode.arrow_up), 0x100);
+    try try_.expectEqual(@backingInt(KeyCode.f1), 0x200);
+    try try_.expectEqual(@backingInt(KeyCode.numpad_0), 0x300);
+    try try_.expectEqual(@backingInt(KeyCode.mouse_left), 0x400);
+    try try_.expectEqual(@backingInt(KeyCode.oem_1), 0x500);
     // OEM keys are their own code points, NOT the ASCII char they produce
     try try_.expect(KeyCode.oem_4 != KeyCode.fromAscii('['));
 }

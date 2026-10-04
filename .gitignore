@@ -1,5 +1,6 @@
 # Zig — official template (github/gitignore)
 .zig-cache/
+zig-pkg/
 zig-out/
 *.o
 

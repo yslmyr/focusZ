@@ -6,7 +6,7 @@
 //! input/, widgets/, paint.zig, render.zig or app.zig.
 const builtin = @import("builtin");
 
-pub const impl = switch (builtin.os.tag) {
+pub const impl = switch (builtin.target.os.tag) {
     .windows => @import("windows.zig"),
     else => @compileError("focusZ implements the Windows platform layer only (add platform/<os>.zig and a switch arm)"),
 };
