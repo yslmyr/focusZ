@@ -220,6 +220,15 @@ pub fn afterEdit(a: *App, hwnd: w.HWND) void {
         @import("history.zig").shiftForEdit(a, n);
     }
     flushSiblingEditors(a); // report #2: siblings reconcile BEFORE any scroll/clamp work
+    // LSP didChange (debounced in the manager): a real text edit on a
+    // TypeScript-family buffer arms the pending sync.
+    if (a.workspace.buffer.edit_serial != a.painter.last_edit_serial) {
+        if (a.workspace.slots.items.len > a.workspace.active) {
+            if (a.workspace.slots.items[a.workspace.active].path) |lp| {
+                @import("lsp/manager.zig").onChange(a, lp, a.workspace.buffer);
+            }
+        }
+    }
     // Strips are content-keyed; only real text edits make them stale.
     // Cursor-only keys (arrows/Home/End/selection) must keep the cache warm
     // or every scroll frame re-rasterizes ~40 rows against a strip budget
@@ -441,6 +450,10 @@ pub fn openFile(a: *App, path: []const u8) !void {
     const idx = try appendSlot(a, bp, ep, path_owned, .{ .had_crlf = sync_had_crlf, .mtime = platform.fileMtime(@ptrCast(&wbuf)) });
     a.workspace.slots.items[idx].encoding = sync_encoding;
 
+    // LSP didOpen (server already running); the lazy start in
+    // manager.tick covers the first-ever TS file with its initial sync.
+    @import("lsp/manager.zig").onOpen(a, path_owned, bp);
+
     activateBuffer(a, a.workspace.slots.items.len - 1);
 }
 
@@ -485,6 +498,10 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // code freed here and rememberClosedEditor never ran, leaving the
     // reopen command permanently empty (architecture review 2026-09-23 #8).
     rememberClosedEditor(a, a.workspace.slots.items[a.workspace.active].path);
+    // LSP didClose + drop diagnostics for the closed file.
+    if (a.workspace.slots.items[a.workspace.active].path) |closed_path| {
+        @import("lsp/manager.zig").onClose(a, closed_path);
+    }
     const closed_slot = a.workspace.active;
     removeSlot(a, a.workspace.active);
     // History entries ride the same slot renumbering as panes: entries FOR

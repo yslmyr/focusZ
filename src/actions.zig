@@ -710,6 +710,24 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             editor_manager.newUntitledBuffer(a) catch {};
         },
         .cursor_go_back => @import("history.zig").goBack(a, hwnd),
+        .lsp_hover => {
+            const lsp = @import("lsp/manager.zig");
+            const c0 = a.lsp orelse return;
+            const slot_path = a.workspace.slots.items[a.workspace.active].path orelse return;
+            if (!lsp.isTsPath(slot_path)) return;
+            // cursor byte offset -> (line, UTF-16 column) for the LSP position
+            const protocol = @import("lsp/protocol.zig");
+            const buf = a.workspace.buffer;
+            const lc = buf.byteToLineCol(a.workspace.editor.cursor);
+            var lb: [8192]u8 = undefined;
+            var lb_heap: ?[]u8 = null;
+            defer if (lb_heap) |h| buf.allocator.free(h);
+            const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
+            const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
+            const serial = @import("lsp/client.zig").nextHoverSerial();
+            a.lsp_hover_serial = serial;
+            c0.hover(serial, slot_path, @intCast(lc.line), col16) catch {};
+        },
         .cursor_go_forward => @import("history.zig").goForward(a, hwnd),
         .go_to_previous_buffer => editor_manager.activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
         .go_to_next_buffer => editor_manager.activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len),

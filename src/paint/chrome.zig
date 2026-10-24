@@ -104,15 +104,23 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
         a,
     ), text_y, a.renderer.line_no_brush);
 
-    // right: file name + dirty + total lines (file_paths can be empty in
-    // headless test setups; the app itself keeps it parallel to buffers)
+    // right: file name + dirty + LSP problems + total lines (file_paths can
+    // be empty in headless test setups; the app itself keeps it parallel to
+    // buffers)
     const path_opt: ?[]u8 = if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].path else null;
     const name = if (path_opt) |fp| std.fs.path.basename(fp) else "untitled";
-    const right = std.fmt.bufPrint(buf[64..], "{s}{s}{s}{s}  {d} lines", .{
+    const lsp_errs = @import("../lsp/manager.zig").errorCount(a);
+    var errbuf: [32]u8 = undefined;
+    const err_note = if (lsp_errs > 0)
+        std.fmt.bufPrint(&errbuf, " [{d} problems]", .{lsp_errs}) catch ""
+    else
+        "";
+    const right = std.fmt.bufPrint(buf[64..], "{s}{s}{s}{s}{s}  {d} lines", .{
         name,
         if (a.workspace.editor.dirty) " *" else "",
         if (a.workspace.disk_modified) " [modified on disk]" else "",
         if (a.search.truncated) " [regex budget exceeded: results incomplete]" else "",
+        err_note,
         a.workspace.buffer.lineCount(),
     }) catch "";
     const rw = a.renderer.measureText(right);

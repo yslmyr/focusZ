@@ -89,6 +89,22 @@ fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
     _ = a.renderer.drawText(ctx.text, gutterWidth(a) - padLeft(a) - num_w - 6.0, 0, a.renderer.line_no_brush);
 }
 
+/// LSP diagnostic mark on the gutter's left edge (severity color bar) —
+/// drawn OUTSIDE the cached number strip (content-keyed; diagnostics
+/// change without the number changing). Called by both row loops.
+fn drawLspGutterMark(a: *App, line: usize, y: f32, lh: f32) void {
+    if (a.workspace.slots.items.len <= a.workspace.active) return;
+    const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    const diag = @import("../lsp/manager.zig").diagsFor(a, path) orelse return;
+    var worst: u8 = 5;
+    for (diag.diags[0..diag.count]) |d| {
+        if (d.line == line and d.severity < worst) worst = d.severity;
+    }
+    if (worst > 4) return;
+    const brush = if (worst == 1) a.renderer.cursor_brush else a.renderer.selection_brush;
+    a.renderer.fillRect(a.layout.draw_x0 + 1.0, y + 2.0, 3.0, lh - 4.0, brush);
+}
+
 const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
 
 fn renderSegTokensIntoStrip(a: *App, ctx: SegTokensCtx) void {
@@ -315,6 +331,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
 
             // line number on the first segment only (cached strip)
             if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
+            if (seg == 0) drawLspGutterMark(a, line, y, lh);
 
             // tokens clipped to the segment (cached strip keyed by content +
             // segment index + wrap width, so resizing re-wraps to new keys)
@@ -413,6 +430,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             // scroll_x > 0 no content bleeds over the numbers (user report:
             // 编辑器文字和行号栏重叠显示).
             if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
+            drawLspGutterMark(a, line, y, lh);
 
             // Everything below belongs to the TEXT area: clip it to the span
             // right of the gutter for this row.

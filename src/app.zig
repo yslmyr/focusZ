@@ -26,6 +26,7 @@ pub const build_stamp = "d2-scc-dag";
 
 /// Posted by the async file loader when its content is ready.
 pub const WM_APP_LOAD_DONE = platform.wm_app_load_done;
+pub const lsp_notify_code = platform.lsp_notify_code;
 
 /// One layout slot: which editor it shows. The scroll lives on that slot's
 /// Editor (EditorViewport) — focus keeps the viewport on the editor, so pane
@@ -477,6 +478,19 @@ pub const App = struct {
     /// Directory watchers for the open files' folders (report step #6):
     /// bounded small — distinct dirs of open files usually 1-3.
     dir_watchers: std.ArrayList(*platform.DirWatcher) = .empty,
+    /// LSP (lsp/manager.zig): one TypeScript server, lazy-started.
+    lsp: ?*@import("lsp/client.zig").Client = null,
+    /// Debounced didChange payload (the newest text of the last edited TS file).
+    lsp_pending_buf: std.ArrayList(u8) = .empty,
+    lsp_pending_path: [1024]u8 = @splat(0),
+    lsp_pending_path_len: usize = 0,
+    lsp_pending_at: u64 = 0,
+    /// Latest diagnostics per file (drained from the client by manager.tick).
+    lsp_diag_paths: [4][521]u8 = @splat(@splat(0)),
+    lsp_diag_diags: [4]@import("lsp/client.zig").DocDiags = undefined,
+    lsp_diag_count: usize = 0,
+    /// Hover request serial in flight (stale answers dropped at drain).
+    lsp_hover_serial: u64 = 0,
     palette: palette_mod.Palette = .{},
     notify: notify_mod.Notify = .{},
 

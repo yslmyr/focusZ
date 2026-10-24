@@ -348,6 +348,195 @@ pub fn nowTicks() u64 {
     return w.GetTickCount64();
 }
 
+// ---- thin wrappers for the LSP client (layer hard-A: no raw w.<fn> calls
+// outside platform/**) ----
+pub fn acquireSrwLockExclusive(lock: *w.SRWLOCK) void {
+    w.AcquireSRWLockExclusive(lock);
+}
+pub fn releaseSrwLockExclusive(lock: *w.SRWLOCK) void {
+    w.ReleaseSRWLockExclusive(lock);
+}
+pub fn currentProcessId() u32 {
+    return w.GetCurrentProcessId();
+}
+pub fn fileAttributes(path: [*:0]const u16) u32 {
+    return w.GetFileAttributesW(path);
+}
+pub const invalid_handle: w.HANDLE = w.INVALID_HANDLE_VALUE;
+pub fn createDirectory(path: [*:0]const u16) w.BOOL {
+    return w.CreateDirectoryW(path, null);
+}
+pub fn removeDirectory(path: [*:0]const u16) w.BOOL {
+    return w.RemoveDirectoryW(path);
+}
+
+// ---- stdio child process (LSP client transport) ----
+// A child with BIDIRECTIONAL pipes: stdin we write, stdout we read
+// (both ends stay OURS — build_system's spawn closes them for EOF, the LSP
+// transport needs them open for the session's lifetime). stderr goes to
+// NUL: mixing it into stdout would corrupt the JSON-RPC stream, and a
+// live reader just for server logs is not worth a second thread (TS
+// server stderr is chatty logging; set FOCUSZ_TRACE=time when needed).
+
+pub const StdioProcess = struct {
+    hproc: w.HANDLE = null,
+    hjob: w.HANDLE = null,
+    stdin_write: w.HANDLE = null,
+    stdout_read: w.HANDLE = null,
+};
+
+/// Blocking read on the child's stdout. Returns bytes read (0 = EOF or
+/// error: the process died / pipe broken — the reader thread exits).
+pub fn readPipeBlocking(h: w.HANDLE, buf: []u8) usize {
+    var got: w.DWORD = 0;
+    if (w.ReadFile(h, buf.ptr, @intCast(buf.len), &got, null) == 0) return 0;
+    return got;
+}
+
+/// Write bytes to the child's stdin. False = the child is gone.
+pub fn writePipe(h: w.HANDLE, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        var written: w.DWORD = 0;
+        const chunk = @min(bytes.len - off, 1 << 16);
+        if (w.WriteFile(h, bytes.ptr + off, @intCast(chunk), &written, null) == 0 or written == 0) return false;
+        off += written;
+    }
+    return true;
+}
+
+/// True when the process exited within `ms`.
+pub fn waitProcess(p: *const StdioProcess, ms: u32) bool {
+    if (p.hproc == null) return true;
+    return w.WaitForSingleObject(p.hproc, ms) == 0; // WAIT_OBJECT_0
+}
+
+pub fn terminateProcess(p: *const StdioProcess) void {
+    if (p.hproc != null) _ = w.TerminateProcess(p.hproc, 1);
+}
+
+pub fn processExitCode(p: *const StdioProcess) ?u32 {
+    if (p.hproc == null) return null;
+    var code: w.DWORD = 0;
+    if (w.GetExitCodeProcess(p.hproc, &code) == 0) return null;
+    return code;
+}
+
+/// Spawn `command` (an already-quoted command line) with stdio pipes.
+/// The child-side handles are closed here (EOF semantics); our ends live
+/// in the returned struct. Null when pipes/process could not be created.
+pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioProcess {
+    const wchar_mod = @import("../wchar.zig");
+    var cl_buf: [4096:0]u16 = undefined;
+    if ((wchar_mod.toUtf16Z(cl_buf[0..], command) catch null) == null) return null;
+    var dir_buf: [1024:0]u16 = undefined;
+    var dir_ptr: ?[*:0]const u16 = null;
+    if (working_dir.len > 0) {
+        if ((wchar_mod.toUtf16Z(dir_buf[0..], working_dir) catch null) != null) {
+            dir_ptr = @ptrCast(&dir_buf);
+        }
+    }
+
+    // Named-pipe pairs (same trick as build_system): our stdout end must
+    // be a plain blocking read; FILE_FLAG_OVERLAPPED is not needed here.
+    var sa = w.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(w.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = 1,
+    };
+
+    const mk = struct {
+        fn pair(name_suffix: u32, inbound: bool, sec: *w.SECURITY_ATTRIBUTES) ?PipeEnds {
+            const serial = pipe_serial2.fetchAdd(1, .monotonic);
+            var name8: [96]u8 = undefined;
+            const name = std.fmt.bufPrint(&name8, "\\\\.\\pipe\\focusZ_lsp_{d}_{d}_{d}", .{ w.GetCurrentProcessId(), name_suffix, serial }) catch return null;
+            var name_buf: [96:0]u16 = undefined;
+            if ((wchar_mod.toUtf16Z(name_buf[0..], name) catch null) == null) return null;
+            const open_mode: u32 = if (inbound) w.PIPE_ACCESS_INBOUND else w.PIPE_ACCESS_OUTBOUND;
+            const server = w.CreateNamedPipeW(
+                @ptrCast(name_buf[0..].ptr),
+                open_mode,
+                w.PIPE_TYPE_BYTE | w.PIPE_READMODE_BYTE | w.PIPE_WAIT,
+                1,
+                64 * 1024,
+                64 * 1024,
+                0,
+                sec,
+            );
+            if (server == w.INVALID_HANDLE_VALUE or server == null) return null;
+            const client_access: u32 = if (inbound) w.GENERIC_WRITE else w.GENERIC_READ;
+            const client = createFileW(@ptrCast(name_buf[0..].ptr), client_access, 0, sec, w.OPEN_EXISTING, 0, null);
+            if (client == w.INVALID_HANDLE_VALUE or client == null) {
+                _ = w.CloseHandle(server);
+                return null;
+            }
+            return .{ .ours = server, .child = client };
+        }
+    };
+
+    const out = mk.pair(1, true, &sa) orelse return null; // child stdout -> us
+    errdefer {
+        _ = w.CloseHandle(out.ours);
+        _ = w.CloseHandle(out.child);
+    }
+    const inp = mk.pair(2, false, &sa) orelse return null; // us -> child stdin
+    errdefer {
+        _ = w.CloseHandle(inp.ours);
+        _ = w.CloseHandle(inp.child);
+    }
+    // NUL for stderr (dropped; see the header note).
+    const nul = createFileW(std.unicode.utf8ToUtf16LeStringLiteral("NUL"), w.GENERIC_WRITE, 0, &sa, w.OPEN_EXISTING, 0, null);
+    const have_nul = nul != w.INVALID_HANDLE_VALUE and nul != null;
+    errdefer {
+        if (have_nul) _ = w.CloseHandle(nul);
+    }
+
+    var si = w.STARTUPINFOW{
+        .cb = @sizeOf(w.STARTUPINFOW),
+        .dwFlags = w.STARTF_USESTDHANDLES,
+        .hStdInput = inp.child,
+        .hStdOutput = out.child,
+        .hStdError = if (nul != w.INVALID_HANDLE_VALUE and nul != null) nul else out.child,
+    };
+    var pi = w.PROCESS_INFORMATION{ .hProcess = null, .hThread = null, .dwProcessId = 0, .dwThreadId = 0 };
+
+    // Kill the tree if the editor dies (same job-object guard as builds).
+    const job = w.CreateJobObjectW(null, null);
+    if (job == w.INVALID_HANDLE_VALUE or job == null) return null;
+    var ji = std.mem.zeroes(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    ji.BasicLimitInformation.LimitFlags = w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (w.SetInformationJobObject(job, w.JobObjectExtendedLimitInformation, &ji, @sizeOf(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
+        _ = w.CloseHandle(job);
+        return null;
+    }
+
+    if (w.CreateProcessW(null, @ptrCast(&cl_buf), null, null, 1, w.CREATE_NO_WINDOW, null, dir_ptr, &si, &pi) == 0) {
+        _ = w.CloseHandle(job);
+        return null;
+    }
+    if (w.AssignProcessToJobObject(job, pi.hProcess) == 0) {
+        // Same race note as build_system: reap the exit code either way.
+    }
+
+    // Child-side ends are the child's now; close ours so EOF works.
+    _ = w.CloseHandle(inp.child);
+    _ = w.CloseHandle(out.child);
+    if (nul != w.INVALID_HANDLE_VALUE and nul != null) _ = w.CloseHandle(nul);
+    _ = w.CloseHandle(pi.hThread);
+    return .{ .hproc = pi.hProcess, .hjob = job, .stdin_write = inp.ours, .stdout_read = out.ours };
+}
+
+pub fn closeStdioProcess(p: *StdioProcess) void {
+    if (p.stdin_write != null) _ = w.CloseHandle(p.stdin_write);
+    if (p.stdout_read != null) _ = w.CloseHandle(p.stdout_read);
+    if (p.hproc != null) _ = w.CloseHandle(p.hproc);
+    if (p.hjob != null) _ = w.CloseHandle(p.hjob);
+    p.* = .{};
+}
+
+const PipeEnds = struct { ours: w.HANDLE, child: w.HANDLE };
+var pipe_serial2 = std.atomic.Value(u32).init(0);
+
 // ---- directory watcher (report step #6, focus file_watcher.jai) ----
 // One background thread per watched DIRECTORY, ReadDirectoryChangesW in
 // blocking mode; each accepted event posts WM_APP+4 to the main window,
@@ -361,6 +550,7 @@ pub fn nowTicks() u64 {
 const w_global_alloc = std.heap.page_allocator;
 
 pub const watch_notify_code: u32 = w.WM_APP + 4; // 1=async load, 2/3=build, 0x51=test keys
+pub const lsp_notify_code: u32 = w.WM_APP + 7; // LSP diagnostics/hover arrived
 
 /// Opaque watcher state; the app layer owns one per distinct directory.
 pub const DirWatcher = struct {

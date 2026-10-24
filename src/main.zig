@@ -235,6 +235,8 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // (report step #6).
             for (a.dir_watchers.items) |dw| platform.stopDirWatcher(dw);
             a.dir_watchers.deinit(a.allocator);
+            // LSP server: stop + free before teardown.
+            @import("lsp/manager.zig").shutdown(a);
             editor_manager.saveSession(
                 a,
             );
@@ -263,6 +265,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             editor_manager.checkAllDiskModifications(a);
             return 0;
         },
+        platform.lsp_notify_code => {
+            // LSP diagnostics/hover arrived: drain into paintable state.
+            @import("lsp/manager.zig").onNotify(a);
+            return 0;
+        },
         app_mod.WM_APP_LOAD_DONE => {
             editor_manager.finishAsyncLoad(a, hwnd);
             return 0;
@@ -280,6 +287,9 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                 editor_manager.checkDiskModification(
                     a,
                 );
+                // LSP housekeeping: lazy start, didChange debounce flush,
+                // diagnostics drain (the WM notify is the fast path).
+                @import("lsp/manager.zig").tick(a);
                 // Crash safety net (report step #8, focus
                 // maybe_save_editor_state_into_session): the session is
                 // re-saved periodically while ANY buffer is dirty, not
