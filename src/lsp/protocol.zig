@@ -65,15 +65,39 @@ pub const FrameSplitter = struct {
         }
         const body_start = term + 4;
         const cl = content_len orelse {
-            // Complete header block without a length: unrecoverable
-            // desync — drop the block (defensive; servers send lengths).
-            self.cursor = base + body_start;
-            return null;
+            // Complete header block without a length: unrecoverable desync.
+            return self.desync();
         };
+        // Sanity cap (review): a corrupt/hostile Content-Length near
+        // usize max would overflow body_start + cl and slice out of
+        // bounds. 64MB is ~1000x the largest real LSP message we expect.
+        if (cl > 64 * 1024 * 1024) return self.desync();
         if (live.len < body_start + cl) return null; // body still streaming in
         const body = live[body_start .. body_start + cl];
         self.cursor = base + body_start + cl;
         return body;
+    }
+
+    /// Unrecoverable desync (no length / insane length): resynchronize by
+    /// dropping everything up to the NEXT plausible header start — either
+    /// "Content-Length:" occurring in the remainder, or the whole buffer
+    /// when none is left. Dropping only the header block (the old fix)
+    /// left its body bytes glued to the next header ("xContent-Length: 2"
+    /// parsed as one line, the good message lost); dropping the whole
+    /// buffer (the intermediate fix) ate a good message that shared the
+    /// same read. The search keeps everything from the next header on.
+    fn desync(self: *FrameSplitter) ?[]const u8 {
+        const data = self.buf.items;
+        const header_end = @min(self.cursor + 2, data.len); // past this bad header's ":" so a re-find cannot land on itself
+        if (std.mem.indexOfPos(u8, data, header_end, "Content-Length:")) |at| {
+            const rest = data[at..];
+            std.mem.copyForwards(u8, self.buf.allocatedSlice()[0..rest.len], rest);
+            self.buf.items.len = rest.len;
+        } else {
+            self.buf.clearRetainingCapacity();
+        }
+        self.cursor = 0;
+        return null;
     }
 };
 
@@ -194,6 +218,25 @@ test "frame splitter: header, split reads, multiple messages, extra headers" {
     const second = try sp.feed(t.allocator, "");
     try t.expectEqualStrings("[2]", second.?);
     try t.expectEqual(@as(?[]const u8, null), try sp.feed(t.allocator, ""));
+}
+
+test "frame splitter: hostile content-length is dropped, stream recovers" {
+    const t = std.testing;
+    var sp: FrameSplitter = .{};
+    defer sp.deinit(t.allocator);
+    // A corrupt huge length must not slice out of bounds; the block is
+    // dropped and the NEXT complete message still parses.
+    const bad = "Content-Length: 18446744073709551615\r\n\r\nx";
+    try t.expectEqual(@as(?[]const u8, null), try sp.feed(t.allocator, bad));
+    const m = try sp.feed(t.allocator, "Content-Length: 2\r\n\r\nok");
+    try t.expectEqualStrings("ok", m.?);
+    // A header block without any Content-Length: dropped, and the GOOD
+    // message that shared the same read resurfaces on the next drain
+    // (desync recovery never resurrects bytes within the same call).
+    const nolength = "X-Note: hi\r\n\r\nContent-Length: 2\r\n\r\nhi";
+    try t.expectEqual(@as(?[]const u8, null), try sp.feed(t.allocator, nolength));
+    const m2 = try sp.feed(t.allocator, "");
+    try t.expectEqualStrings("hi", m2.?);
 }
 
 test "uri codec round-trips windows paths with spaces and CJK" {

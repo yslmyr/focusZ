@@ -415,6 +415,15 @@ pub fn terminateProcess(p: *const StdioProcess) void {
     if (p.hproc != null) _ = w.TerminateProcess(p.hproc, 1);
 }
 
+/// STILL_ACTIVE check (writePipe guard: writing to a dead child's full
+/// pipe would block forever while holding the client's write lock).
+pub fn processAlive(p: *const StdioProcess) bool {
+    if (p.hproc == null) return false;
+    var code: w.DWORD = 0;
+    if (w.GetExitCodeProcess(p.hproc, &code) == 0) return false;
+    return code == 259; // STILL_ACTIVE
+}
+
 pub fn processExitCode(p: *const StdioProcess) ?u32 {
     if (p.hproc == null) return null;
     var code: w.DWORD = 0;

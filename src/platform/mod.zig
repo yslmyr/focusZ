@@ -66,6 +66,7 @@ pub const writePipe = impl.writePipe;
 pub const waitProcess = impl.waitProcess;
 pub const terminateProcess = impl.terminateProcess;
 pub const processExitCode = impl.processExitCode;
+pub const processAlive = impl.processAlive;
 pub const closeStdioProcess = impl.closeStdioProcess;
 pub const watch_notify_code = impl.watch_notify_code;
 pub const lsp_notify_code = impl.lsp_notify_code;

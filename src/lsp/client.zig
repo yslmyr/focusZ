@@ -194,7 +194,7 @@ pub const Client = struct {
         }
         try js.endObject();
         try js.endObject();
-        try self.send(out.written());
+        try self.send(out.written(), true); // force: the handshake must not be buffered
 
         self.reader = std.Thread.spawn(.{}, readerMain, .{self}) catch {
             platform.closeStdioProcess(&self.proc);
@@ -300,7 +300,7 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try js.endObject();
-        try self.send(out.written());
+        try self.send(out.written(), false);
     }
 
     pub fn documentChanged(self: *Client, path: []const u8, text: []const u8) !void {
@@ -337,7 +337,7 @@ pub const Client = struct {
         try js.endArray();
         try js.endObject();
         try js.endObject();
-        try self.send(out.written());
+        try self.send(out.written(), false);
     }
 
     pub fn documentClosed(self: *Client, path: []const u8) !void {
@@ -364,7 +364,7 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try js.endObject();
-        try self.send(out.written());
+        try self.send(out.written(), false);
     }
 
     /// Fire a hover request; the reader thread stores the result and bumps
@@ -401,7 +401,7 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try js.endObject();
-        try self.send(out.written());
+        try self.send(out.written(), false);
     }
 
     // ---- raw send ----
@@ -414,9 +414,11 @@ pub const Client = struct {
     }
 
     /// Send one JSON body. Frames into a buffer first (so the pipe write
-    /// is one shot), buffering while `starting` except for the handshake
-    /// itself.
-    fn send(self: *Client, body: []const u8) !void {
+    /// is one shot), buffering while `starting` EXCEPT for `force` sends
+    /// (the initialize handshake itself and the stop() ladder — review:
+    /// shutdown/exit used to be caught by the buffer when the server never
+    /// finished the handshake, silently degrading to a TerminateProcess).
+    fn send(self: *Client, body: []const u8, force: bool) !void {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(self.alloc);
         try frame(body, &buf, self.alloc);
@@ -424,17 +426,11 @@ pub const Client = struct {
         platform.acquireSrwLockExclusive(&self.write_lock);
         defer platform.releaseSrwLockExclusive(&self.write_lock);
 
-        if (self.state == .starting and !std.mem.eql(u8, body, "{}")) {
-            // Route the handshake itself immediately; everything else waits
-            // for initialized (the initialize REQUEST is identified by the
-            // reader thread flipping state only after its response).
-            const is_init = std.mem.indexOf(u8, body, "\"initialize\"") != null;
-            if (!is_init) {
-                self.pending_out.appendSlice(self.alloc, buf.items) catch {};
-                return;
-            }
+        if (!force and self.state == .starting) {
+            self.pending_out.appendSlice(self.alloc, buf.items) catch {};
+            return;
         }
-        if (self.proc.stdin_write != null) {
+        if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
             _ = platform.writePipe(self.proc.stdin_write, buf.items);
         }
     }
@@ -453,7 +449,8 @@ pub const Client = struct {
         js.objectField("params") catch return false;
         js.print("{s}", .{params_json}) catch return false;
         js.endObject() catch return false;
-        self.send(out.written()) catch return false;
+        // The stop ladder (shutdown) must bypass the starting-buffer.
+        self.send(out.written(), std.mem.eql(u8, method, "shutdown")) catch return false;
         return true;
     }
 
@@ -471,7 +468,8 @@ pub const Client = struct {
             js.print("{s}", .{params_json}) catch return false;
         }
         js.endObject() catch return false;
-        self.send(out.written()) catch return false;
+        // The stop ladder (exit) must bypass the starting-buffer.
+        self.send(out.written(), std.mem.eql(u8, method, "exit")) catch return false;
         return true;
     }
 
@@ -608,7 +606,7 @@ pub const Client = struct {
             js.write(@as(?u8, null)) catch return; // JSON null
         }
         js.endObject() catch return;
-        self.send(out.written()) catch {};
+        self.send(out.written(), false) catch {};
     }
 
     fn handleDiagnostics(self: *Client, params: ?std.json.Value) void {
