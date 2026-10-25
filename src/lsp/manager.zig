@@ -254,13 +254,27 @@ pub fn serverForPathPublic(a: *App, path: []const u8) ?*Server {
 /// diagnostics into paintable state (lazy start happens in onOpen, which
 /// knows the language; the tick only flushes/serves already-seen languages).
 pub fn tick(a: *App) void {
-    // Empty-completion retry (warmup): re-fire when due, if the user is
-    // still on the same word.
-    if (a.compl_retries > 0 and a.compl_request_serial == 0) {
-        if (viewport.qpcNow() >= a.compl_retry_at) {
-            a.compl_retries -= 1;
-            requestCompletion(a);
+    // Self-heal missed didOpen: argv-opened files (the first slot) bypass
+    // editor_manager.openFile entirely, and any open racing window/server
+    // creation silently drops the notification — either way the server
+    // never sees the document and completions/definitions return empty
+    // forever (live-chased root cause of "自动提示完全不起作用").
+    for (a.workspace.slots.items) |*slot| {
+        const p = slot.path orelse continue;
+        const def = definitionFor(a, p) orelse continue;
+        const s = serverForPath(a, p) orelse continue;
+        if (s.client.knowsDocument(p)) continue;
+        if (bufferText(a, slot.buffer)) |text| {
+            defer a.allocator.free(text);
+            s.client.documentOpened(p, def.language_id, text) catch {};
         }
+    }
+    // Empty-completion retry (warmup): `compl_retries` counts REMAINING
+    // retries; a fresh request re-arms it, an empty answer decrements it.
+    // The serial must be 0 for a retry to fire (it is cleared when the
+    // empty answer is consumed, below).
+    if (a.compl_retries > 0 and a.compl_request_serial == 0 and viewport.qpcNow() >= a.compl_retry_at) {
+        requestCompletion(a);
     }
     // Debounced didChange flush.
     if (a.lsp_pending_path_len > 0) {
@@ -285,42 +299,44 @@ pub fn tick(a: *App) void {
                 if (n > 0) a.notify.push(hbuf[0..n]);
             }
         }
-        // Completion harvest (serial match; stale dropped in client).
-        var arena: []u8 = &.{};
-        var items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
-        const n = s.client.takeCompletion(a.compl_request_serial, &arena, &items);
-        if (n > 0) {
-            @import("../render.zig").trace("DBG-LSP compl harvest n={d}", .{n});
-            // Adopt the new arena, build FILTERED label views against the
-            // current word prefix.
-            if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
-            a.compl_arena = arena;
-            const prefix = currentWordPrefix(a);
-            var count: usize = 0;
-            for (items[0..n]) |item| {
-                if (count >= a.compl_labels.len) break;
-                const label = arena[item.off..][0..item.len];
-                if (prefix.len > 0 and !matchesPrefix(label, prefix)) continue;
-                a.compl_labels[count] = label;
-                count += 1;
-            }
-            a.compl_count = count;
-            a.compl_sel = 0;
-            a.compl_open = count > 0;
-            a.compl_request_serial = 0;
-            a.compl_retries = 0;
-            app_mod.invalidate(a, a.window.hwnd);
-        } else if (arena.len > 0) {
-            // EMPTY answer (tsserver semantic warmup): schedule up to two
-            // retries ~1.5s apart while the popup trigger stays active —
-            // without this the first seconds after opening a file never
-            // show completions at all (user-visible "自动提示不起作用").
-            a.allocator.free(arena); // release the empty block
-            if (a.compl_retries < 2) {
-                a.compl_retries += 1;
-                a.compl_retry_at = viewport.qpcNow() + 1500 * viewport.qpcFreqCached(a) / 1000;
-            } else {
-                a.compl_request_serial = 0;
+        // Completion harvest: null = answer still in flight; 0 = the server
+        // answered EMPTY (tsserver semantic warmup) — a retryable state.
+        // No live request → skip entirely (serial 0 must not be probed).
+        if (a.compl_request_serial != 0) {
+            var arena: []u8 = &.{};
+            var items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
+            if (s.client.takeCompletion(a.compl_request_serial, &arena, &items)) |n| {
+                if (n > 0) {
+                    // Adopt the new arena, build FILTERED label views against the
+                    // current word prefix.
+                    if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
+                    a.compl_arena = arena;
+                    const prefix = currentWordPrefix(a);
+                    var count: usize = 0;
+                    for (items[0..n]) |item| {
+                        if (count >= a.compl_labels.len) break;
+                        const label = arena[item.off..][0..item.len];
+                        if (prefix.len > 0 and !matchesPrefix(label, prefix)) continue;
+                        a.compl_labels[count] = label;
+                        count += 1;
+                    }
+                    a.compl_count = count;
+                    a.compl_sel = 0;
+                    a.compl_open = count > 0;
+                    a.compl_request_serial = 0;
+                    a.compl_retries = 0;
+                    app_mod.invalidate(a, a.window.hwnd);
+                } else {
+                    // Empty answer: clear the serial so the retry gate above can
+                    // re-fire, and arm the next retry while budget remains.
+                    // Without this the first seconds after opening a file never
+                    // show completions at all (user-visible "自动提示不起作用").
+                    a.compl_request_serial = 0;
+                    if (a.compl_retries > 0) {
+                        a.compl_retries -= 1;
+                        a.compl_retry_at = viewport.qpcNow() + 1500 * viewport.qpcFreqCached(a) / 1000;
+                    }
+                }
             }
         }
         // Definition harvest: jump when the answer matches the in-flight serial.
@@ -483,7 +499,6 @@ fn matchesPrefix(label: []const u8, prefix: []const u8) bool {
 /// Auto/ctrl-space trigger: fire a completion request for the caret
 /// position (the popup opens when the response drains).
 pub fn requestCompletion(a: *App) void {
-    @import("../render.zig").trace("DBG-LSP compl request", .{});
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
@@ -494,6 +509,7 @@ pub fn requestCompletion(a: *App) void {
     const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
     const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
     a.compl_request_serial = client_mod.nextComplSerial();
+    a.compl_retries = 2; // fresh trigger: up to two empty-answer retries
     s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch {};
 }
 
@@ -518,6 +534,9 @@ pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
 
 /// Close the popup and release its label memory.
 pub fn closeCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
+    // Also cancel any pending empty-answer retry (Escape etc. must stop
+    // the popup from re-appearing on its own).
+    a.compl_retries = 0;
     if (!a.compl_open) return;
     a.compl_open = false;
     a.compl_count = 0;
@@ -540,7 +559,6 @@ pub fn moveCompletionSel(a: *App, delta: isize) void {
 
 /// Fire a definition request for the caret symbol (F12 / palette).
 pub fn requestDefinition(a: *App) void {
-    @import("../render.zig").trace("DBG-LSP def request", .{});
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
@@ -581,7 +599,6 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
 /// the caret) opens/refreshes the popup; anything else closes it. The
 /// server not running / non-LSP files are silent no-ops.
 pub fn onTextTyped(a: *App, cp: u16) void {
-    @import("../render.zig").trace("DBG-LSP typed cp=0x{X}", .{cp});
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     if (!isLspPath(a, path)) return;
     if (a.overlay.kind != .none) return; // modal owns the keys

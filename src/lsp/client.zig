@@ -105,6 +105,9 @@ pub const Client = struct {
     compl_count: usize = 0,
     compl_arena: []u8 = &.{},
     compl_serial: u64 = 0,
+    /// Documents didOpen'd on THIS server instance (see knowsDocument).
+    opened_paths: [8][521]u8 = @splat(@splat(0)),
+    opened_count: usize = 0,
 
     notify_hwnd: w.HWND = null,
     on_diags_msg: u32 = 0, // posted when diagnostics arrive
@@ -318,6 +321,42 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try self.send(out.written(), false);
+        self.markOpened(path);
+    }
+
+    /// Has this server seen didOpen for `path`? (case-insensitive — the
+    /// TS server echoes drive letters in arbitrary case, learned live.)
+    /// The static version slots can't answer this: didChange creates them
+    /// too. manager.tick self-heals missed didOpens against this list.
+    pub fn knowsDocument(self: *Client, path: []const u8) bool {
+        for (self.opened_paths[0..self.opened_count]) |*p| {
+            const plen = std.mem.indexOfScalar(u8, p, 0) orelse p.len;
+            if (std.ascii.eqlIgnoreCase(p[0..plen], path)) return true;
+        }
+        return false;
+    }
+
+    fn markOpened(self: *Client, path: []const u8) void {
+        if (self.knowsDocument(path)) return;
+        if (self.opened_count >= self.opened_paths.len) return; // 8 live docs — beyond v1
+        const dst = &self.opened_paths[self.opened_count];
+        const n = @min(path.len, dst.len - 1);
+        @memcpy(dst[0..n], path[0..n]);
+        dst[n] = 0;
+        self.opened_count += 1;
+    }
+
+    fn unmarkOpened(self: *Client, path: []const u8) void {
+        var i: usize = 0;
+        while (i < self.opened_count) : (i += 1) {
+            const p = &self.opened_paths[i];
+            const plen = std.mem.indexOfScalar(u8, p, 0) orelse p.len;
+            if (std.ascii.eqlIgnoreCase(p[0..plen], path)) {
+                self.opened_count -= 1;
+                p.* = self.opened_paths[self.opened_count];
+                return;
+            }
+        }
     }
 
     pub fn documentChanged(self: *Client, path: []const u8, text: []const u8) !void {
@@ -382,6 +421,7 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try self.send(out.written(), false);
+        self.unmarkOpened(path);
     }
 
     /// Fire a hover request; the reader thread stores the result and bumps
@@ -612,8 +652,6 @@ pub const Client = struct {
             return;
         }
         if (id >= 3000) {
-            @import("../render.zig").trace("DBG-LSP compl response id={d}", .{id});
-            @import("../render.zig").trace("DBG-LSP compl raw {d}: {s}", .{ body.len, body[0..@min(body.len, 220)] });
             // Completion answer: result.items[].label strings — copy up to
             // max_compl_items labels into the private arena block.
             var labels: [max_compl_items][]const u8 = undefined;
@@ -919,19 +957,28 @@ pub const Client = struct {
 
     /// Drain the completion answer for `serial` into caller-owned storage
     /// (labels copied into `arena`, which the caller frees on close/re-request).
-    /// Returns the label count (0 = none / stale).
-    pub fn takeCompletion(self: *Client, serial: u64, arena: *[]u8, items: *[max_compl_items]ComplLabel) usize {
-        @import("../render.zig").trace("DBG-LSP takeCompl want={d} have={d} count={d}", .{ serial, self.compl_serial, self.compl_count });
+    /// Returns null while the answer has not arrived yet; otherwise the label
+    /// count — 0 means the server ANSWERED EMPTY (tsserver semantic warmup),
+    /// which is a different state from "not answered" and drives the retry.
+    pub fn takeCompletion(self: *Client, serial: u64, arena: *[]u8, items: *[max_compl_items]ComplLabel) ?usize {
         platform.acquireSrwLockExclusive(&self.out_lock);
         defer platform.releaseSrwLockExclusive(&self.out_lock);
-        if (self.compl_serial != serial) return 0;
-        const block = self.alloc.dupe(u8, self.compl_arena) catch return 0;
-        for (self.compl_items[0..self.compl_count], 0..) |*item, i| items[i] = item.*;
+        // serial 0 means "no request live" — it would phantom-match the
+        // cleared slot below and read as an endless stream of empty answers.
+        if (serial == 0 or self.compl_serial != serial) return null;
         const n = self.compl_count;
-        arena.* = block;
-        // Consumer owns the copy now; drop our reference to avoid double-free.
+        if (n > 0) {
+            // OOM on the copy: leave the answer pending, retry next tick.
+            const block = self.alloc.dupe(u8, self.compl_arena) catch return null;
+            for (self.compl_items[0..n], 0..) |*item, i| items[i] = item.*;
+            arena.* = block;
+        } else {
+            arena.* = &.{};
+        }
+        if (self.compl_arena.len > 0) self.alloc.free(self.compl_arena);
         self.compl_arena = &.{};
         self.compl_count = 0;
+        self.compl_serial = 0;
         return n;
     }
 };

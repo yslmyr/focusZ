@@ -251,6 +251,11 @@ pub const editors_defaults = [_]KeyMapping{
     .{ .combo = .{ .key = .f8, .shift = true }, .action = .go_to_previous_build_error },
     plain(.f11, .toggle_fullscreen),
     plain(.f8, .go_to_next_build_error),
+    // LSP: goto definition + manual completion trigger. commands.zig's
+    // hotkey strings are palette display metadata — the binding lives here;
+    // without these rows F12/Ctrl+Space were dead keys (live-chased).
+    plain(.f12, .lsp_goto_definition),
+    ctrl(.space, .lsp_completion_trigger),
     // focus: "Enter  break_line" (config/default.focus-config). open_entry
     // here consumed Enter before legacyKeySwitch's VK_RETURN branch (the only
     // newline path) while doing nothing outside the files overlay - the
