@@ -1349,3 +1349,59 @@ test "[lsp.*] config section becomes a searchable definition" {
     try std.testing.expectEqualStrings(".lua", ld.extensions);
     try std.testing.expectEqualStrings("lua", ld.language_id);
 }
+
+test "pyright detection finds the volta layout and the server speaks" {
+    // Report step 4 (second language proves the registry): the pyright
+    // probe resolves node.exe + langserver.index.js from the volta image;
+    // the resulting command must spawn a server whose initialize
+    // capability response arrives on the reader thread.
+    const alloc = std.testing.allocator;
+    var cmd_buf: [1024]u8 = undefined;
+    const cmd = @import("lsp/manager.zig").detectPyrightForTest(&cmd_buf) orelse {
+        return error.SkipZigTest; // no pyright on this machine
+    };
+
+    // Spawn directly (bypasses the manager pool): handshake only.
+    var proc = platform.spawnStdioProcess(cmd, ".") orelse return error.SkipZigTest;
+    defer platform.closeStdioProcess(&proc);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer };
+    try js.beginObject();
+    try js.objectField("jsonrpc");
+    try js.write("2.0");
+    try js.objectField("id");
+    try js.write(1);
+    try js.objectField("method");
+    try js.write("initialize");
+    try js.objectField("params");
+    try js.beginObject();
+    try js.objectField("processId");
+    try js.write(@as(?u8, null));
+    try js.objectField("rootUri");
+    try js.write(@as(?u8, null));
+    try js.objectField("capabilities");
+    try js.beginObject();
+    try js.endObject();
+    try js.endObject();
+    try js.endObject();
+    var hdr: [64]u8 = undefined;
+    const h = std.fmt.bufPrint(&hdr, "Content-Length: {d}\r\n\r\n", .{out.written().len}) catch unreachable;
+    try std.testing.expect(platform.writePipe(proc.stdin_write, h));
+    try std.testing.expect(platform.writePipe(proc.stdin_write, out.written()));
+
+    // The FIRST bytes back must be a framed initialize response (capabili-
+    // ties), not an error — the acceptance for a second-language handshake.
+    var rbuf: [8192]u8 = undefined;
+    var waited: u32 = 0;
+    var got_caps = false;
+    while (waited < 20000 and !got_caps) : (waited += 50) {
+        platform.sleepMs(50);
+        const n = platform.readPipeBlocking(proc.stdout_read, &rbuf);
+        if (n == 0) continue;
+        const body = std.mem.indexOf(u8, rbuf[0..n], "\"capabilities\"");
+        if (body != null) got_caps = true;
+    }
+    try std.testing.expect(got_caps);
+}

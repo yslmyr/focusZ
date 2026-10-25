@@ -45,6 +45,10 @@ pub const Definition = struct {
 
 /// Probe: pyright via the same volta/npm layout as TS (npm-global shim
 /// cannot be spawned directly on Windows — resolve node.exe + cli.js).
+pub fn detectPyrightForTest(cmd_out: []u8) ?[]const u8 {
+    return detectPyright(cmd_out, null);
+}
+
 fn detectPyright(cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 {
     _ = extra_out; // pyright needs no extra init path
     var home_w: [520]u16 = undefined;
