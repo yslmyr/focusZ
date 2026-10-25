@@ -713,7 +713,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .lsp_hover => {
             const lsp = @import("lsp/manager.zig");
             const slot_path = a.workspace.slots.items[a.workspace.active].path orelse return;
-            if (!lsp.isLspPath(slot_path)) return;
+            if (!lsp.isLspPath(a, slot_path)) return;
             const c0 = (lsp.serverForPathPublic(a, slot_path) orelse return).client;
             // cursor byte offset -> (line, UTF-16 column) for the LSP position
             const protocol = @import("lsp/protocol.zig");

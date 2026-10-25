@@ -480,6 +480,10 @@ pub const App = struct {
     dir_watchers: std.ArrayList(*platform.DirWatcher) = .empty,
     /// LSP (lsp/manager.zig): server pool, one per (language, root).
     lsp_servers: std.ArrayList(@import("lsp/manager.zig").Server) = .empty,
+    /// Config-declared [lsp.*] definitions (loadConfig owns the strings and
+    /// rewrites this fixed table; pointers into it stay stable between loads).
+    lsp_cfg_defs: [8]@import("lsp/manager.zig").Definition = undefined,
+    lsp_cfg_count: usize = 0,
     /// Debounced didChange payload (the newest text of the last edited TS file).
     lsp_pending_buf: std.ArrayList(u8) = .empty,
     lsp_pending_path: [1024]u8 = @splat(0),

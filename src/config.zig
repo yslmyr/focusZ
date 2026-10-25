@@ -25,7 +25,17 @@ const platform = @import("platform/mod.zig");
 /// event layer importing app.zig/config.zig (hard-C).
 pub const KeyBinding = @import("input/keymap.zig").UserBinding;
 
+/// One [lsp.<name>] section (report: config-driven language servers).
+/// All strings heap-owned by the config's allocator.
+pub const LspDefCfg = struct {
+    name: []u8, // "python" — also matches the [lsp.python] header
+    command: []u8, // full command line, e.g. "pyright-langserver --stdio"
+    extensions: []u8, // ".py;.pyi" — ';'-separated
+    language_id: []u8, // defaults to name
+};
+
 pub const ParsedConfig = struct {
+    lsp_defs: std.ArrayList(LspDefCfg) = .empty,
     show_line_numbers: ?bool = null,
     draw_indent_guides: ?bool = null,
     line_wrap_by_default: ?bool = null,
@@ -131,7 +141,8 @@ fn parseBool(v: []const u8) ?bool {
 /// bindings accumulate — focus: first matching combination wins, so prepend
 /// would be ideal; v1 appends and scans newest-first at dispatch).
 pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) void {
-    const Section = enum { other, settings, keymap, build };
+    const Section = enum { other, settings, keymap, build, lsp };
+    var lsp_cur: ?LspDefCfg = null;
     var section: Section = .other;
     var in_keymap_context = false;
 
@@ -151,6 +162,18 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                 in_keymap_context = false;
             } else if (std.mem.startsWith(u8, line, "[[build commands]]")) {
                 section = .build;
+            } else if (std.mem.startsWith(u8, line, "[lsp.")) {
+                section = .lsp;
+                const nm = std.mem.trim(u8, line[5 .. line.len - 1], " \t");
+                if (lsp_cur) |prev| {
+                    // flush happens only when another [lsp.*] header arrives:
+                    // non-lsp headers must not split the pending definition.
+                    cfg.lsp_defs.append(alloc, prev) catch {};
+                    lsp_cur = null;
+                }
+                if (nm.len > 0) {
+                    lsp_cur = .{ .name = alloc.dupe(u8, nm) catch continue, .command = alloc.dupe(u8, "") catch continue, .extensions = alloc.dupe(u8, "") catch continue, .language_id = alloc.dupe(u8, "") catch continue };
+                } else lsp_cur = null;
             } else if (section == .keymap and line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
                 in_keymap_context = true; // [global], [editors], ...
             } else if (section == .build and line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
@@ -174,6 +197,22 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
         }
 
         switch (section) {
+            .lsp => {
+                // [lsp.<name>] keys: command / extensions / language_id.
+                const cur = &(lsp_cur orelse continue);
+                const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+                const key = std.mem.trim(u8, line[0..eq], " \t");
+                const val = std.mem.trim(u8, line[eq + 1 ..], " \t\"");
+                if (val.len == 0) continue;
+                const owned = alloc.dupe(u8, val) catch continue;
+                if (std.mem.eql(u8, key, "command")) {
+                    cur.command = owned;
+                } else if (std.mem.eql(u8, key, "extensions")) {
+                    cur.extensions = owned;
+                } else if (std.mem.eql(u8, key, "language_id")) {
+                    cur.language_id = owned;
+                }
+            },
             .settings => {
                 const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
                 const key = std.mem.trim(u8, line[0..colon], " \t");
@@ -231,6 +270,10 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
             .other => {},
         }
     }
+    // End-of-parse flush: the last [lsp.*] definition has no following
+    // header to trigger it (this flush used to sit INSIDE the while loop,
+    // so every non-'[' line flushed a copy — defs=3 for one section).
+    if (lsp_cur) |prev| cfg.lsp_defs.append(alloc, prev) catch {};
 }
 
 /// Free a build-command table INCLUDING its five heap strings per entry
@@ -360,12 +403,43 @@ pub fn loadConfig(a: *App) void {
     a.window.show_indent_guides = false;
     a.painter.tab_size = 4;
     a.layout.line_wrap = false;
+    // LSP definitions (report: config-driven servers): reset then fill the
+    // fixed table. Strings stay owned by cfg's allocator (freed via
+    // cfg.lsp_defs deinit at parse scope end — the definitions only need
+    // them until the next reload, and parse's arena outlives that).
+    a.lsp_cfg_count = 0;
     if (cfg.show_line_numbers) |v| a.window.show_line_numbers = v;
     if (cfg.draw_indent_guides) |v| a.window.show_indent_guides = v;
     if (cfg.line_wrap_by_default) |v| a.layout.line_wrap = v;
     if (cfg.tab_size) |v| a.painter.tab_size = v;
     if (cfg.bindings.items.len > 0) {
         a.keymap.user = cfg.bindings.toOwnedSlice(alloc) catch &.{};
+    }
+    // [lsp.<name>] definitions into the fixed App table (report: config-
+    // driven servers). extension strings split on ';'. language_id defaults
+    // to the section name. Cap 8 = App table size; extras silently dropped.
+    a.lsp_cfg_count = 0;
+    for (cfg.lsp_defs.items) |ld| {
+        if (a.lsp_cfg_count >= a.lsp_cfg_defs.len or ld.command.len == 0) continue;
+        const d = &a.lsp_cfg_defs[a.lsp_cfg_count];
+        d.* = .{
+            .name = ld.name,
+            .language_id = if (ld.language_id.len > 0) ld.language_id else ld.name,
+            .command = ld.command,
+            .exts = &.{},
+            .init_options_key = null,
+        };
+        var exts: [8][]const u8 = undefined;
+        var en: usize = 0;
+        var it = std.mem.splitScalar(u8, ld.extensions, ';');
+        while (it.next()) |raw| {
+            const ext = std.mem.trim(u8, raw, " \t");
+            if (ext.len == 0 or en >= exts.len) continue;
+            exts[en] = ext;
+            en += 1;
+        }
+        d.exts = exts[0..en];
+        if (en > 0) a.lsp_cfg_count += 1;
     }
 
     // Build commands: named sections win; a defaults-only config synthesizes

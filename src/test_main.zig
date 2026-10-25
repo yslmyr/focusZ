@@ -1316,3 +1316,36 @@ test "chord disarmed when a widget switch happens mid-chord" {
     drainInputFrame(a);
     try std.testing.expect(a.keymap.chord == .none); // same-event switch disarmed
 }
+
+test "[lsp.*] config section becomes a searchable definition" {
+    // Report step 3 (config-driven servers): a project focus-config's
+    // [lsp.<name>] section turns into a definition whose extensions are
+    // searchable and whose command comes from the user's config.
+    const alloc = std.testing.allocator;
+    // The heredoc-safe way to build the config text with real [brackets].
+    var cfg_src: [256]u8 = undefined;
+    var n: usize = 0;
+    const parts = [_][]const u8{ "[lsp.lua]", "\n", "command = lua-language-server --stdio", "\n", "extensions = .lua", "\n", "language_id = lua", "\n" };
+    for (parts) |p| {
+        @memcpy(cfg_src[n..][0..p.len], p);
+        n += p.len;
+    }
+
+    var cfg: @import("config.zig").ParsedConfig = .{};
+    @import("config.zig").parse(cfg_src[0..n], &cfg, alloc);
+    defer {
+        for (cfg.lsp_defs.items) |*ld| {
+            alloc.free(ld.name);
+            alloc.free(ld.command);
+            alloc.free(ld.extensions);
+            alloc.free(ld.language_id);
+        }
+        cfg.lsp_defs.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 1), cfg.lsp_defs.items.len);
+    const ld = cfg.lsp_defs.items[0];
+    try std.testing.expectEqualStrings("lua", ld.name);
+    try std.testing.expectEqualStrings("lua-language-server --stdio", ld.command);
+    try std.testing.expectEqualStrings(".lua", ld.extensions);
+    try std.testing.expectEqualStrings("lua", ld.language_id);
+}

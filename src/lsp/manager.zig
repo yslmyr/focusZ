@@ -119,7 +119,17 @@ pub const builtin_defs = [_]Definition{
 };
 
 /// Find the definition handling this path (first ext match wins).
-pub fn definitionFor(path: []const u8) ?*const Definition {
+/// Config [lsp.*] definitions WIN over builtins (project overrides), but
+/// they are per-App state, so definitionFor takes the App. The no-App
+/// variant (tests/startup) sees builtins only.
+pub fn definitionFor(a: *App, path: []const u8) ?*const Definition {
+    var i: usize = 0;
+    while (i < a.lsp_cfg_count) : (i += 1) {
+        const d = &a.lsp_cfg_defs[i];
+        for (d.exts) |e| {
+            if (std.ascii.endsWithIgnoreCase(path, e)) return d;
+        }
+    }
     for (&builtin_defs) |*d| {
         for (d.exts) |e| {
             if (std.ascii.endsWithIgnoreCase(path, e)) return d;
@@ -129,13 +139,13 @@ pub fn definitionFor(path: []const u8) ?*const Definition {
 }
 
 /// True when some definition handles this path.
-pub fn isLspPath(path: []const u8) bool {
-    return definitionFor(path) != null;
+pub fn isLspPath(a: *App, path: []const u8) bool {
+    return definitionFor(a, path) != null;
 }
 
 /// Back-compat shim for existing callers (tests use it).
-pub fn isTsPath(path: []const u8) bool {
-    const d = definitionFor(path) orelse return false;
+pub fn isTsPath(a: *App, path: []const u8) bool {
+    const d = definitionFor(a, path) orelse return false;
     return std.mem.eql(u8, d.name, "typescript");
 }
 
@@ -181,7 +191,12 @@ fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
 
     var cmd_buf: [1024]u8 = undefined;
     var extra_buf: [600]u8 = @splat(0);
-    const cmd = (def.detect orelse return null)(&cmd_buf, &extra_buf) orelse return null;
+    // Command resolution: config-declared definitions carry a static
+    // command line; builtin ones go through their probe fn.
+    const cmd = if (def.detect) |probe|
+        (probe(&cmd_buf, &extra_buf) orelse return null)
+    else
+        (std.fmt.bufPrint(&cmd_buf, "{s}", .{def.command}) catch return null);
 
     const c = a.allocator.create(client_mod.Client) catch return null;
     c.* = client_mod.Client.init(a.allocator);
@@ -218,7 +233,7 @@ fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
 }
 
 fn serverForPath(a: *App, path: []const u8) ?*Server {
-    const def = definitionFor(path) orelse return null;
+    const def = definitionFor(a, path) orelse return null;
     const root = rootFor(a, path) orelse return null;
     return serverFor(a, def, root);
 }
@@ -268,7 +283,7 @@ fn takeOne(a: *App, s: *Server, out: *client_mod.DocDiags) bool {
     // file handled by THIS server's definition.
     for (a.workspace.slots.items) |slot| {
         const p = slot.path orelse continue;
-        if (definitionFor(p)) |d| {
+        if (definitionFor(a, p)) |d| {
             if (d == s.def and s.client.takeDiagnostics(p, out)) return true;
         }
     }
@@ -305,7 +320,7 @@ fn storeDiags(a: *App, doc: *const client_mod.DocDiags) void {
 /// editor_manager hook: a buffer was opened (starts its language's server
 /// if this is the first file of that language).
 pub fn onOpen(a: *App, path: []const u8, buf: *Buffer) void {
-    const def = definitionFor(path) orelse return;
+    const def = definitionFor(a, path) orelse return;
     const root = rootFor(a, path) orelse return;
     const s = serverFor(a, def, root) orelse return;
     if (bufferText(a, buf)) |text| {
@@ -317,7 +332,7 @@ pub fn onOpen(a: *App, path: []const u8, buf: *Buffer) void {
 /// editor_manager hook (afterEdit): debounced — keep only the newest text
 /// of the last edited LSP path; tick() sends it after the quiet gap.
 pub fn onChange(a: *App, path: []const u8, buf: *Buffer) void {
-    if (definitionFor(path) == null) return;
+    if (definitionFor(a, path) == null) return;
     a.lsp_pending_buf.clearRetainingCapacity();
     a.lsp_pending_buf.ensureTotalCapacity(a.allocator, buf.len) catch return;
     a.lsp_pending_buf.items.len = buf.len;
@@ -338,8 +353,8 @@ fn flushDidChange(a: *App) void {
 
 /// editor_manager hook: buffer closed.
 pub fn onClose(a: *App, path: []const u8) void {
-    if (definitionFor(path) == null) return;
-    const def = definitionFor(path).?;
+    if (definitionFor(a, path) == null) return;
+    const def = definitionFor(a, path).?;
     const root = rootFor(a, path);
     for (a.lsp_servers.items) |*s| {
         // Only close-document on a server that handles this language and
