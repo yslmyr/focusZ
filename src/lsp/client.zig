@@ -612,6 +612,8 @@ pub const Client = struct {
             return;
         }
         if (id >= 3000) {
+            @import("../render.zig").trace("DBG-LSP compl response id={d}", .{id});
+            @import("../render.zig").trace("DBG-LSP compl raw {d}: {s}", .{ body.len, body[0..@min(body.len, 220)] });
             // Completion answer: result.items[].label strings — copy up to
             // max_compl_items labels into the private arena block.
             var labels: [max_compl_items][]const u8 = undefined;
@@ -894,6 +896,13 @@ pub const Client = struct {
         return n;
     }
 
+    /// True when the server ANSWERED this serial but found no location.
+    pub fn defAnswerArrived(self: *Client, serial: u64) bool {
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
+        return self.def_serial == serial and !self.def_found;
+    }
+
     /// Take the definition answer for `serial` (false = none / stale).
     pub fn takeDefinition(self: *Client, serial: u64, out_path: []u8, out_line: *u32, out_col: *u32) bool {
         platform.acquireSrwLockExclusive(&self.out_lock);
@@ -912,6 +921,7 @@ pub const Client = struct {
     /// (labels copied into `arena`, which the caller frees on close/re-request).
     /// Returns the label count (0 = none / stale).
     pub fn takeCompletion(self: *Client, serial: u64, arena: *[]u8, items: *[max_compl_items]ComplLabel) usize {
+        @import("../render.zig").trace("DBG-LSP takeCompl want={d} have={d} count={d}", .{ serial, self.compl_serial, self.compl_count });
         platform.acquireSrwLockExclusive(&self.out_lock);
         defer platform.releaseSrwLockExclusive(&self.out_lock);
         if (self.compl_serial != serial) return 0;

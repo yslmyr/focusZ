@@ -508,6 +508,10 @@ pub const App = struct {
     compl_sel: usize = 0,
     compl_arena: []u8 = &.{},
     compl_request_serial: u64 = 0,
+    /// Empty-completion retry state (tsserver semantic warmup takes seconds
+    /// after didOpen; the first responses are legitimately empty).
+    compl_retries: u8 = 0,
+    compl_retry_at: u64 = 0,
     /// Definition request in flight + its landed answer.
     lsp_def_req: u64 = 0,
     lsp_def_answer_serial: u64 = 0,

@@ -254,6 +254,14 @@ pub fn serverForPathPublic(a: *App, path: []const u8) ?*Server {
 /// diagnostics into paintable state (lazy start happens in onOpen, which
 /// knows the language; the tick only flushes/serves already-seen languages).
 pub fn tick(a: *App) void {
+    // Empty-completion retry (warmup): re-fire when due, if the user is
+    // still on the same word.
+    if (a.compl_retries > 0 and a.compl_request_serial == 0) {
+        if (viewport.qpcNow() >= a.compl_retry_at) {
+            a.compl_retries -= 1;
+            requestCompletion(a);
+        }
+    }
     // Debounced didChange flush.
     if (a.lsp_pending_path_len > 0) {
         const now = viewport.qpcNow();
@@ -282,6 +290,7 @@ pub fn tick(a: *App) void {
         var items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
         const n = s.client.takeCompletion(a.compl_request_serial, &arena, &items);
         if (n > 0) {
+            @import("../render.zig").trace("DBG-LSP compl harvest n={d}", .{n});
             // Adopt the new arena, build FILTERED label views against the
             // current word prefix.
             if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
@@ -299,9 +308,20 @@ pub fn tick(a: *App) void {
             a.compl_sel = 0;
             a.compl_open = count > 0;
             a.compl_request_serial = 0;
+            a.compl_retries = 0;
             app_mod.invalidate(a, a.window.hwnd);
         } else if (arena.len > 0) {
-            a.allocator.free(arena); // stale/empty: release the block
+            // EMPTY answer (tsserver semantic warmup): schedule up to two
+            // retries ~1.5s apart while the popup trigger stays active —
+            // without this the first seconds after opening a file never
+            // show completions at all (user-visible "自动提示不起作用").
+            a.allocator.free(arena); // release the empty block
+            if (a.compl_retries < 2) {
+                a.compl_retries += 1;
+                a.compl_retry_at = viewport.qpcNow() + 1500 * viewport.qpcFreqCached(a) / 1000;
+            } else {
+                a.compl_request_serial = 0;
+            }
         }
         // Definition harvest: jump when the answer matches the in-flight serial.
         var def_path: [1024]u8 = undefined;
@@ -311,6 +331,11 @@ pub fn tick(a: *App) void {
             a.lsp_def_req = 0;
             const plen = std.mem.len(@as([*:0]const u8, @ptrCast(&def_path)));
             jumpToDefinitionResult(a, def_path[0..plen], def_line, def_col);
+        } else if (a.lsp_def_req != 0 and s.client.defAnswerArrived(a.lsp_def_req)) {
+            // The server ANSWERED with no location: tell the user instead
+            // of silence (cold-start F12 felt completely dead).
+            a.lsp_def_req = 0;
+            a.notify.push(@import("../i18n.zig").t(.n_lsp_no_definition));
         }
     }
     if (drained_any) app_mod.invalidate(a, a.window.hwnd);
@@ -458,6 +483,7 @@ fn matchesPrefix(label: []const u8, prefix: []const u8) bool {
 /// Auto/ctrl-space trigger: fire a completion request for the caret
 /// position (the popup opens when the response drains).
 pub fn requestCompletion(a: *App) void {
+    @import("../render.zig").trace("DBG-LSP compl request", .{});
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
@@ -514,6 +540,7 @@ pub fn moveCompletionSel(a: *App, delta: isize) void {
 
 /// Fire a definition request for the caret symbol (F12 / palette).
 pub fn requestDefinition(a: *App) void {
+    @import("../render.zig").trace("DBG-LSP def request", .{});
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
@@ -554,6 +581,7 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
 /// the caret) opens/refreshes the popup; anything else closes it. The
 /// server not running / non-LSP files are silent no-ops.
 pub fn onTextTyped(a: *App, cp: u16) void {
+    @import("../render.zig").trace("DBG-LSP typed cp=0x{X}", .{cp});
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     if (!isLspPath(a, path)) return;
     if (a.overlay.kind != .none) return; // modal owns the keys
