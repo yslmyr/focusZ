@@ -418,10 +418,26 @@ pub fn loadConfig(a: *App) void {
     // [lsp.<name>] definitions into the fixed App table (report: config-
     // driven servers). extension strings split on ';'. language_id defaults
     // to the section name. Cap 8 = App table size; extras silently dropped.
-    a.lsp_cfg_count = 0;
+    // Ownership: the previous table's owned strings are freed first, and
+    // each def's ext slices point into per-App STORAGE (a loop-local stack
+    // array made them dangle — multi-language review P0).
+    {
+        for (a.lsp_cfg_owned[0..a.lsp_cfg_count]) |owned4| {
+            for (owned4) |o| {
+                if (o.len > 0) alloc.free(o);
+            }
+        }
+        for (a.lsp_cfg_exts[0..a.lsp_cfg_count]) |exts8| {
+            for (exts8) |e| {
+                if (e.len > 0) alloc.free(e);
+            }
+        }
+        a.lsp_cfg_count = 0;
+    }
     for (cfg.lsp_defs.items) |ld| {
         if (a.lsp_cfg_count >= a.lsp_cfg_defs.len or ld.command.len == 0) continue;
-        const d = &a.lsp_cfg_defs[a.lsp_cfg_count];
+        const di = a.lsp_cfg_count;
+        const d = &a.lsp_cfg_defs[di];
         d.* = .{
             .name = ld.name,
             .language_id = if (ld.language_id.len > 0) ld.language_id else ld.name,
@@ -429,16 +445,22 @@ pub fn loadConfig(a: *App) void {
             .exts = &.{},
             .init_options_key = null,
         };
-        var exts: [8][]const u8 = undefined;
+        // Owned copies for free-on-reload bookkeeping.
+        a.lsp_cfg_owned[di] = @splat(&.{});
+        a.lsp_cfg_owned[di][0] = alloc.dupe(u8, ld.name) catch &.{};
+        a.lsp_cfg_owned[di][1] = alloc.dupe(u8, ld.command) catch &.{};
+        a.lsp_cfg_owned[di][2] = alloc.dupe(u8, ld.extensions) catch &.{};
+        a.lsp_cfg_owned[di][3] = alloc.dupe(u8, d.language_id) catch &.{};
+        // Ext slices into per-App storage (STABLE — not the loop's stack).
         var en: usize = 0;
         var it = std.mem.splitScalar(u8, ld.extensions, ';');
         while (it.next()) |raw| {
-            const ext = std.mem.trim(u8, raw, " \t");
-            if (ext.len == 0 or en >= exts.len) continue;
-            exts[en] = ext;
+            const trimmed = std.mem.trim(u8, raw, " \t");
+            if (trimmed.len == 0 or en >= a.lsp_cfg_exts[di].len) continue;
+            a.lsp_cfg_exts[di][en] = alloc.dupe(u8, trimmed) catch continue;
             en += 1;
         }
-        d.exts = exts[0..en];
+        d.exts = a.lsp_cfg_exts[di][0..en];
         if (en > 0) a.lsp_cfg_count += 1;
     }
 

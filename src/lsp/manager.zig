@@ -337,6 +337,15 @@ pub fn onOpen(a: *App, path: []const u8, buf: *Buffer) void {
 /// of the last edited LSP path; tick() sends it after the quiet gap.
 pub fn onChange(a: *App, path: []const u8, buf: *Buffer) void {
     if (definitionFor(a, path) == null) return;
+    // A switch to a DIFFERENT file flushes the previous file's pending
+    // didChange synchronously first: a single pending slot would otherwise
+    // drop the old file's sync, leaving that server's version stale and
+    // its diagnostics misattributed (multi-language review P1).
+    if (a.lsp_pending_path_len > 0 and
+        !std.ascii.eqlIgnoreCase(a.lsp_pending_path[0..a.lsp_pending_path_len], path))
+    {
+        flushDidChange(a);
+    }
     a.lsp_pending_buf.clearRetainingCapacity();
     a.lsp_pending_buf.ensureTotalCapacity(a.allocator, buf.len) catch return;
     a.lsp_pending_buf.items.len = buf.len;

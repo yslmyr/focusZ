@@ -484,6 +484,11 @@ pub const App = struct {
     /// rewrites this fixed table; pointers into it stay stable between loads).
     lsp_cfg_defs: [8]@import("lsp/manager.zig").Definition = undefined,
     lsp_cfg_count: usize = 0,
+    /// Per-def ext slices live HERE (a loop-local stack array made the
+    /// table's exts dangle — multi-language review P0) and the owned ext
+    /// strings to free on reload.
+    lsp_cfg_exts: [8][8][]u8 = @splat(@splat(&.{})),
+    lsp_cfg_owned: [8][4][]u8 = @splat(@splat(&.{})),
     /// Debounced didChange payload (the newest text of the last edited TS file).
     lsp_pending_buf: std.ArrayList(u8) = .empty,
     lsp_pending_path: [1024]u8 = @splat(0),
