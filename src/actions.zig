@@ -712,9 +712,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .cursor_go_back => @import("history.zig").goBack(a, hwnd),
         .lsp_hover => {
             const lsp = @import("lsp/manager.zig");
-            const c0 = a.lsp orelse return;
             const slot_path = a.workspace.slots.items[a.workspace.active].path orelse return;
-            if (!lsp.isTsPath(slot_path)) return;
+            if (!lsp.isLspPath(slot_path)) return;
+            const c0 = (lsp.serverForPathPublic(a, slot_path) orelse return).client;
             // cursor byte offset -> (line, UTF-16 column) for the LSP position
             const protocol = @import("lsp/protocol.zig");
             const buf = a.workspace.buffer;

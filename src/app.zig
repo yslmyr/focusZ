@@ -478,8 +478,8 @@ pub const App = struct {
     /// Directory watchers for the open files' folders (report step #6):
     /// bounded small — distinct dirs of open files usually 1-3.
     dir_watchers: std.ArrayList(*platform.DirWatcher) = .empty,
-    /// LSP (lsp/manager.zig): one TypeScript server, lazy-started.
-    lsp: ?*@import("lsp/client.zig").Client = null,
+    /// LSP (lsp/manager.zig): server pool, one per (language, root).
+    lsp_servers: std.ArrayList(@import("lsp/manager.zig").Server) = .empty,
     /// Debounced didChange payload (the newest text of the last edited TS file).
     lsp_pending_buf: std.ArrayList(u8) = .empty,
     lsp_pending_path: [1024]u8 = @splat(0),

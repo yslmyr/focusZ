@@ -1,18 +1,23 @@
-//! LSP manager: the App-side glue over lsp/client. Owns ONE TypeScript
-//! server process (started lazily on the first .ts/.tsx/.js/.jsx/.mjs
-//! open, root = the project root or the file's directory), feeds it
-//! document sync events from editor_manager, and exposes the latest
-//! diagnostics for painting (gutter marks + a status-bar count).
+//! LSP manager: language -> server definitions + a small pool of running
+//! client processes (report: multi-language LSP). One SERVER PROCESS per
+//! (definition, root) pair — opening two files of the same language in the
+//! same project shares the process, different languages/projects get their
+//! own (TTextEditor Manager.pas FindInstance model).
 //!
-//! Debounce: didChange is coalesced to one send per edit burst (focus
-//! TTextEditor CHANGE_DEBOUNCE_MS); the WM notify drains diagnostics
-//! immediately, the 1s tick is the fallback cadence.
+//! Built-in definitions: TypeScript (volta/npm probe) and Python
+//! (pyright-langserver, same npm layout). focus-config `[lsp.<name>]`
+//! sections add/override definitions (step 3).
+//!
+//! The protocol layer (client.zig) is language-agnostic; everything
+//! language-specific lives in the Definition: extensions, the languageId
+//! string sent in didOpen, the command line and the initializationOptions.
 const std = @import("std");
 
 const app_mod = @import("../app.zig");
 const client_mod = @import("client.zig");
 const platform = @import("../platform/mod.zig");
 const viewport = @import("../viewport.zig");
+const w = @import("../c.zig").w;
 const Buffer = @import("../buffer.zig").Buffer;
 
 const App = app_mod.App;
@@ -20,14 +25,135 @@ const App = app_mod.App;
 /// ms to wait after the last edit before sending didChange.
 pub const change_debounce_ms: u64 = 300;
 
-/// True when this path is a TypeScript-family file the server handles.
-pub fn isTsPath(path: []const u8) bool {
-    const exts = [_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs" };
-    for (exts) |e| {
-        if (std.ascii.endsWithIgnoreCase(path, e)) return true;
+/// Max simultaneously running server processes (per (def,root) pairs).
+pub const max_servers: usize = 4;
+
+/// One language's server description. `command` is a full quoted-ready
+/// command line (the probe functions build it); `{TSSERVER}` inside it is
+/// substituted with the detected tsserver library path when present.
+pub const Definition = struct {
+    name: []const u8,
+    exts: []const []const u8,
+    language_id: []const u8,
+    command: []const u8,
+    /// Non-null: probe fn that may fill `extra_out` (e.g. the tsserver
+    /// library dir) — returned separately so initialize can route it into
+    /// initializationOptions.
+    detect: ?*const fn (cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 = null,
+    init_options_key: ?[]const u8 = null, // e.g. "tsserver" -> {tsserver:{path:...}}
+};
+
+/// Probe: pyright via the same volta/npm layout as TS (npm-global shim
+/// cannot be spawned directly on Windows — resolve node.exe + cli.js).
+fn detectPyright(cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 {
+    _ = extra_out; // pyright needs no extra init path
+    var home_w: [520]u16 = undefined;
+    const home_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &home_w);
+    if (home_n == 0) return null;
+    var home_u8: [1040]u8 = undefined;
+    const home_len = std.unicode.utf16LeToUtf8(&home_u8, home_w[0..home_n]) catch return null;
+    const home: []const u8 = home_u8[0..home_len];
+
+    // node.exe: same FindFirstFile two-step as the TS probe.
+    var dir_pat: [576:0]u16 = @splat(0);
+    var pat_buf: [576]u8 = undefined;
+    const pat8 = std.fmt.bufPrint(&pat_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\*", .{home}) catch return null;
+    _ = @import("../wchar.zig").toUtf16Z(dir_pat[0..], pat8) catch return null;
+    var fd: w.WIN32_FIND_DATAW = std.mem.zeroes(w.WIN32_FIND_DATAW);
+    const h = platform.findFirstFile(&dir_pat, &fd);
+    if (h == w.INVALID_HANDLE_VALUE or h == null) return null;
+    defer _ = platform.findClose(h);
+    while (true) {
+        const is_dir = (fd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (is_dir) {
+            const cname: [*:0]const u16 = @ptrCast(&fd.cFileName);
+            const cname_slice: []const u16 = cname[0..std.mem.len(cname)];
+            var node_exe: [600]u8 = undefined;
+            const name_len = std.unicode.utf16LeToUtf8(&node_exe, cname_slice) catch 0;
+            const ver: []const u8 = node_exe[0..name_len];
+            if (ver.len > 0 and ver[0] != '.') {
+                var full_buf: [1200]u8 = undefined;
+                const node_path = std.fmt.bufPrint(&full_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\{s}\\node.exe", .{ home, ver }) catch unreachable;
+                var node_w: [1200:0]u16 = @splat(0);
+                if ((@import("../wchar.zig").toUtf16Z(node_w[0..], node_path) catch null) != null) {
+                    if (platform.fileAttributes(&node_w) != w.INVALID_FILE_ATTRIBUTES) {
+                        var cli_buf: [700]u8 = undefined;
+                        const cli_len = std.fmt.bufPrint(&cli_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\packages\\pyright\\node_modules\\pyright\\langserver.index.js", .{home}) catch return null;
+                        var cli_w: [700:0]u16 = @splat(0);
+                        _ = @import("../wchar.zig").toUtf16Z(cli_w[0..], cli_len) catch return null;
+                        if (platform.fileAttributes(&cli_w) != w.INVALID_FILE_ATTRIBUTES) {
+                            if (std.fmt.bufPrint(cmd_out, "\"{s}\" \"{s}\" --stdio", .{ node_path, cli_len })) |cmd| {
+                                return cmd;
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+        }
+        if (platform.findNextFile(h, &fd) == 0) break;
     }
-    return false;
+    return null;
 }
+
+fn detectTypeScriptWrapped(cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 {
+    return client_mod.detectTypeScriptServer(cmd_out, extra_out);
+}
+
+/// Built-in definitions (config `[lsp.*]` sections can add more, step 3).
+pub const builtin_defs = [_]Definition{
+    .{
+        .name = "typescript",
+        .exts = &[_][]const u8{ ".ts", ".tsx", ".js", ".jsx", ".mjs" },
+        .language_id = "typescript",
+        .command = "", // filled by detect
+        .detect = detectTypeScriptWrapped,
+        .init_options_key = "tsserver",
+    },
+    .{
+        .name = "python",
+        .exts = &[_][]const u8{ ".py", ".pyi" },
+        .language_id = "python",
+        .command = "",
+        .detect = detectPyright,
+    },
+};
+
+/// Find the definition handling this path (first ext match wins).
+pub fn definitionFor(path: []const u8) ?*const Definition {
+    for (&builtin_defs) |*d| {
+        for (d.exts) |e| {
+            if (std.ascii.endsWithIgnoreCase(path, e)) return d;
+        }
+    }
+    return null;
+}
+
+/// True when some definition handles this path.
+pub fn isLspPath(path: []const u8) bool {
+    return definitionFor(path) != null;
+}
+
+/// Back-compat shim for existing callers (tests use it).
+pub fn isTsPath(path: []const u8) bool {
+    const d = definitionFor(path) orelse return false;
+    return std.mem.eql(u8, d.name, "typescript");
+}
+
+/// One running server: which definition + what root it was started for.
+pub const Server = struct {
+    def: *const Definition,
+    root: [1024]u8 = undefined,
+    root_len: u16 = 0,
+    client: *client_mod.Client,
+
+    pub fn rootSlice(self: *const Server) []const u8 {
+        return self.root[0..self.root_len];
+    }
+
+    fn matches(self: *const Server, def: *const Definition, root: []const u8) bool {
+        return self.def == def and std.mem.eql(u8, self.rootSlice(), root);
+    }
+};
 
 /// Full buffer text into a fresh allocation (LSP sends whole documents).
 fn bufferText(a: *App, buf: *Buffer) ?[]u8 {
@@ -36,84 +162,115 @@ fn bufferText(a: *App, buf: *Buffer) ?[]u8 {
     return text;
 }
 
-/// Called from the 1s timer AND the WM notify: lazy-start, debounce
-/// flush, drain diagnostics into paintable state.
-pub fn tick(a: *App) void {
-    // Lazy start: the first open TS file brings the server up.
-    if (a.lsp == null and a.window.hwnd != null) {
-        for (a.workspace.slots.items) |slot| {
-            const path = slot.path orelse continue;
-            if (!isTsPath(path)) continue;
-            var cmd_buf: [1024]u8 = undefined;
-            var ts_buf: [600]u8 = @splat(0);
-            const cmd = client_mod.detectTypeScriptServer(&cmd_buf, &ts_buf) orelse return;
-            const c = a.allocator.create(client_mod.Client) catch return;
-            c.* = client_mod.Client.init(a.allocator);
-            var ts_len: usize = 0;
-            while (ts_len < ts_buf.len and ts_buf[ts_len] != 0) ts_len += 1;
-            if (ts_len > 0 and ts_len <= c.tsserver_path.len) {
-                @memcpy(c.tsserver_path[0..ts_len], ts_buf[0..ts_len]);
-                c.tsserver_len = @intCast(ts_len);
+/// Root for a file under `def`: the explicit project root when set, else
+/// the file's directory (per-language root markers are v2 — the explicit
+/// root + file-dir cover the E2E'd cases).
+fn rootFor(a: *App, path: []const u8) ?[]const u8 {
+    if (a.layout.project_root) |pr| return pr;
+    return std.fs.path.dirname(path);
+}
+
+/// Find a running server for (def, root), else lazily start one. Null =
+/// nothing found/detected for this language (caller skips silently).
+fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
+    for (a.lsp_servers.items) |*s| {
+        if (s.matches(def, root)) return s;
+    }
+    if (a.lsp_servers.items.len >= max_servers) return null;
+    if (a.window.hwnd == null) return null;
+
+    var cmd_buf: [1024]u8 = undefined;
+    var extra_buf: [600]u8 = @splat(0);
+    const cmd = (def.detect orelse return null)(&cmd_buf, &extra_buf) orelse return null;
+
+    const c = a.allocator.create(client_mod.Client) catch return null;
+    c.* = client_mod.Client.init(a.allocator);
+    if (extra_buf[0] != 0 and def.init_options_key != null) {
+        // Route the probe's extra (e.g. the tsserver library dir) into the
+        // initializationOptions under the definition's key.
+        if (std.mem.eql(u8, def.init_options_key.?, "tsserver")) {
+            var n: usize = 0;
+            while (n < extra_buf.len and extra_buf[n] != 0) n += 1;
+            if (n > 0 and n <= c.tsserver_path.len) {
+                @memcpy(c.tsserver_path[0..n], extra_buf[0..n]);
+                c.tsserver_len = @intCast(n);
             }
-            const root = a.layout.project_root orelse std.fs.path.dirname(path) orelse ".";
-            c.start(cmd, root, a.window.hwnd, app_mod.lsp_notify_code) catch {
-                c.deinit();
-                a.allocator.destroy(c);
-                return;
-            };
-            a.lsp = c;
-            // Initial sync of every already-open TS file.
-            for (a.workspace.slots.items) |slot2| {
-                const p2 = slot2.path orelse continue;
-                if (!isTsPath(p2)) continue;
-                if (bufferText(a, slot2.buffer)) |text| {
-                    defer a.allocator.free(text);
-                    c.documentOpened(p2, "typescript", text) catch {};
-                }
-            }
-            break;
         }
     }
+    c.start(cmd, root, a.window.hwnd, app_mod.lsp_notify_code) catch {
+        c.deinit();
+        a.allocator.destroy(c);
+        return null;
+    };
+    var s = Server{ .def = def, .client = c };
+    s.root_len = @intCast(@min(root.len, s.root.len - 1));
+    @memcpy(s.root[0..s.root_len], root[0..s.root_len]);
+    a.lsp_servers.append(a.allocator, s) catch {
+        c.deinit();
+        a.allocator.destroy(c);
+        return null;
+    };
+    // The list may have reallocated: re-derive the pointer for the caller.
+    for (a.lsp_servers.items) |*st| {
+        if (st.matches(def, root)) return st;
+    }
+    return null;
+}
 
+fn serverForPath(a: *App, path: []const u8) ?*Server {
+    const def = definitionFor(path) orelse return null;
+    const root = rootFor(a, path) orelse return null;
+    return serverFor(a, def, root);
+}
+
+/// Public accessor for command handlers (hover fires on the server that
+/// owns this file's language+root).
+pub fn serverForPathPublic(a: *App, path: []const u8) ?*Server {
+    return serverForPath(a, path);
+}
+
+/// Called from the 1s timer AND the WM notify: debounce flush, drain
+/// diagnostics into paintable state (lazy start happens in onOpen, which
+/// knows the language; the tick only flushes/serves already-seen languages).
+pub fn tick(a: *App) void {
     // Debounced didChange flush.
-    if (a.lsp != null and a.lsp_pending_path_len > 0) {
+    if (a.lsp_pending_path_len > 0) {
         const now = viewport.qpcNow();
         const freq = viewport.qpcFreqCached(a);
         const since_ms = if (now > a.lsp_pending_at) (now - a.lsp_pending_at) * 1000 / freq else 1 << 30;
         if (since_ms >= change_debounce_ms) flushDidChange(a);
     }
 
-    // Drain arrived diagnostics into the paintable snapshot.
-    if (a.lsp) |c| {
+    var drained_any = false;
+    for (a.lsp_servers.items) |*s| {
         var doc: client_mod.DocDiags = .{};
-        var drained_any = false;
-        while (takeOne(a, c, &doc)) {
+        while (takeOne(a, s, &doc)) {
             drained_any = true;
             storeDiags(a, &doc);
         }
-        if (drained_any) app_mod.invalidate(a, a.window.hwnd);
-
-        // Hover answer: current serial only (stale ones are dropped inside
-        // the client) — surface through the notify stack.
+        // Hover answer: current serial only (stale ones dropped in client).
         if (a.lsp_hover_serial != 0) {
             var hbuf: [1024]u8 = undefined;
-            if (c.takeHover(a.lsp_hover_serial, &hbuf)) |n| {
+            if (s.client.takeHover(a.lsp_hover_serial, &hbuf)) |n| {
                 a.lsp_hover_serial = 0;
                 if (n > 0) a.notify.push(hbuf[0..n]);
             }
         }
     }
+    if (drained_any) app_mod.invalidate(a, a.window.hwnd);
 }
 
-fn takeOne(a: *App, c: *client_mod.Client, out: *client_mod.DocDiags) bool {
+fn takeOne(a: *App, s: *Server, out: *client_mod.DocDiags) bool {
     for (a.lsp_diag_paths[0..a.lsp_diag_count]) |*p| {
-        if (c.takeDiagnostics(p[0..pathLen(p)], out)) return true;
+        if (s.client.takeDiagnostics(p[0..pathLen(p)], out)) return true;
     }
     // First publish for a path we have not registered yet: try every open
-    // file (order barely matters — one take per call).
+    // file handled by THIS server's definition.
     for (a.workspace.slots.items) |slot| {
         const p = slot.path orelse continue;
-        if (c.takeDiagnostics(p, out)) return true;
+        if (definitionFor(p)) |d| {
+            if (d == s.def and s.client.takeDiagnostics(p, out)) return true;
+        }
     }
     return false;
 }
@@ -145,21 +302,22 @@ fn storeDiags(a: *App, doc: *const client_mod.DocDiags) void {
     a.lsp_diag_diags[i] = doc.*;
 }
 
-/// editor_manager hook: a buffer was opened.
+/// editor_manager hook: a buffer was opened (starts its language's server
+/// if this is the first file of that language).
 pub fn onOpen(a: *App, path: []const u8, buf: *Buffer) void {
-    if (!isTsPath(path)) return;
-    const c = a.lsp orelse return; // not up yet: tick()'s lazy start + initial sync covers it
+    const def = definitionFor(path) orelse return;
+    const root = rootFor(a, path) orelse return;
+    const s = serverFor(a, def, root) orelse return;
     if (bufferText(a, buf)) |text| {
         defer a.allocator.free(text);
-        c.documentOpened(path, "typescript", text) catch {};
+        s.client.documentOpened(path, def.language_id, text) catch {};
     }
 }
 
-/// editor_manager hook (afterEdit): debounced — keep only the newest
-/// text of the last edited TS path; tick() sends it after the quiet gap.
+/// editor_manager hook (afterEdit): debounced — keep only the newest text
+/// of the last edited LSP path; tick() sends it after the quiet gap.
 pub fn onChange(a: *App, path: []const u8, buf: *Buffer) void {
-    if (!isTsPath(path)) return;
-    if (a.lsp == null) return;
+    if (definitionFor(path) == null) return;
     a.lsp_pending_buf.clearRetainingCapacity();
     a.lsp_pending_buf.ensureTotalCapacity(a.allocator, buf.len) catch return;
     a.lsp_pending_buf.items.len = buf.len;
@@ -171,17 +329,27 @@ pub fn onChange(a: *App, path: []const u8, buf: *Buffer) void {
 }
 
 fn flushDidChange(a: *App) void {
-    const c = a.lsp orelse return;
     const path = a.lsp_pending_path[0..a.lsp_pending_path_len];
-    c.documentChanged(path, a.lsp_pending_buf.items) catch {};
+    const s = serverForPath(a, path) orelse return;
+    s.client.documentChanged(path, a.lsp_pending_buf.items) catch {};
     a.lsp_pending_path_len = 0;
     a.lsp_pending_buf.clearRetainingCapacity();
 }
 
 /// editor_manager hook: buffer closed.
 pub fn onClose(a: *App, path: []const u8) void {
-    if (!isTsPath(path)) return;
-    if (a.lsp) |c| c.documentClosed(path) catch {};
+    if (definitionFor(path) == null) return;
+    const def = definitionFor(path).?;
+    const root = rootFor(a, path);
+    for (a.lsp_servers.items) |*s| {
+        // Only close-document on a server that handles this language and
+        // (when we know the root) the same project.
+        if (s.def != def) continue;
+        if (root) |r| {
+            if (!s.matches(def, r)) continue;
+        }
+        s.client.documentClosed(path) catch {};
+    }
     // Drop its diagnostics (swap-remove).
     var i: usize = 0;
     while (i < a.lsp_diag_count) {
@@ -220,13 +388,12 @@ pub fn errorCount(a: *App) usize {
     return n;
 }
 
-/// Teardown (WM_DESTROY): stop the server, free everything.
+/// Teardown (WM_DESTROY): stop every server, free everything.
 pub fn shutdown(a: *App) void {
-    if (a.lsp) |c| {
-        c.deinit();
-        a.allocator.destroy(c);
-        a.lsp = null;
+    for (a.lsp_servers.items) |*s| {
+        s.client.deinit();
     }
+    a.lsp_servers.clearAndFree(a.allocator);
     a.lsp_pending_buf.deinit(a.allocator);
     a.lsp_pending_path_len = 0;
     a.lsp_diag_count = 0;
