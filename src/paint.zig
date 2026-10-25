@@ -292,6 +292,10 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
     if (a.overlay.kind != .none) {
         chrome.paintOverlay(a, wpx, hpx);
     }
+    // LSP completion popup: above panes, below modals (report: auto-complete).
+    if (a.compl_open and a.compl_count > 0 and a.overlay.kind == .none) {
+        pane.drawCompletionPopup(a, wpx, hpx);
+    }
     // The self-drawn confirm dialog (quit / close) sits above everything.
     if (app_mod.activeDialog(a) != .none) {
         chrome.drawConfirmDialog(a);

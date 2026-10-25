@@ -500,6 +500,21 @@ pub const App = struct {
     lsp_diag_count: usize = 0,
     /// Hover request serial in flight (stale answers dropped at drain).
     lsp_hover_serial: u64 = 0,
+    /// Completion popup state (report: auto-complete). Items are
+    /// FILTERED views of the client's label list; arena owns label bytes.
+    compl_open: bool = false,
+    compl_labels: [256][]const u8 = @splat(&.{}),
+    compl_count: usize = 0,
+    compl_sel: usize = 0,
+    compl_arena: []u8 = &.{},
+    compl_request_serial: u64 = 0,
+    /// Definition request in flight + its landed answer.
+    lsp_def_req: u64 = 0,
+    lsp_def_answer_serial: u64 = 0,
+    lsp_def_path: [1024]u8 = @splat(0),
+    lsp_def_path_len: usize = 0,
+    lsp_def_line: u32 = 0,
+    lsp_def_col: u32 = 0,
     palette: palette_mod.Palette = .{},
     notify: notify_mod.Notify = .{},
 

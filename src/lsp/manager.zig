@@ -17,6 +17,8 @@ const app_mod = @import("../app.zig");
 const client_mod = @import("client.zig");
 const platform = @import("../platform/mod.zig");
 const viewport = @import("../viewport.zig");
+const editor_manager = @import("../editor_manager.zig");
+const protocol = @import("protocol.zig");
 const w = @import("../c.zig").w;
 const Buffer = @import("../buffer.zig").Buffer;
 
@@ -275,6 +277,41 @@ pub fn tick(a: *App) void {
                 if (n > 0) a.notify.push(hbuf[0..n]);
             }
         }
+        // Completion harvest (serial match; stale dropped in client).
+        var arena: []u8 = &.{};
+        var items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
+        const n = s.client.takeCompletion(a.compl_request_serial, &arena, &items);
+        if (n > 0) {
+            // Adopt the new arena, build FILTERED label views against the
+            // current word prefix.
+            if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
+            a.compl_arena = arena;
+            const prefix = currentWordPrefix(a);
+            var count: usize = 0;
+            for (items[0..n]) |item| {
+                if (count >= a.compl_labels.len) break;
+                const label = arena[item.off..][0..item.len];
+                if (prefix.len > 0 and !matchesPrefix(label, prefix)) continue;
+                a.compl_labels[count] = label;
+                count += 1;
+            }
+            a.compl_count = count;
+            a.compl_sel = 0;
+            a.compl_open = count > 0;
+            a.compl_request_serial = 0;
+            app_mod.invalidate(a, a.window.hwnd);
+        } else if (arena.len > 0) {
+            a.allocator.free(arena); // stale/empty: release the block
+        }
+        // Definition harvest: jump when the answer matches the in-flight serial.
+        var def_path: [1024]u8 = undefined;
+        var def_line: u32 = 0;
+        var def_col: u32 = 0;
+        if (s.client.takeDefinition(a.lsp_def_req, &def_path, &def_line, &def_col)) {
+            a.lsp_def_req = 0;
+            const plen = std.mem.len(@as([*:0]const u8, @ptrCast(&def_path)));
+            jumpToDefinitionResult(a, def_path[0..plen], def_line, def_col);
+        }
     }
     if (drained_any) app_mod.invalidate(a, a.window.hwnd);
 }
@@ -389,6 +426,144 @@ pub fn onClose(a: *App, path: []const u8) void {
             i += 1;
         }
     }
+}
+
+fn isWordChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '_' or c == '$';
+}
+
+/// The word being typed at the caret (backwards scan). Result is HEAP
+/// (caller frees); empty when the caret is not in/after a word.
+fn currentWordPrefix(a: *App) []const u8 {
+    const buf = a.workspace.buffer;
+    var start = a.workspace.editor.cursor;
+    while (start > 0) {
+        const prev = buf.at(start - 1);
+        if (!isWordChar(prev)) break;
+        start -= 1;
+    }
+    if (start >= a.workspace.editor.cursor) return &.{};
+    var out: [128]u8 = undefined;
+    const n = @min(a.workspace.editor.cursor - start, out.len);
+    _ = buf.copyRange(start, start + n, &out);
+    return a.allocator.dupe(u8, out[0..n]) catch &.{};
+}
+
+fn matchesPrefix(label: []const u8, prefix: []const u8) bool {
+    if (prefix.len > label.len) return false;
+    return std.ascii.eqlIgnoreCase(label[0..prefix.len], prefix);
+}
+
+/// Auto/ctrl-space trigger: fire a completion request for the caret
+/// position (the popup opens when the response drains).
+pub fn requestCompletion(a: *App) void {
+    const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    const s = serverForPath(a, path) orelse return;
+    const buf = a.workspace.buffer;
+    const lc = buf.byteToLineCol(a.workspace.editor.cursor);
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| a.allocator.free(h);
+    const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
+    const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
+    a.compl_request_serial = client_mod.nextComplSerial();
+    s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch {};
+}
+
+/// Accept the selected label: replace the word prefix at the caret.
+pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
+    if (!a.compl_open or a.compl_sel >= a.compl_count) return;
+    const label = a.compl_labels[a.compl_sel];
+    const buf = a.workspace.buffer;
+    var start = a.workspace.editor.cursor;
+    while (start > 0) {
+        const prev = buf.at(start - 1);
+        if (!isWordChar(prev)) break;
+        start -= 1;
+    }
+    if (start < a.workspace.editor.cursor) {
+        a.workspace.editor.deleteRangeRecorded(start, a.workspace.editor.cursor) catch {};
+    }
+    a.workspace.editor.insertText(label) catch {};
+    closeCompletion(a, hwnd);
+    editor_manager.afterEdit(a, hwnd);
+}
+
+/// Close the popup and release its label memory.
+pub fn closeCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
+    if (!a.compl_open) return;
+    a.compl_open = false;
+    a.compl_count = 0;
+    a.compl_sel = 0;
+    if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
+    a.compl_arena = &.{};
+    app_mod.invalidate(a, hwnd);
+}
+
+/// Move the popup selection (wrap-around).
+pub fn moveCompletionSel(a: *App, delta: isize) void {
+    if (a.compl_count == 0) return;
+    const n: isize = @intCast(a.compl_count);
+    var sel: isize = @as(isize, @intCast(a.compl_sel)) + delta;
+    if (sel < 0) sel = n - 1;
+    if (sel >= n) sel = 0;
+    a.compl_sel = @intCast(sel);
+    app_mod.invalidate(a, a.window.hwnd);
+}
+
+/// Fire a definition request for the caret symbol (F12 / palette).
+pub fn requestDefinition(a: *App) void {
+    const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    const s = serverForPath(a, path) orelse return;
+    const buf = a.workspace.buffer;
+    const lc = buf.byteToLineCol(a.workspace.editor.cursor);
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| a.allocator.free(h);
+    const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
+    const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
+    a.lsp_def_req = client_mod.nextDefSerial();
+    s.client.definition(a.lsp_def_req, path, @intCast(lc.line), col16) catch {};
+}
+
+/// Land a definition answer: open the target file and jump to line/col.
+fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void {
+    if (path.len == 0) return;
+    editor_manager.openFile(a, path) catch return;
+    const buf = a.workspace.buffer;
+    const target_line = @min(line, buf.lineCount() -| 1);
+    const line_start = buf.lineColToByte(target_line, 0);
+    const line_len = buf.lineLenNoNewline(target_line);
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| a.allocator.free(h);
+    const content = buf.lineContentBig(target_line, &lb, &lb_heap);
+    const col_byte = protocol.byteToUtf16Units(content[0..@min(col16, @as(u32, @intCast(line_len)))]);
+    a.workspace.editor.clearExtraCursors();
+    a.workspace.editor.cursor = line_start + col_byte;
+    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    @import("../viewport.zig").jumpToLineNoAnchor(a, target_line);
+    if (a.window.hwnd) |h| {
+        editor_manager.updateTitle(a, h);
+        app_mod.invalidate(a, h);
+    }
+}
+
+/// Auto-complete trigger from the typing path: a word char or "." (after
+/// the caret) opens/refreshes the popup; anything else closes it. The
+/// server not running / non-LSP files are silent no-ops.
+pub fn onTextTyped(a: *App, cp: u16) void {
+    const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    if (!isLspPath(a, path)) return;
+    if (a.overlay.kind != .none) return; // modal owns the keys
+    const is_word = (cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z') or
+        (cp >= '0' and cp <= '9') or cp == '_' or cp == '$' or cp == '.';
+    if (!is_word) {
+        closeCompletion(a, a.window.hwnd);
+        return;
+    }
+    requestCompletion(a);
 }
 
 /// WM notify (diagnostics/hover arrived): drain now — keeps the UI

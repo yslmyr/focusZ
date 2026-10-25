@@ -710,6 +710,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             editor_manager.newUntitledBuffer(a) catch {};
         },
         .cursor_go_back => @import("history.zig").goBack(a, hwnd),
+        .lsp_goto_definition => @import("lsp/manager.zig").requestDefinition(a),
+        .lsp_completion_trigger => @import("lsp/manager.zig").requestCompletion(a),
         .lsp_hover => {
             const lsp = @import("lsp/manager.zig");
             const slot_path = a.workspace.slots.items[a.workspace.active].path orelse return;

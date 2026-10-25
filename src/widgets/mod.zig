@@ -77,6 +77,40 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
     // The build panel is also a passive receiver: while it is visible it owns
     // the pointer inside its strip, without stealing the keyboard.
     if (build_panel.handleEvent(a, ev)) return true;
+    // Completion popup (report: auto-complete): navigation keys are
+    // consumed while open; ANY other key (typing) falls through and keeps
+    // the popup, whose list re-filters via the re-request path. Mouse and
+    // modal transitions close it.
+    if (a.compl_open) {
+        const lsp = @import("../lsp/manager.zig");
+        if (ev.kind == .keyboard and ev.pressed) {
+            switch (ev.key) {
+                .arrow_up => {
+                    lsp.moveCompletionSel(a, -1);
+                    return true;
+                },
+                .arrow_down => {
+                    lsp.moveCompletionSel(a, 1);
+                    return true;
+                },
+                .enter, .tab => {
+                    lsp.acceptCompletion(a, a.window.hwnd);
+                    return true;
+                },
+                .escape => {
+                    lsp.closeCompletion(a, a.window.hwnd);
+                    return true;
+                },
+                .arrow_left, .arrow_right, .page_up, .page_down, .home, .end => {
+                    lsp.closeCompletion(a, a.window.hwnd); // caret moved away
+                },
+                else => {},
+            }
+        }
+        if (ev.kind == .mouse_button and ev.pressed) {
+            lsp.closeCompletion(a, a.window.hwnd); // click = dismiss
+        }
+    }
     return switch (ev.kind) {
         .keyboard => keyEvent(a, ev),
         .text_input => editors.handleText(a, @intCast(ev.utf32)),

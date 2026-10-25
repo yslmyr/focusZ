@@ -18,6 +18,7 @@ const lineHeight = viewport.lineHeight;
 const padLeft = viewport.padLeft;
 const padTop = viewport.padTop;
 const textOriginX = viewport.textOriginX;
+const caretClientPos = @import("caret.zig").caretClientPos;
 const measurePrefix = viewport.measurePrefix;
 const displayPath = app_mod.displayPath;
 const paneCount = viewport.paneCount;
@@ -97,12 +98,40 @@ fn drawLspGutterMark(a: *App, line: usize, y: f32, lh: f32) void {
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const diag = @import("../lsp/manager.zig").diagsFor(a, path) orelse return;
     var worst: u8 = 5;
+    var msg_start: u32 = 0;
+    var msg_end: u32 = 0;
     for (diag.diags[0..diag.count]) |d| {
-        if (d.line == line and d.severity < worst) worst = d.severity;
+        if (d.line == line and d.severity < worst) {
+            worst = d.severity;
+            msg_start = d.col_utf16;
+            msg_end = d.end_col_utf16;
+        }
     }
     if (worst > 4) return;
-    const brush = if (worst == 1) a.renderer.cursor_brush else a.renderer.selection_brush;
+    const brush = if (worst == 1) a.renderer.cursor_brush else a.renderer.ui_warning_brush;
     a.renderer.fillRect(a.layout.draw_x0 + 1.0, y + 2.0, 3.0, lh - 4.0, brush);
+    // SQUIGGLE SUBSTITUTE: a 2px underline across the diagnostic range
+    // (a true wavy line needs per-pixel work; a solid bar reads fine and
+    // survives the strip cache — drawn outside it like the gutter mark).
+    // Unwrapped mode only: wrapped rows would need per-segment range
+    // clipping (the gutter bar covers those).
+    if (a.layout.line_wrap) return;
+    const buf = a.workspace.buffer;
+    const line_start = buf.lineColToByte(line, 0);
+    const line_len = buf.lineLenNoNewline(line);
+    if (line_len == 0) return;
+    var lb: [8192]u8 = undefined;
+    var lb_heap: ?[]u8 = null;
+    defer if (lb_heap) |h| buf.allocator.free(h);
+    const content = buf.lineContentBig(line, &lb, &lb_heap);
+    const protocol = @import("../lsp/protocol.zig");
+    const s_byte = line_start + protocol.utf16UnitsToByte(content[0..@min(line_len, @as(usize, @intCast(msg_start)))], msg_start);
+    const e_byte = line_start + protocol.utf16UnitsToByte(content[0..@min(line_len, @as(usize, @intCast(@max(msg_end, msg_start + 1))))], @max(msg_end, msg_start + 1));
+    const proto_x = @import("../viewport.zig").measurePrefixBytes(a, line_start, s_byte - line_start);
+    const proto_x1 = @import("../viewport.zig").measurePrefixBytes(a, line_start, e_byte - line_start);
+    const x0 = textOriginX(a) + proto_x;
+    const x1 = @max(textOriginX(a) + proto_x1, x0 + 6.0);
+    a.renderer.fillRect(x0, y + lh - 2.0, x1 - x0, 2.0, brush);
 }
 
 const SegTokensCtx = struct { content: []const u8, s: usize, e: usize };
@@ -578,5 +607,43 @@ pub fn drawPaneScrollbar(a: *App, active: bool) void {
         _ = sbOpacity(
             a,
         ); // keep the fade state machine ticking
+    }
+}
+
+/// LSP completion popup (report: auto-complete): a bordered label list
+/// anchored at the CARET (caretClientPos is the IME anchor — same spot),
+/// growing DOWN; the selected row carries the cursor brush. Bounded to
+/// the client bottom minus one row.
+pub fn drawCompletionPopup(a: *App, wpx: i32, hpx: i32) void {
+    const lh = lineHeight(a);
+    const pos = caretClientPos(a);
+    const pad = 4.0 * a.renderer.dpi_scale;
+    const visible = @min(a.compl_count, 8);
+    const row_h = lh;
+    var max_w: f32 = 10.0 * a.renderer.dpi_scale;
+    for (a.compl_labels[0..a.compl_count]) |label| {
+        max_w = @max(max_w, a.renderer.measureText(label) + 2.0 * pad);
+    }
+    const box_w = @min(max_w, @as(f32, @floatFromInt(wpx)) - 8.0);
+    const box_h = @as(f32, @floatFromInt(visible)) * row_h + 2.0 * pad;
+    var bx: f32 = @floatFromInt(pos.x);
+    var by: f32 = @floatFromInt(pos.y);
+    by += lh;
+    if (bx + box_w > @as(f32, @floatFromInt(wpx))) bx = @as(f32, @floatFromInt(wpx)) - box_w - 2.0;
+    const bottom_room = @as(f32, @floatFromInt(hpx)) - by - viewport.statusBarHeight(a) - 8.0;
+    if (box_h > bottom_room) by = @max(@as(f32, @floatFromInt(pos.y)) - box_h, 2.0); // flip above the caret
+
+    a.renderer.fillRoundRectArgb(bx, by, box_w, box_h, 6.0 * a.renderer.dpi_scale, 0xF2 << 24 | (a.theme.overlay_bg & 0x00FFFFFF));
+    a.renderer.fillRect(bx, by, box_w, 1.0, a.renderer.gutter_brush);
+
+    const scroll: usize = if (a.compl_sel >= visible) a.compl_sel - visible + 1 else 0;
+    var i: usize = scroll;
+    while (i < a.compl_count and i - scroll < visible) : (i += 1) {
+        const row_y = by + pad + @as(f32, @floatFromInt(i - scroll)) * row_h;
+        if (i == a.compl_sel) {
+            a.renderer.fillRect(bx + 1.0, row_y, box_w - 2.0, row_h, a.renderer.selection_brush);
+        }
+        const brush = if (i == a.compl_sel) a.renderer.white_brush else a.renderer.line_no_brush;
+        _ = a.renderer.drawText(a.compl_labels[i], bx + pad, row_y + (row_h - lh) * 0.5, brush);
     }
 }

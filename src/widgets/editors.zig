@@ -106,6 +106,11 @@ pub fn handleText(a: *App, cp: u16) bool {
                 std.debug.print("insertText failed: {}\n", .{e});
             };
             editor_manager.afterEdit(a, hwnd);
+            // Auto-complete trigger (report: auto-complete): after a
+            // printable char lands, ask the server for completions at the
+            // caret (a word char or '.' opens/refreshes the popup; any
+            // other char closes it).
+            @import("../lsp/manager.zig").onTextTyped(a, cp);
         }
     }
     return true;

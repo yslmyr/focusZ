@@ -41,6 +41,10 @@ fn absPathInto(path: []const u8, out: []u8) ?[]const u8 {
 
 pub const max_diags_per_doc: usize = 128;
 pub const max_diag_msg: usize = 240;
+pub const max_compl_items: usize = 256;
+
+/// One completion label (points into the client's private arena).
+pub const ComplLabel = struct { off: u32, len: u16 };
 
 /// One diagnostic, already converted from LSP shape: 0-based line, UTF-16
 /// column/range (converted to bytes later, when the buffer is at hand).
@@ -88,6 +92,19 @@ pub const Client = struct {
     hover_text: [1024]u8 = undefined,
     hover_len: u16 = 0,
     hover_serial: u64 = 0, // request serial this text answers
+
+    /// Definition answer slots (kind-tagged id 2000-2999).
+    def_found: bool = false,
+    def_path: [521:0]u8 = @splat(0),
+    def_line: u32 = 0,
+    def_col: u32 = 0,
+    def_serial: u64 = 0,
+
+    /// Completion answer slots (kind-tagged id 3000+).
+    compl_items: [max_compl_items]ComplLabel = undefined,
+    compl_count: usize = 0,
+    compl_arena: []u8 = &.{},
+    compl_serial: u64 = 0,
 
     notify_hwnd: w.HWND = null,
     on_diags_msg: u32 = 0, // posted when diagnostics arrive
@@ -370,6 +387,21 @@ pub const Client = struct {
     /// Fire a hover request; the reader thread stores the result and bumps
     /// hover_serial — the UI matches serials (stale answers dropped).
     pub fn hover(self: *Client, serial: u64, path: []const u8, line: u32, col_utf16: u32) !void {
+        try self.positionRequest(serial, "textDocument/hover", path, line, col_utf16);
+    }
+
+    /// Fire a definition request (id 2000-2999; response lands in the
+    /// def_* slots via the reader thread).
+    pub fn definition(self: *Client, serial: u64, path: []const u8, line: u32, col_utf16: u32) !void {
+        try self.positionRequest(serial, "textDocument/definition", path, line, col_utf16);
+    }
+
+    /// Fire a completion request (id 3000+; response is a label list).
+    pub fn completion(self: *Client, serial: u64, path: []const u8, line: u32, col_utf16: u32) !void {
+        try self.positionRequest(serial, "textDocument/completion", path, line, col_utf16);
+    }
+
+    fn positionRequest(self: *Client, serial: u64, method: []const u8, path: []const u8, line: u32, col_utf16: u32) !void {
         var abs_buf: [2048]u8 = undefined;
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
@@ -384,7 +416,7 @@ pub const Client = struct {
         try js.objectField("id");
         try js.write(serial); // the id IS the serial: responses self-match
         try js.objectField("method");
-        try js.write("textDocument/hover");
+        try js.write(method);
         try js.objectField("params");
         try js.beginObject();
         try js.objectField("textDocument");
@@ -512,7 +544,9 @@ pub const Client = struct {
             return;
         }
 
-        // RESPONSE: the id self-describes (initialize=1, hover=serial).
+        // RESPONSE: the id range self-describes the request kind
+        // (1=initialize; 1000-1999 hover; 2000-2999 definition;
+        // 3000+ completion — see the serial sources below).
         const id_v = obj.get("id") orelse return;
         const id: i64 = switch (id_v) {
             .integer => |i| i,
@@ -531,7 +565,7 @@ pub const Client = struct {
             self.state = .running;
             return;
         }
-        if (id >= 1000) {
+        if (id >= 1000 and id < 2000) {
             // Hover answer: extract plain-ish text (first content value;
             // markdown left as-is — the notify renderer shows it raw).
             var text: []const u8 = "";
@@ -551,7 +585,137 @@ pub const Client = struct {
             if (self.notify_hwnd) |h| {
                 _ = platform.postMessage(h, self.on_diags_msg, 1, 0);
             }
+            return;
         }
+        if (id >= 2000 and id < 3000) {
+            // Definition answer: Location | Location[] | LocationLink[] —
+            // take the FIRST location, store (path, line, utf16 col).
+            var path_buf: [521:0]u8 = @splat(0);
+            var line: u32 = 0;
+            var col: u32 = 0;
+            var found = false;
+            if (obj.get("result")) |res| {
+                found = extractFirstLocation(res, &path_buf, &line, &col);
+            }
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            self.def_found = found;
+            if (found) {
+                @memcpy(&self.def_path, &path_buf);
+                self.def_line = line;
+                self.def_col = col;
+            }
+            self.def_serial = @intCast(id);
+            if (self.notify_hwnd) |h| {
+                _ = platform.postMessage(h, self.on_diags_msg, 2, 0);
+            }
+            return;
+        }
+        if (id >= 3000) {
+            // Completion answer: result.items[].label strings — copy up to
+            // max_compl_items labels into the private arena block.
+            var labels: [max_compl_items][]const u8 = undefined;
+            var count: usize = 0;
+            var incomplete = false;
+            if (obj.get("result")) |res| {
+                switch (res) {
+                    .array => |a| {
+                        // bare array of items
+                        for (a.items) |item| {
+                            if (count >= max_compl_items) break;
+                            if (item == .object) {
+                                if (item.object.get("label")) |l| {
+                                    if (l == .string) {
+                                        labels[count] = l.string;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .object => |o| {
+                        if (o.get("isIncomplete")) |inc| {
+                            if (inc == .bool) incomplete = inc.bool;
+                        }
+                        if (o.get("items")) |items| {
+                            if (items == .array) {
+                                for (items.array.items) |item| {
+                                    if (count >= max_compl_items) break;
+                                    if (item == .object) {
+                                        if (item.object.get("label")) |l| {
+                                            if (l == .string) {
+                                                labels[count] = l.string;
+                                                count += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+            // Arena: one block holding every label; items reference it.
+            var total: usize = 0;
+            for (labels[0..count]) |l| total += l.len;
+            const arena = self.alloc.alloc(u8, total) catch return;
+            var items: [max_compl_items]ComplLabel = undefined;
+            var off: usize = 0;
+            for (labels[0..count], 0..) |l, i| {
+                @memcpy(arena[off..][0..l.len], l);
+                items[i] = .{ .off = @intCast(off), .len = @intCast(l.len) };
+                off += l.len;
+            }
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            // Free the PREVIOUS arena only now (its labels may have been
+            // read by the UI between harvests).
+            if (self.compl_arena.len > 0) self.alloc.free(self.compl_arena);
+            self.compl_arena = arena;
+            for (items[0..count], 0..) |item, i| self.compl_items[i] = item;
+            self.compl_count = count;
+            self.compl_serial = @intCast(id);
+            if (self.notify_hwnd) |h| {
+                _ = platform.postMessage(h, self.on_diags_msg, 3, 0);
+            }
+        }
+    }
+
+    /// Parse the definition result's FIRST location from any of the three
+    /// legal shapes (Location, Location[], LocationLink[]).
+    fn extractFirstLocation(res: std.json.Value, path_buf: *[521:0]u8, out_line: *u32, out_col: *u32) bool {
+        const proto = @import("protocol.zig");
+        var loc: ?std.json.ObjectMap = null;
+        switch (res) {
+            .object => |o| {
+                if (o.get("uri") != null) loc = o else if (o.get("targetUri") != null) loc = o;
+            },
+            .array => |a| {
+                if (a.items.len > 0 and a.items[0] == .object) {
+                    const first = a.items[0].object;
+                    if (first.get("uri") != null or first.get("targetUri") != null) loc = first;
+                }
+            },
+            else => {},
+        }
+        const l = loc orelse return false;
+        const uri_v = l.get("uri") orelse l.get("targetUri") orelse return false;
+        if (uri_v != .string) return false;
+        _ = proto.uriToPath(uri_v.string, path_buf) orelse return false;
+        const range_v = l.get("range") orelse l.get("targetSelectionRange") orelse return false;
+        if (range_v != .object) return false;
+        if (range_v.object.get("start")) |st| {
+            if (st == .object) {
+                if (st.object.get("line")) |ln| {
+                    if (ln == .integer) out_line.* = @intCast(@max(0, ln.integer));
+                }
+                if (st.object.get("character")) |ch| {
+                    if (ch == .integer) out_col.* = @intCast(@max(0, ch.integer));
+                }
+            }
+        }
+        return true;
     }
 
     fn extractHoverText(v: std.json.Value) []const u8 {
@@ -729,13 +893,61 @@ pub const Client = struct {
         self.hover_len = 0;
         return n;
     }
+
+    /// Take the definition answer for `serial` (false = none / stale).
+    pub fn takeDefinition(self: *Client, serial: u64, out_path: []u8, out_line: *u32, out_col: *u32) bool {
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
+        if (!self.def_found or self.def_serial != serial) return false;
+        const n = @min(std.mem.sliceTo(&self.def_path, 0).len, out_path.len - 1);
+        @memcpy(out_path[0..n], self.def_path[0..n]);
+        out_path[n] = 0;
+        out_line.* = self.def_line;
+        out_col.* = self.def_col;
+        self.def_found = false;
+        return true;
+    }
+
+    /// Drain the completion answer for `serial` into caller-owned storage
+    /// (labels copied into `arena`, which the caller frees on close/re-request).
+    /// Returns the label count (0 = none / stale).
+    pub fn takeCompletion(self: *Client, serial: u64, arena: *[]u8, items: *[max_compl_items]ComplLabel) usize {
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
+        if (self.compl_serial != serial) return 0;
+        const block = self.alloc.dupe(u8, self.compl_arena) catch return 0;
+        for (self.compl_items[0..self.compl_count], 0..) |*item, i| items[i] = item.*;
+        const n = self.compl_count;
+        arena.* = block;
+        // Consumer owns the copy now; drop our reference to avoid double-free.
+        self.compl_arena = &.{};
+        self.compl_count = 0;
+        return n;
+    }
 };
 
-/// Serial source for hover requests (ids >= 1000 are hover answers).
+/// Serial sources, kind-tagged by range: hover 1000-1999, definition
+/// 2000-2999, completion 3000-3999 (each wraps within its band).
 var hover_serial_source: u64 = 1000;
+var def_serial_source: u64 = 2000;
+var compl_serial_source: u64 = 3000;
+
 pub fn nextHoverSerial() u64 {
     hover_serial_source += 1;
+    if (hover_serial_source >= 2000) hover_serial_source = 1001;
     return hover_serial_source;
+}
+
+pub fn nextDefSerial() u64 {
+    def_serial_source += 1;
+    if (def_serial_source >= 3000) def_serial_source = 2001;
+    return def_serial_source;
+}
+
+pub fn nextComplSerial() u64 {
+    compl_serial_source += 1;
+    if (compl_serial_source >= 4000) compl_serial_source = 3001;
+    return compl_serial_source;
 }
 
 /// Probe the machine for a runnable TypeScript server command line
