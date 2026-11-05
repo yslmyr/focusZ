@@ -93,9 +93,20 @@ fn renderGutterNumIntoStrip(a: *App, ctx: GutterNumCtx) void {
 /// LSP diagnostic mark on the gutter's left edge (severity color bar) —
 /// drawn OUTSIDE the cached number strip (content-keyed; diagnostics
 /// change without the number changing). Called by both row loops.
+/// The file THIS pane is showing (review 2026-11-04 P1): paint loops set
+/// a.workspace.buffer per pane without touching workspace.active — reading
+/// `active` here painted the ACTIVE file's diagnostic marks onto EVERY
+/// split pane. Shared buffers (split slots) resolve to the same file.
+fn panePathFor(a: *App) ?[]const u8 {
+    const buf = a.workspace.buffer;
+    for (a.workspace.slots.items) |*slot| {
+        if (slot.buffer == buf) return slot.path;
+    }
+    return null;
+}
+
 fn drawLspGutterMark(a: *App, line: usize, y: f32, lh: f32) void {
-    if (a.workspace.slots.items.len <= a.workspace.active) return;
-    const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    const path = panePathFor(a) orelse return;
     const diag = @import("../lsp/manager.zig").diagsFor(a, path) orelse return;
     var worst: u8 = 5;
     var msg_start: u32 = 0;

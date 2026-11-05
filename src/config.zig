@@ -305,6 +305,18 @@ pub fn loadConfig(a: *App) void {
     defer cfg.build_key_bindings.deinit(alloc);
     // heap strings in defaults; command entries were already moved into App
     defer freeDefaultsStrings(alloc, &cfg.build_defaults);
+    // LSP definition strings (review 2026-11-04 P1): the App table holds
+    // its OWN copies (lsp_cfg_owned), so free the parse-side strings here —
+    // the old code never released this table, leaking on every reload.
+    defer {
+        for (cfg.lsp_defs.items) |ld| {
+            if (ld.name.len > 0) alloc.free(ld.name);
+            if (ld.command.len > 0) alloc.free(ld.command);
+            if (ld.extensions.len > 0) alloc.free(ld.extensions);
+            if (ld.language_id.len > 0) alloc.free(ld.language_id);
+        }
+        cfg.lsp_defs.deinit(alloc);
+    }
 
     var loaded_any = false;
     // Global candidates: exe-dir ABSOLUTE paths first — the comment always
@@ -438,19 +450,24 @@ pub fn loadConfig(a: *App) void {
         if (a.lsp_cfg_count >= a.lsp_cfg_defs.len or ld.command.len == 0) continue;
         const di = a.lsp_cfg_count;
         const d = &a.lsp_cfg_defs[di];
-        d.* = .{
-            .name = ld.name,
-            .language_id = if (ld.language_id.len > 0) ld.language_id else ld.name,
-            .command = ld.command,
-            .exts = &.{},
-            .init_options_key = null,
-        };
-        // Owned copies for free-on-reload bookkeeping.
+        // OWNED copies are the definition's strings now (review 2026-11-04
+        // P1): the old code pointed d.name/command/language_id straight at
+        // cfg.lsp_defs' strings AND never freed that table — a leak per
+        // reload, and the moment anyone "fixed" the free the pointers would
+        // dangle. cfg.lsp_defs is deep-freed at the end of loadConfig now.
         a.lsp_cfg_owned[di] = @splat(&.{});
         a.lsp_cfg_owned[di][0] = alloc.dupe(u8, ld.name) catch &.{};
         a.lsp_cfg_owned[di][1] = alloc.dupe(u8, ld.command) catch &.{};
-        a.lsp_cfg_owned[di][2] = alloc.dupe(u8, ld.extensions) catch &.{};
-        a.lsp_cfg_owned[di][3] = alloc.dupe(u8, d.language_id) catch &.{};
+        if (ld.language_id.len > 0) {
+            a.lsp_cfg_owned[di][3] = alloc.dupe(u8, ld.language_id) catch &.{};
+        }
+        d.* = .{
+            .name = a.lsp_cfg_owned[di][0],
+            .language_id = if (ld.language_id.len > 0) a.lsp_cfg_owned[di][3] else a.lsp_cfg_owned[di][0], // defaults to name (freed once, via [0])
+            .command = a.lsp_cfg_owned[di][1],
+            .exts = &.{},
+            .init_options_key = null,
+        };
         // Ext slices into per-App storage (STABLE — not the loop's stack).
         var en: usize = 0;
         var it = std.mem.splitScalar(u8, ld.extensions, ';');

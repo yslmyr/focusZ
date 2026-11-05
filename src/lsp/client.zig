@@ -18,24 +18,35 @@ const platform = @import("../platform/mod.zig");
 const protocol = @import("protocol.zig");
 const w = @import("../c.zig").w;
 
+/// Cached CWD (filled once — focusZ never changes its own working
+/// directory; UI-thread callers only). Keeps absPathInto cheap enough for
+/// per-gutter-row lookups.
+var cwd_cache: [1024]u8 = undefined;
+var cwd_cache_len: usize = 0;
+
 /// LSP URIs must be ABSOLUTE (a relative rootUri makes the TS server fail
 /// initialize with ENOENT — seen live). Joins the CWD when needed.
-fn absPathInto(path: []const u8, out: []u8) ?[]const u8 {
-    if (path.len > 1 and path[1] == ':' and (path[2] == '/' or path[2] == '\\')) {
+/// REVIEW 2026-11-04 P0-4: this is also the canonical PATH KEY — diagnostics
+/// arrive under absolute URIs, so every registry/version-slot lookup must
+/// pass the absolute form or relative-opened files never match.
+pub fn absPathInto(path: []const u8, out: []u8) ?[]const u8 {
+    if (path.len > 2 and path[1] == ':' and (path[2] == '/' or path[2] == '\\')) {
         if (path.len > out.len) return null;
         @memcpy(out[0..path.len], path);
         return out[0..path.len];
     }
-    var cwd_w: [1024]u16 = undefined;
-    const n = platform.getCurrentDirectory(1024, &cwd_w);
-    if (n == 0 or n >= 1024) return null;
-    var cwd_u8: [1024]u8 = undefined;
-    const cwd_len = std.unicode.utf16LeToUtf8(&cwd_u8, cwd_w[0..n]) catch return null;
-    const total = cwd_len + 1 + path.len;
+    if (cwd_cache_len == 0) {
+        var cwd_w: [1024]u16 = undefined;
+        const n = platform.getCurrentDirectory(1024, &cwd_w);
+        if (n == 0 or n >= 1024) return null;
+        cwd_cache_len = std.unicode.utf16LeToUtf8(&cwd_cache, cwd_w[0..n]) catch return null;
+    }
+    const cwd = cwd_cache[0..cwd_cache_len];
+    const total = cwd.len + 1 + path.len;
     if (total > out.len) return null;
-    @memcpy(out[0..cwd_len], cwd_u8[0..cwd_len]);
-    out[cwd_len] = '\\';
-    @memcpy(out[cwd_len + 1 ..][0..path.len], path);
+    @memcpy(out[0..cwd.len], cwd);
+    out[cwd.len] = '\\';
+    @memcpy(out[cwd.len + 1 ..][0..path.len], path);
     return out[0..total];
 }
 
@@ -289,12 +300,24 @@ pub const Client = struct {
         }
     }
 
+    /// Version we last SENT for `path` (null = unknown/closed). Reader
+    /// thread reads this against UI-thread writes; the i64 loads stay on
+    /// one aligned word, and either ordering only ever skips a filter —
+    /// never corrupts state (review P1: the version filter itself).
+    fn knownDocVersion(path: []const u8) ?i64 {
+        if (!doc_versions_inited) return null;
+        for (&doc_versions) |*d| {
+            if (d.len != 0 and std.ascii.eqlIgnoreCase(d.path[0..d.len], path)) return d.version;
+        }
+        return null;
+    }
+
     pub fn documentOpened(self: *Client, path: []const u8, language_id: []const u8, text: []const u8) !void {
         var abs_buf: [2048]u8 = undefined;
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
-        const slot = versionSlot(path);
+        const slot = versionSlot(path_abs); // absolute key (P0-4)
         slot.version = 1;
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
@@ -321,7 +344,7 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try self.send(out.written(), false);
-        self.markOpened(path);
+        self.markOpened(path_abs); // absolute key (P0-4)
     }
 
     /// Has this server seen didOpen for `path`? (case-insensitive — the
@@ -329,9 +352,11 @@ pub const Client = struct {
     /// The static version slots can't answer this: didChange creates them
     /// too. manager.tick self-heals missed didOpens against this list.
     pub fn knowsDocument(self: *Client, path: []const u8) bool {
+        var kb: [2048]u8 = undefined;
+        const key = absPathInto(path, &kb) orelse path; // absolute key (P0-4)
         for (self.opened_paths[0..self.opened_count]) |*p| {
             const plen = std.mem.indexOfScalar(u8, p, 0) orelse p.len;
-            if (std.ascii.eqlIgnoreCase(p[0..plen], path)) return true;
+            if (std.ascii.eqlIgnoreCase(p[0..plen], key)) return true;
         }
         return false;
     }
@@ -364,7 +389,7 @@ pub const Client = struct {
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
-        const slot = versionSlot(path);
+        const slot = versionSlot(path_abs); // absolute key (P0-4)
         slot.version += 1;
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
@@ -401,7 +426,7 @@ pub const Client = struct {
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
-        clearVersionSlot(path);
+        clearVersionSlot(path_abs); // absolute key (P0-4)
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -421,7 +446,7 @@ pub const Client = struct {
         try js.endObject();
         try js.endObject();
         try self.send(out.written(), false);
-        self.unmarkOpened(path);
+        self.unmarkOpened(path_abs); // absolute key (P0-4)
     }
 
     /// Fire a hover request; the reader thread stores the result and bumps
@@ -476,6 +501,14 @@ pub const Client = struct {
         try self.send(out.written(), false);
     }
 
+    /// True while the transport can still carry messages (the reader
+    /// flips state to .stopped on EOF — the server died). manager uses this
+    /// to recycle dead instances instead of reusing them forever (review
+    /// 2026-11-04 P0-3).
+    pub fn isAlive(self: *Client) bool {
+        return self.state != .stopped;
+    }
+
     // ---- raw send ----
 
     fn frame(bytes: []const u8, out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator) !void {
@@ -503,7 +536,10 @@ pub const Client = struct {
             return;
         }
         if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
-            _ = platform.writePipe(self.proc.stdin_write, buf.items);
+            // UI-side sends get a generous bound: normal servers answer
+            // instantly, and 2s caps the worst freeze a stuck server can
+            // cause (the old unbounded write could hang the editor).
+            _ = platform.writePipe(self.proc.stdin_write, buf.items, 2000);
         }
     }
 
@@ -598,7 +634,7 @@ pub const Client = struct {
             platform.acquireSrwLockExclusive(&self.write_lock);
             const pending = self.pending_out.items;
             if (self.proc.stdin_write != null and pending.len > 0) {
-                _ = platform.writePipe(self.proc.stdin_write, pending);
+                _ = platform.writePipe(self.proc.stdin_write, pending, 2000);
             }
             self.pending_out.clearRetainingCapacity();
             platform.releaseSrwLockExclusive(&self.write_lock);
@@ -810,7 +846,25 @@ pub const Client = struct {
             js.write(@as(?u8, null)) catch return; // JSON null
         }
         js.endObject() catch return;
-        self.send(out.written(), false) catch {};
+        // P0-2 (final form): write the reply IMMEDIATELY — tsserver is
+        // timing-sensitive about its workspace/configuration pull (a
+        // 50ms-late answer made it silently drop every later didChange),
+        // so queueing for another thread is not an option. The pipe write
+        // itself is BOUNDED (500ms): a live-but-stuck server cancels the
+        // write instead of freezing this reader thread forever while it
+        // holds the write lock (the old unbounded WriteFile deadlock).
+        var fbuf: std.ArrayListUnmanaged(u8) = .empty;
+        defer fbuf.deinit(self.alloc);
+        frame(out.written(), &fbuf, self.alloc) catch return;
+        platform.acquireSrwLockExclusive(&self.write_lock);
+        defer platform.releaseSrwLockExclusive(&self.write_lock);
+        if (self.state == .starting) {
+            self.pending_out.appendSlice(self.alloc, fbuf.items) catch {};
+            return;
+        }
+        if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
+            _ = platform.writePipe(self.proc.stdin_write, fbuf.items, 500);
+        }
     }
 
     fn handleDiagnostics(self: *Client, params: ?std.json.Value) void {
@@ -825,7 +879,17 @@ pub const Client = struct {
         doc.path_len = @intCast(@min(path.len, doc.path.len - 1));
         @memcpy(doc.path[0..doc.path_len], path[0..doc.path_len]);
         if (p.object.get("version")) |v| {
-            if (v == .integer) doc.version = v.integer;
+            if (v == .integer) {
+                doc.version = v.integer;
+                // Stale-publish filter (review 2026-11-04 P1): drop answers
+                // for versions older than the one we last sent, instead of
+                // letting late pre-edit diagnostics overwrite fresher ones.
+                if (doc.version >= 1) {
+                    if (knownDocVersion(path)) |cur| {
+                        if (doc.version < cur) return;
+                    }
+                }
+            }
         }
         if (p.object.get("diagnostics")) |d| {
             if (d == .array) {

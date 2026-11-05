@@ -393,13 +393,37 @@ pub fn readPipeBlocking(h: w.HANDLE, buf: []u8) usize {
     return got;
 }
 
-/// Write bytes to the child's stdin. False = the child is gone.
-pub fn writePipe(h: w.HANDLE, bytes: []const u8) bool {
+/// Write bytes to the child's stdin, waiting at most `timeout_ms` per
+/// chunk. False = the child is gone OR the pipe stayed full past the
+/// deadline (a live-but-stuck server). The stdin pipe is created
+/// FILE_FLAG_OVERLAPPED, so a full pipe CANCELS instead of blocking
+/// forever — the old unbounded WriteFile could pin the caller for eternity
+/// while it held the client's write lock, freezing both the reader thread
+/// and every UI-side send (review 2026-11-04 P0-2).
+pub fn writePipe(h: w.HANDLE, bytes: []const u8, timeout_ms: u32) bool {
+    const ev = w.CreateEventW(null, 0, 0, null);
+    if (ev == null) return false;
+    defer _ = closeHandle(ev);
     var off: usize = 0;
     while (off < bytes.len) {
+        var ovl = std.mem.zeroes(w.OVERLAPPED);
+        ovl.hEvent = ev;
         var written: w.DWORD = 0;
         const chunk = @min(bytes.len - off, 1 << 16);
-        if (w.WriteFile(h, bytes.ptr + off, @intCast(chunk), &written, null) == 0 or written == 0) return false;
+        if (writeHandle(h, bytes.ptr + off, @intCast(chunk), &written, &ovl) != 0) {
+            // Completed synchronously (buffer had room).
+            off += written;
+            continue;
+        }
+        if (w.GetLastError() != w.ERROR_IO_PENDING) return false; // broken pipe
+        if (w.WaitForSingleObject(ev, timeout_ms) != w.WAIT_OBJECT_0) {
+            // Server not draining: cancel so the kernel drops our stack
+            // OVERLAPPED reference, then report failure (caller drops the
+            // message — the alternative was an unbounded hang).
+            _ = w.CancelIoEx(h, &ovl);
+            return false;
+        }
+        if (w.GetOverlappedResult(h, &ovl, &written, 0) == 0 or written == 0) return false;
         off += written;
     }
     return true;
@@ -461,7 +485,11 @@ pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioPro
             const name = std.fmt.bufPrint(&name8, "\\\\.\\pipe\\focusZ_lsp_{d}_{d}_{d}", .{ w.GetCurrentProcessId(), name_suffix, serial }) catch return null;
             var name_buf: [96:0]u16 = undefined;
             if ((wchar_mod.toUtf16Z(name_buf[0..], name) catch null) == null) return null;
-            const open_mode: u32 = if (inbound) w.PIPE_ACCESS_INBOUND else w.PIPE_ACCESS_OUTBOUND;
+            // The OUTBOUND (our stdin write) end is opened overlapped so
+            // writePipe can bound its waits (review 2026-11-04 P0-2: a
+            // live-but-stuck server must not freeze a writer forever).
+            // The inbound read end stays a plain blocking pipe.
+            const open_mode: u32 = if (inbound) w.PIPE_ACCESS_INBOUND else w.PIPE_ACCESS_OUTBOUND | w.FILE_FLAG_OVERLAPPED;
             const server = w.CreateNamedPipeW(
                 @ptrCast(name_buf[0..].ptr),
                 open_mode,

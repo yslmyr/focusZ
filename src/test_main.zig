@@ -1388,8 +1388,8 @@ test "pyright detection finds the volta layout and the server speaks" {
     try js.endObject();
     var hdr: [64]u8 = undefined;
     const h = std.fmt.bufPrint(&hdr, "Content-Length: {d}\r\n\r\n", .{out.written().len}) catch unreachable;
-    try std.testing.expect(platform.writePipe(proc.stdin_write, h));
-    try std.testing.expect(platform.writePipe(proc.stdin_write, out.written()));
+    try std.testing.expect(platform.writePipe(proc.stdin_write, h, 2000));
+    try std.testing.expect(platform.writePipe(proc.stdin_write, out.written(), 2000));
 
     // The FIRST bytes back must be a framed initialize response (capabili-
     // ties), not an error — the acceptance for a second-language handshake.

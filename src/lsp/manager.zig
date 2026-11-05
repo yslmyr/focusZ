@@ -189,6 +189,26 @@ fn rootFor(a: *App, path: []const u8) ?[]const u8 {
 /// Find a running server for (def, root), else lazily start one. Null =
 /// nothing found/detected for this language (caller skips silently).
 fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
+    // Recycle dead instances first (review 2026-11-04 P0-3): a crashed
+    // server's reader hits EOF and flips isAlive() false, but the corpse
+    // used to stay in the pool forever — later lookups kept returning it,
+    // sends were silently dropped, and the language went permanently dead
+    // (the pool cap made that self-amplifying across projects). Removing
+    // the corpse here lets the lazy-start below respawn a fresh process,
+    // and manager.tick's didOpen self-heal re-syncs its documents.
+    {
+        var i: usize = 0;
+        while (i < a.lsp_servers.items.len) {
+            const s = &a.lsp_servers.items[i];
+            if (s.client.isAlive()) {
+                i += 1;
+                continue;
+            }
+            s.client.deinit(); // joins the already-finished reader thread
+            a.allocator.destroy(s.client);
+            _ = a.lsp_servers.orderedRemove(i);
+        }
+    }
     for (a.lsp_servers.items) |*s| {
         if (s.matches(def, root)) return s;
     }
@@ -274,7 +294,7 @@ pub fn tick(a: *App) void {
     // The serial must be 0 for a retry to fire (it is cleared when the
     // empty answer is consumed, below).
     if (a.compl_retries > 0 and a.compl_request_serial == 0 and viewport.qpcNow() >= a.compl_retry_at) {
-        requestCompletion(a);
+        fireCompletion(a); // P1: retry must NOT re-arm the budget
     }
     // Debounced didChange flush.
     if (a.lsp_pending_path_len > 0) {
@@ -297,6 +317,21 @@ pub fn tick(a: *App) void {
             if (s.client.takeHover(a.lsp_hover_serial, &hbuf)) |n| {
                 a.lsp_hover_serial = 0;
                 if (n > 0) a.notify.push(hbuf[0..n]);
+            }
+        }
+        // Cross-file guard (review P1): if the active tab changed since the
+        // request fired, consume-and-drop the answer instead of popping a
+        // popup in (or installing labels for) the wrong document.
+        if (a.compl_request_serial != 0) {
+            var gbuf: [2048]u8 = undefined;
+            if (!complBelongsToActive(a, &gbuf)) {
+                var d_arena: []u8 = &.{};
+                var d_items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
+                if (s.client.takeCompletion(a.compl_request_serial, &d_arena, &d_items)) |_| {
+                    if (d_arena.len > 0) a.allocator.free(d_arena);
+                }
+                a.compl_request_serial = 0;
+                a.compl_retries = 0;
             }
         }
         // Completion harvest: null = answer still in flight; 0 = the server
@@ -357,6 +392,14 @@ pub fn tick(a: *App) void {
     if (drained_any) app_mod.invalidate(a, a.window.hwnd);
 }
 
+/// Absolute comparison key for diagnostics lookups (review 2026-11-04
+/// P0-4): diagnostics arrive under ABSOLUTE URIs while slots may carry
+/// relative paths (argv/session opens) — bare comparisons never matched,
+/// so relative-opened files silently had no diagnostics at all.
+fn diagKey(path: []const u8, buf: []u8) []const u8 {
+    return client_mod.absPathInto(path, buf) orelse path;
+}
+
 fn takeOne(a: *App, s: *Server, out: *client_mod.DocDiags) bool {
     for (a.lsp_diag_paths[0..a.lsp_diag_count]) |*p| {
         if (s.client.takeDiagnostics(p[0..pathLen(p)], out)) return true;
@@ -366,7 +409,10 @@ fn takeOne(a: *App, s: *Server, out: *client_mod.DocDiags) bool {
     for (a.workspace.slots.items) |slot| {
         const p = slot.path orelse continue;
         if (definitionFor(a, p)) |d| {
-            if (d == s.def and s.client.takeDiagnostics(p, out)) return true;
+            if (d != s.def) continue;
+            var ab: [2048]u8 = undefined;
+            const key = diagKey(p, &ab);
+            if (s.client.takeDiagnostics(key, out)) return true;
         }
     }
     return false;
@@ -456,15 +502,20 @@ pub fn onClose(a: *App, path: []const u8) void {
         }
         s.client.documentClosed(path) catch {};
     }
-    // Drop its diagnostics (swap-remove).
-    var i: usize = 0;
-    while (i < a.lsp_diag_count) {
-        if (std.ascii.eqlIgnoreCase(a.lsp_diag_paths[i][0..pathLen(&a.lsp_diag_paths[i])], path)) {
-            a.lsp_diag_count -= 1;
-            a.lsp_diag_paths[i] = a.lsp_diag_paths[a.lsp_diag_count];
-            a.lsp_diag_diags[i] = a.lsp_diag_diags[a.lsp_diag_count];
-        } else {
-            i += 1;
+    // Drop its diagnostics (swap-remove) — compare in absolute form
+    // (P0-4): the stored paths came from URIs and are always absolute.
+    {
+        var ab: [2048]u8 = undefined;
+        const key = diagKey(path, &ab);
+        var i: usize = 0;
+        while (i < a.lsp_diag_count) {
+            if (std.ascii.eqlIgnoreCase(a.lsp_diag_paths[i][0..pathLen(&a.lsp_diag_paths[i])], key)) {
+                a.lsp_diag_count -= 1;
+                a.lsp_diag_paths[i] = a.lsp_diag_paths[a.lsp_diag_count];
+                a.lsp_diag_diags[i] = a.lsp_diag_diags[a.lsp_diag_count];
+            } else {
+                i += 1;
+            }
         }
     }
 }
@@ -496,9 +547,12 @@ fn matchesPrefix(label: []const u8, prefix: []const u8) bool {
     return std.ascii.eqlIgnoreCase(label[0..prefix.len], prefix);
 }
 
-/// Auto/ctrl-space trigger: fire a completion request for the caret
-/// position (the popup opens when the response drains).
-pub fn requestCompletion(a: *App) void {
+/// Fire a completion request WITHOUT touching the retry budget. The tick
+/// retry path re-fires an existing request — resetting `compl_retries`
+/// there (the old code did, via requestCompletion) made the "2 retries"
+/// cap meaningless: warmup-empty answers retried forever, 1.5s apart
+/// (review 2026-11-04 P1).
+fn fireCompletion(a: *App) void {
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
@@ -509,13 +563,43 @@ pub fn requestCompletion(a: *App) void {
     const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
     const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
     a.compl_request_serial = client_mod.nextComplSerial();
-    a.compl_retries = 2; // fresh trigger: up to two empty-answer retries
+    // Ownership (review P1): remember which FILE this request belongs to —
+    // late answers must never pop a popup or insert labels into a
+    // different document after the user switched tabs.
+    {
+        var ab: [2048]u8 = undefined;
+        const key = client_mod.absPathInto(path, &ab) orelse path;
+        const n = @min(key.len, a.compl_path.len);
+        @memcpy(a.compl_path[0..n], key[0..n]);
+        a.compl_path_len = n;
+    }
     s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch {};
+}
+
+/// True when the in-flight completion still belongs to the ACTIVE file
+/// (no tab switch since it fired).
+fn complBelongsToActive(a: *App, buf: []u8) bool {
+    if (a.compl_path_len == 0) return true; // no request context: tolerate
+    const path = a.workspace.slots.items[a.workspace.active].path orelse return false;
+    const key = client_mod.absPathInto(path, buf) orelse path;
+    return std.ascii.eqlIgnoreCase(key, a.compl_path[0..a.compl_path_len]);
+}
+
+/// Auto/ctrl-space trigger: fire a completion request for the caret
+/// position (the popup opens when the response drains).
+pub fn requestCompletion(a: *App) void {
+    fireCompletion(a);
+    a.compl_retries = 2; // fresh USER trigger: up to two empty-answer retries
 }
 
 /// Accept the selected label: replace the word prefix at the caret.
 pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
     if (!a.compl_open or a.compl_sel >= a.compl_count) return;
+    var ab: [2048]u8 = undefined;
+    if (!complBelongsToActive(a, &ab)) { // P1: never accept cross-file
+        closeCompletion(a, hwnd);
+        return;
+    }
     const label = a.compl_labels[a.compl_sel];
     const buf = a.workspace.buffer;
     var start = a.workspace.editor.cursor;
@@ -534,9 +618,12 @@ pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
 
 /// Close the popup and release its label memory.
 pub fn closeCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
-    // Also cancel any pending empty-answer retry (Escape etc. must stop
-    // the popup from re-appearing on its own).
+    // Also cancel any pending empty-answer retry AND the in-flight request
+    // (review P1): Escape/click/accept must stop the popup from resurrecting
+    // itself when a late answer drains on the next tick.
     a.compl_retries = 0;
+    a.compl_request_serial = 0;
+    a.compl_path_len = 0;
     if (!a.compl_open) return;
     a.compl_open = false;
     a.compl_count = 0;
@@ -584,7 +671,11 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
     var lb_heap: ?[]u8 = null;
     defer if (lb_heap) |h| a.allocator.free(h);
     const content = buf.lineContentBig(target_line, &lb, &lb_heap);
-    const col_byte = protocol.byteToUtf16Units(content[0..@min(col16, @as(u32, @intCast(line_len)))]);
+    // UTF-16 units -> BYTE offset (review 2026-11-04 P0-1): the old call used
+    // byteToUtf16Units (the inverse), which happens to be the identity on
+    // ASCII lines but lands mid-multibyte-character on CJK/emoji lines.
+    // utf16UnitsToByte clamps past-EOL columns itself.
+    const col_byte = protocol.utf16UnitsToByte(content[0..@min(line_len, content.len)], col16);
     a.workspace.editor.clearExtraCursors();
     a.workspace.editor.cursor = line_start + col_byte;
     a.workspace.editor.anchor = a.workspace.editor.cursor;
@@ -619,8 +710,10 @@ pub fn onNotify(a: *App) void {
 
 /// Diagnostics for a path (for painting; null = none).
 pub fn diagsFor(a: *App, path: []const u8) ?*const client_mod.DocDiags {
+    var ab: [2048]u8 = undefined;
+    const key = diagKey(path, &ab); // P0-4: compare in absolute form
     for (a.lsp_diag_paths[0..a.lsp_diag_count], 0..) |*p, i| {
-        if (std.ascii.eqlIgnoreCase(p[0..pathLen(p)], path)) return &a.lsp_diag_diags[i];
+        if (std.ascii.eqlIgnoreCase(p[0..pathLen(p)], key)) return &a.lsp_diag_diags[i];
     }
     return null;
 }
