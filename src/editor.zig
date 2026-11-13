@@ -50,22 +50,17 @@ pub const Edit = struct {
     pos: usize,
     text: []u8, // owned copy
     group: u32 = 0, // undo group: entries with the same id undo as ONE step
-    /// The primary caret (cursor+anchor) when the GROUP started — set on the
-    /// group's FIRST record only (null = record without a snapshot: undo
-    /// falls back to the record pos). focus's cursors_before
-    /// (buffer.jai:1872): undo replays land here, redo's two-phase check
-    /// compares against it.
-    cursor_before: ?CursorPos = null,
-    /// The primary caret when the group FINISHED (focus's cursors_after).
-    /// Back-filled by the NEXT group's first push or endUndoGroup — the
-    /// writer knows where the caret stands after the last member op;
-    /// derived values would lie for ops that park the caret explicitly.
-    /// null on the newest group until then: undo falls back to the
-    /// position heuristic (pos + len for insert, pos for delete).
-    cursor_after: ?CursorPos = null,
+    /// Full multi-cursor state when the GROUP started — set on the group's
+    /// FIRST record only (null falls back to the record pos).
+    cursors_before: ?CursorSnapshot = null,
+    /// Full multi-cursor state when the GROUP finished — stamped by
+    /// `endUndoGroup()`, `stampUndoAfter()`, or back-filled when the next group starts.
+    cursors_after: ?CursorSnapshot = null,
 
     pub fn deinit(self: *Edit, allocator: Allocator) void {
         allocator.free(self.text);
+        if (self.cursors_before) |*cb| Editor.deinitSnapshot(cb, allocator);
+        if (self.cursors_after) |*ca| Editor.deinitSnapshot(ca, allocator);
     }
 };
 
@@ -100,10 +95,13 @@ pub const Editor = struct {
     pub const checkForeignDrift = @import("editor/undo.zig").checkForeignDrift;
     pub const clearRedo = @import("editor/undo.zig").clearRedo;
     pub const clearUndoRedo = @import("editor/undo.zig").clearUndoRedo;
+    pub const stampUndoAfter = @import("editor/undo.zig").stampUndoAfter;
     pub const undo = @import("editor/undo.zig").undo;
     pub const redo = @import("editor/undo.zig").redo;
     pub const applyUndoOne = @import("editor/undo.zig").applyUndoOne;
     pub const applyRedoOne = @import("editor/undo.zig").applyRedoOne;
+    pub const pushCursorHistory = @import("editor/undo.zig").pushCursorHistory;
+    pub const cursorUndo = @import("editor/undo.zig").cursorUndo;
     // --- multicursor ---
     pub const sortDescByCursor = @import("editor/multicursor.zig").sortDescByCursor;
     // --- linops ---
@@ -184,11 +182,12 @@ pub const Editor = struct {
     // between begin/endUndoGroup every push shares one id and undo/redo
     // rewinds the whole group at once (multi-cursor input, indent, ...).
     undo_group: u32 = 0,
+    undo_group_depth: u32 = 0,
     next_group: u32 = 1,
 
     /// The buffer's edit_serial as of our last recorded/observed interaction.
     last_seen_serial: u64 = 0,
-    undo_cursor_pending: CursorPos = .{ .cursor = 0, .anchor = 0 },
+    pending_before_snapshot: ?CursorSnapshot = null,
     history_dropped: bool = false,
 
     pub fn init(allocator: Allocator, buffer: *Buffer) Editor {
@@ -199,6 +198,7 @@ pub const Editor = struct {
         for (self.undo_stack.items) |*e| e.deinit(self.allocator);
         for (self.redo_stack.items) |*e| e.deinit(self.allocator);
         for (self.cursor_history.items) |*s| deinitSnapshot(s, self.allocator);
+        if (self.pending_before_snapshot) |*pbs| deinitSnapshot(pbs, self.allocator);
         self.undo_stack.deinit(self.allocator);
         self.redo_stack.deinit(self.allocator);
         self.cursor_history.deinit(self.allocator);

@@ -159,20 +159,20 @@ fn migratePos(buf: *const Buffer, pos: usize, n: EditNotification) usize {
     return pos; // at or before the deletion start: stays
 }
 
+fn migrateSnapshot(snap: *@import("editor.zig").CursorSnapshot, buf: *const Buffer, n: EditNotification) void {
+    snap.one.cursor = migratePos(buf, snap.one.cursor, n);
+    snap.one.anchor = migratePos(buf, snap.one.anchor, n);
+    for (snap.many) |*cp| {
+        cp.cursor = migratePos(buf, cp.cursor, n);
+        cp.anchor = migratePos(buf, cp.anchor, n);
+    }
+}
+
 fn shiftLedger(stack: *std.ArrayList(@import("editor.zig").Edit), buf: *const Buffer, n: EditNotification) void {
     for (stack.items) |*rec| {
         rec.pos = migratePos(buf, rec.pos, n);
-        // The caret snapshots ride along: a stale cursor_after would force
-        // the sibling's next undo into its "re-arm" phase with a one-byte
-        // caret jump-back (adversarial review of step #3, P2-1).
-        if (rec.cursor_before) |*cb| {
-            cb.cursor = migratePos(buf, cb.cursor, n);
-            cb.anchor = migratePos(buf, cb.anchor, n);
-        }
-        if (rec.cursor_after) |*ca| {
-            ca.cursor = migratePos(buf, ca.cursor, n);
-            ca.anchor = migratePos(buf, ca.anchor, n);
-        }
+        if (rec.cursors_before) |*cb| migrateSnapshot(cb, buf, n);
+        if (rec.cursors_after) |*ca| migrateSnapshot(ca, buf, n);
     }
 }
 
@@ -203,6 +203,8 @@ pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void
     } else {
         shiftLedger(&e.undo_stack, buf, n);
         shiftLedger(&e.redo_stack, buf, n);
+        if (e.pending_before_snapshot) |*pbs| migrateSnapshot(pbs, buf, n);
+        for (e.cursor_history.items) |*snap| migrateSnapshot(snap, buf, n);
     }
     // The sibling is now RECONCILED with reality: the drift guard must treat
     // the serial as observed, not as foreign change to burn the ledger over.

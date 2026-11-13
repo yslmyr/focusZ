@@ -909,12 +909,7 @@ test "edit notifications: full_replace flush clears the sibling ledger and clamp
     try std.testing.expect(!edB.history_dropped); // silent clear, no notify (r5 stance)
 }
 
-test "two-phase undo: caret away from the edit re-arms before replay; redo mirrors" {
-    // Report step #3 (focus editors.jai:3104): undo with the caret NOT at
-    // the group's after-state only MOVES the caret ("hit undo again to see
-    // the changes"); the next undo replays. A caret already at the
-    // after-state replays immediately. Redo mirrors: caret must sit at the
-    // group's before-state for the replay to fire.
+test "VS Code immediate 1-press undo/redo restores multi-cursor snapshot even after caret wander" {
     const alloc = std.testing.allocator;
     var buffer = try Buffer.init(alloc, "hello\n");
     defer buffer.deinit();
@@ -929,20 +924,8 @@ test "two-phase undo: caret away from the edit re-arms before replay; redo mirro
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
-    // A caret WANDER after the edit (the user clicked elsewhere).
+    // Caret wanders elsewhere; VS Code 1-press Ctrl+Z STILL reverts immediately and restores cursor 5.
     editor.setSinglePos(0);
-
-    // Phase 1: the caret moves to the group's after-state; text unchanged.
-    try editor.undo();
-    try std.testing.expectEqual(@as(usize, 6), editor.primary().cursor);
-    try std.testing.expectEqual(@as(usize, 6), editor.primary().anchor);
-    try std.testing.expectEqualStrings("helloX\n", blk: {
-        var out: [16]u8 = undefined;
-        break :blk buffer.copyRange(0, buffer.len, &out);
-    });
-
-    // Phase 2: the replay fires, and the caret lands on the group's
-    // before-state (offset 5 — where the edit began).
     try editor.undo();
     try std.testing.expectEqualStrings("hello\n", blk: {
         var out: [16]u8 = undefined;
@@ -951,33 +934,55 @@ test "two-phase undo: caret away from the edit re-arms before replay; redo mirro
     try std.testing.expectEqual(@as(usize, 5), editor.primary().cursor);
     try std.testing.expectEqual(@as(usize, 5), editor.primary().anchor);
 
-    // Redo with the caret at the before-state: replays IMMEDIATELY, landing
-    // at the after-state.
+    // Caret wanders before redo; 1-press redo still re-applies immediately and restores cursor 6.
+    editor.setSinglePos(2);
     try editor.redo();
     try std.testing.expectEqualStrings("helloX\n", blk: {
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
     try std.testing.expectEqual(@as(usize, 6), editor.primary().cursor);
+}
 
-    // Undo again (caret is at the after-state: replays immediately), then
-    // redo with a WANDERED caret: phase 1 moves it to the before-state.
-    try editor.undo();
-    editor.setSinglePos(2);
-    try editor.redo();
-    // phase 1 must have MOVED the caret to the before-state (5) without
-    // replaying; the text is still the undone one.
-    try std.testing.expectEqual(@as(usize, 5), editor.primary().cursor); // before-state
-    try std.testing.expectEqual(@as(usize, 5), editor.primary().anchor);
-    try std.testing.expectEqualStrings("hello\n", blk: {
-        var out: [16]u8 = undefined;
-        break :blk buffer.copyRange(0, buffer.len, &out);
-    });
-    try editor.redo(); // caret now matches: replay
-    try std.testing.expectEqualStrings("helloX\n", blk: {
-        var out: [16]u8 = undefined;
-        break :blk buffer.copyRange(0, buffer.len, &out);
-    });
+test "sibling deletion collapsing multiple cursors merges them cleanly via normalizeCursors" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "0123456789\n");
+    defer buffer.deinit();
+    var edA = Editor.init(alloc, &buffer);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buffer);
+    defer edB.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edA });
+    defer a.workspace.slots.deinit(alloc);
+    defer a.deferred.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edB });
+
+    // Sibling B places two cursors inside [2, 8) plus cursor history entries inside it.
+    edB.setSinglePos(3);
+    try edB.addCursor(.{ .cursor = 6, .anchor = 6 }, true);
+    edB.pushCursorHistory();
+    try std.testing.expectEqual(@as(usize, 2), edB.cursorCount());
+
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+    try edA.deleteRangePublic(2, 8);
+    editor_manager.afterEdit(a, null);
+
+    // Both sibling cursors clamped to byte 2 and normalized into 1 cursor (no duplicate carets!).
+    try std.testing.expectEqual(@as(usize, 1), edB.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), edB.primary().cursor);
+    editor_manager.applyEditNotification(&edB, &buffer, .{ .offset = 0, .delta = 0, .lines_delta = 0, .full_replace = false });
+    try edB.cursorUndo(&buffer);
+    try std.testing.expectEqual(@as(usize, 1), edB.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), edB.primary().cursor);
 }
 
 test "build output joins the search cache as a private pseudo-file" {

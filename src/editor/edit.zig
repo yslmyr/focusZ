@@ -28,6 +28,7 @@ pub fn insertText(self: *Editor, text: []const u8) !void {
     self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
     self.setSinglePos(pos + text.len);
     self.dirty = true;
+    self.stampUndoAfter();
 }
 
 /// Insert a newline, inheriting the current line's leading whitespace
@@ -85,6 +86,7 @@ pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
     self.last_seen_serial = self.buffer.edit_serial;
     self.setSinglePos(start);
     self.dirty = true;
+    self.stampUndoAfter();
 }
 
 pub fn deleteSelection(self: *Editor) !void {
