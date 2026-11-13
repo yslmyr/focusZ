@@ -230,77 +230,156 @@ pub fn selectLine(self: *Editor, buf: *const Buffer) void {
     self.setSingleSelection(s, s + buf.lineLenNoNewline(lc.line));
 }
 
-/// Ctrl-Delete / Ctrl-Backspace: delete to line end / start.
-pub fn deleteToLineEnd(self: *Editor, buf: *const Buffer) !void {
-    if (self.hasSelection()) {
-        try self.deleteSelection();
-        return;
+fn deleteLineSide(self: *Editor, buf: *const Buffer, to_end: bool) !void {
+    const src = self.allCursors();
+    const n = src.len;
+    var plans_stack: [64]ed.CursorEditPlan = undefined;
+    var plans_heap: ?[]ed.CursorEditPlan = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    const plans: []ed.CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(ed.CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    for (src, 0..) |cp, i| {
+        if (!cp.isEmpty()) {
+            const s = cp.start();
+            plans[i] = .{ .del_start = s, .del_end = cp.end(), .new_cursor = s, .new_anchor = s };
+            continue;
+        }
+        const lc = buf.byteToLineCol(cp.cursor);
+        if (to_end) {
+            var end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
+            if (end > 0 and end < buf.len and buf.atByte(end - 1) == '\r' and buf.atByte(end) == '\n') {
+                end -= 1;
+            }
+            plans[i] = .{
+                .del_start = cp.cursor,
+                .del_end = if (end > cp.cursor) end else cp.cursor,
+                .new_cursor = cp.cursor,
+                .new_anchor = cp.cursor,
+                .new_desired_col = lc.col,
+            };
+        } else {
+            const start = buf.lineColToByte(lc.line, 0);
+            const target = if (start < cp.cursor) start else cp.cursor;
+            plans[i] = .{
+                .del_start = target,
+                .del_end = cp.cursor,
+                .new_cursor = target,
+                .new_anchor = target,
+                .new_desired_col = 0,
+            };
+        }
     }
-    const cur = self.primary().cursor;
-    const lc = buf.byteToLineCol(cur);
-    const end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-    if (end > cur) try self.deleteRangeRecorded(cur, end);
+    try self.applyEditAcrossCursors(buf, plans);
+}
+
+/// Ctrl-Delete / Ctrl-Backspace: delete to line end / start across all cursors.
+pub fn deleteToLineEnd(self: *Editor, buf: *const Buffer) !void {
+    return deleteLineSide(self, buf, true);
 }
 
 pub fn deleteToLineStart(self: *Editor, buf: *const Buffer) !void {
-    if (self.hasSelection()) {
-        try self.deleteSelection();
-        return;
-    }
-    const cur = self.primary().cursor;
-    const lc = buf.byteToLineCol(cur);
-    const start = buf.lineColToByte(lc.line, 0);
-    if (start < cur) try self.deleteRangeRecorded(start, cur);
+    return deleteLineSide(self, buf, false);
 }
 
-/// Ctrl-U : cycle case lower -> UPPER -> Title over the selection.
-pub fn changeCaseCycle(self: *Editor, buf: *const Buffer) !void {
-    if (!self.hasSelection()) return;
-    const sel = self.selection();
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, sel.start, sel.end, &tmp, &heap);
-    if (text.len == 0) return;
-    // detect current state: any lowercase -> to upper; else any upper -> title; else lower
-    var has_lower = false;
-    var has_upper = false;
-    for (text) |ch| {
-        if (ch >= 'a' and ch <= 'z') has_lower = true;
-        if (ch >= 'A' and ch <= 'Z') has_upper = true;
-    }
-    // Case output can exceed the stack buffer when the selection is
-    // huge — write into a heap buffer mirroring `text` .
-    var out_stack: [16384]u8 = undefined;
-    var out_heap: ?[]u8 = null;
-    defer if (out_heap) |h| self.allocator.free(h);
-    const out: []u8 = if (text.len > out_stack.len) blk: {
-        const h = self.allocator.alloc(u8, text.len) catch return;
-        out_heap = h;
-        break :blk h;
-    } else out_stack[0..text.len];
-    if (has_lower) {
-        for (text, 0..) |ch, i| out[i] = std.ascii.toUpper(ch);
-    } else if (has_upper) {
-        // Title: capitalize first letter of each word
-        var prev_letter = false;
-        for (text, 0..) |ch, i| {
-            if (std.ascii.isAlphabetic(ch)) {
-                out[i] = if (prev_letter) std.ascii.toLower(ch) else std.ascii.toUpper(ch);
-                prev_letter = true;
-            } else {
-                out[i] = ch;
-                prev_letter = false;
-            }
+const CaseMode = enum { upper, lower, caps };
+
+fn transformCaseSlice(src: []const u8, dst: []u8, forced_mode: ?CaseMode) void {
+    const mode: CaseMode = forced_mode orelse blk: {
+        var has_lower = false;
+        var has_upper = false;
+        for (src) |ch| {
+            if (ch >= 'a' and ch <= 'z') has_lower = true;
+            if (ch >= 'A' and ch <= 'Z') has_upper = true;
         }
-    } else {
-        for (text, 0..) |ch, i| out[i] = std.ascii.toLower(ch);
+        break :blk if (has_lower) .upper else if (has_upper) .caps else .lower;
+    };
+    switch (mode) {
+        .upper => for (src, 0..) |ch, i| {
+            dst[i] = std.ascii.toUpper(ch);
+        },
+        .lower => for (src, 0..) |ch, i| {
+            dst[i] = std.ascii.toLower(ch);
+        },
+        .caps => {
+            var prev_letter = false;
+            for (src, 0..) |ch, i| {
+                if (std.ascii.isAlphabetic(ch)) {
+                    dst[i] = if (prev_letter) std.ascii.toLower(ch) else std.ascii.toUpper(ch);
+                    prev_letter = true;
+                } else {
+                    dst[i] = ch;
+                    prev_letter = false;
+                }
+            }
+        },
     }
-    self.beginUndoGroup();
-    defer self.endUndoGroup();
-    try self.deleteRangeRecorded(sel.start, sel.end);
-    try self.insertAt(sel.start, out[0..text.len]);
-    self.setSingleSelection(sel.start, sel.start + text.len);
+}
+
+fn applyCaseTransform(self: *Editor, buf: *const Buffer, forced_mode: ?CaseMode) !void {
+    if (!self.hasAnySelection()) return;
+    const src = self.allCursors();
+    const n = src.len;
+    const Span = struct { off: usize, len: usize };
+    var plans_stack: [64]ed.CursorEditPlan = undefined;
+    var spans_stack: [64]Span = undefined;
+    var plans_heap: ?[]ed.CursorEditPlan = null;
+    var spans_heap: ?[]Span = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    defer if (spans_heap) |h| self.allocator.free(h);
+    const plans: []ed.CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(ed.CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    const spans: []Span = if (n <= 64) spans_stack[0..n] else blk: {
+        spans_heap = try self.allocator.alloc(Span, n);
+        break :blk spans_heap.?;
+    };
+
+    var pool: std.ArrayListUnmanaged(u8) = .empty;
+    defer pool.deinit(self.allocator);
+    var tmp: [16384]u8 = undefined;
+    var tmp_heap: ?[]u8 = null;
+    defer if (tmp_heap) |h| self.allocator.free(h);
+
+    for (src, 0..) |cp, i| {
+        if (cp.isEmpty()) {
+            spans[i] = .{ .off = 0, .len = 0 };
+            plans[i] = .{
+                .del_start = cp.cursor,
+                .del_end = cp.cursor,
+                .new_cursor = cp.cursor,
+                .new_anchor = cp.anchor,
+                .new_desired_col = cp.desired_col,
+            };
+            continue;
+        }
+        const s = cp.start();
+        const e = cp.end();
+        const text = self.copyRangeBig(buf, s, e, &tmp, &tmp_heap);
+        const off = pool.items.len;
+        try pool.resize(self.allocator, off + text.len);
+        transformCaseSlice(text, pool.items[off .. off + text.len], forced_mode);
+        spans[i] = .{ .off = off, .len = text.len };
+        const end_pos = s + text.len;
+        plans[i] = .{
+            .del_start = s,
+            .del_end = e,
+            .new_cursor = if (cp.isReversed()) s else end_pos,
+            .new_anchor = if (cp.isReversed()) end_pos else s,
+            .new_desired_col = cp.desired_col,
+        };
+    }
+    for (spans, 0..) |sp, i| {
+        if (sp.len > 0) plans[i].insert = pool.items[sp.off .. sp.off + sp.len];
+    }
+    try self.applyEditAcrossCursors(buf, plans);
+}
+
+/// Ctrl-Shift-U : cycle case lower -> UPPER -> Title over all selections.
+pub fn changeCaseCycle(self: *Editor, buf: *const Buffer) !void {
+    return applyCaseTransform(self, buf, null);
 }
 
 /// Ctrl-Enter : new line below without breaking the current one.
@@ -398,42 +477,14 @@ pub fn joinLinesTight(self: *Editor, buf: *const Buffer) !void {
     self.setSinglePos(nl_pos);
 }
 
-/// change_case_to_upper / lower / caps over the selection.
+/// change_case_to_upper / lower / caps over all selections.
 pub fn changeCase(self: *Editor, buf: *const Buffer, mode: enum { upper, lower, caps }) !void {
-    if (!self.hasSelection()) return;
-    const sel = self.selection();
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, sel.start, sel.end, &tmp, &heap);
-    if (text.len == 0) return;
-    const out = try self.allocator.alloc(u8, text.len);
-    defer self.allocator.free(out);
-    switch (mode) {
-        .upper => {
-            for (text, 0..) |ch, i| out[i] = std.ascii.toUpper(ch);
-        },
-        .lower => {
-            for (text, 0..) |ch, i| out[i] = std.ascii.toLower(ch);
-        },
-        .caps => {
-            var prev_letter = false;
-            for (text, 0..) |ch, i| {
-                if (std.ascii.isAlphabetic(ch)) {
-                    out[i] = if (prev_letter) std.ascii.toLower(ch) else std.ascii.toUpper(ch);
-                    prev_letter = true;
-                } else {
-                    out[i] = ch;
-                    prev_letter = false;
-                }
-            }
-        },
-    }
-    self.beginUndoGroup();
-    defer self.endUndoGroup();
-    try self.deleteRangeRecorded(sel.start, sel.end);
-    try self.insertAt(sel.start, out);
-    self.setSingleSelection(sel.start, sel.start + out.len);
+    const mapped: CaseMode = switch (mode) {
+        .upper => .upper,
+        .lower => .lower,
+        .caps => .caps,
+    };
+    return applyCaseTransform(self, buf, mapped);
 }
 
 /// strip_trailing_whitespace over the spanned lines (or whole buffer when

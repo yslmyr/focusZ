@@ -5,7 +5,8 @@
 //! real paint/IME paths test_render already exercises).
 const std = @import("std");
 const repeatBytes = @import("test_support.zig").repeatBytes;
-const Editor = @import("editor.zig").Editor;
+const editor_mod = @import("editor.zig");
+const Editor = editor_mod.Editor;
 const keymap_mod = @import("input/keymap.zig");
 const wchar = @import("wchar.zig");
 const onKillFocus = main.onKillFocus;
@@ -1393,4 +1394,247 @@ test "pyright detection finds the volta layout and the server speaks" {
         if (body != null) got_caps = true;
     }
     try std.testing.expect(got_caps);
+}
+
+test "insertTextMulti and delete across 250 cursors stay O(N) and undo cleanly" {
+    const alloc = std.testing.allocator;
+    var text_buf: [1000]u8 = undefined; // "foo\n" * 250 = 1000 bytes
+    for (0..250) |i| {
+        @memcpy(text_buf[i * 4 ..][0..4], "foo\n");
+    }
+    var buf = try Buffer.init(alloc, &text_buf);
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var init_c: [250]editor_mod.CursorPos = undefined;
+    for (0..250) |i| {
+        const p = i * 4 + 1; // "f|oo\n"
+        init_c[i] = .{ .cursor = p, .anchor = p, .desired_col = 1, .seq = i + 1 };
+    }
+    try ed.setCursors(&init_c, 0, 249);
+
+    try ed.insertText("ab");
+    // Expect "faboo\n" * 250 = 1500 bytes
+    try std.testing.expectEqual(@as(usize, 1500), buf.len);
+    var sample: [6]u8 = undefined;
+    try std.testing.expectEqualStrings("faboo\n", buf.copyRange(0, 6, &sample));
+    try std.testing.expectEqualStrings("faboo\n", buf.copyRange(1494, 1500, &sample));
+
+    try ed.backspace();
+    try std.testing.expectEqual(@as(usize, 1250), buf.len); // "faoo\n" * 250
+
+    try ed.deleteForward();
+    try std.testing.expectEqual(@as(usize, 1000), buf.len); // "fao\n" * 250
+    try std.testing.expectEqualStrings("fao\n", buf.copyRange(0, 4, sample[0..4]));
+
+    // Exercise applyEditAcrossCursors directly with mixed del + insert plans
+    var plans: [250]editor_mod.CursorEditPlan = undefined;
+    for (ed.allCursors(), 0..) |cp, i| {
+        plans[i] = .{
+            .del_start = cp.cursor,
+            .del_end = cp.cursor + 1, // delete 'o'
+            .insert = "XY",
+            .new_cursor = cp.cursor + 2,
+            .new_anchor = cp.cursor + 2,
+            .new_desired_col = 4,
+        };
+    }
+    try ed.applyEditAcrossCursors(&buf, &plans);
+    try std.testing.expectEqual(@as(usize, 1250), buf.len); // "faXY\n" * 250
+    try std.testing.expectEqualStrings("faXY\n", buf.copyRange(0, 5, sample[0..5]));
+
+    // 4 undos rewind step-by-step back to initial 250 cursors
+    try ed.undo();
+    try std.testing.expectEqual(@as(usize, 1000), buf.len);
+    try ed.undo();
+    try std.testing.expectEqual(@as(usize, 1250), buf.len);
+    try ed.undo();
+    try std.testing.expectEqual(@as(usize, 1500), buf.len);
+    try ed.undo();
+    try std.testing.expectEqual(@as(usize, 1000), buf.len);
+    try std.testing.expectEqual(@as(usize, 250), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 1), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 249 * 4 + 1), ed.allCursors()[249].cursor);
+}
+
+test "insertNewlineAutoIndent preserves independent per-line indentation across cursors" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "  alpha\n      beta");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 7, .anchor = 7, .desired_col = 7, .seq = 1 }, // end of "  alpha"
+        .{ .cursor = 18, .anchor = 18, .desired_col = 10, .seq = 2 }, // end of "      beta"
+    };
+    try ed.setCursors(&cs, 0, 1);
+    try ed.insertNewlineAutoIndent(&buf);
+
+    var out: [64]u8 = undefined;
+    const got = buf.copyRange(0, buf.len, &out);
+    try std.testing.expectEqualStrings("  alpha\n  \n      beta\n      ", got);
+    try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 10), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 28), ed.allCursors()[1].cursor);
+}
+
+test "handleAutoClose wraps multiple selections and backspaces empty pairs across cursors" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "foo bar baz");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer a.deferred.deinit(alloc);
+    defer a.workspace.slots.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &ed });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &ed;
+
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 3, .anchor = 0, .seq = 1 },
+        .{ .cursor = 7, .anchor = 4, .seq = 2 },
+        .{ .cursor = 11, .anchor = 8, .seq = 3 },
+    };
+    try ed.setCursors(&cs, 0, 2);
+
+    try std.testing.expect(editor_manager.handleAutoClose(a, null, "("));
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("(foo) (bar) (baz)", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 1), ed.allCursors()[0].start());
+    try std.testing.expectEqual(@as(usize, 4), ed.allCursors()[0].end());
+    try std.testing.expectEqual(@as(usize, 13), ed.allCursors()[2].start());
+    try std.testing.expectEqual(@as(usize, 16), ed.allCursors()[2].end());
+
+    // Carets inside empty pairs () () (): typing ')' overtypes, Backspace removes () in 1 undo step
+    try buffer.replaceAll("() () ()");
+    ed.last_seen_serial = buffer.edit_serial;
+    const inside = [_]editor_mod.CursorPos{
+        .{ .cursor = 1, .anchor = 1, .seq = 1 },
+        .{ .cursor = 4, .anchor = 4, .seq = 2 },
+        .{ .cursor = 7, .anchor = 7, .seq = 3 },
+    };
+    try ed.setCursors(&inside, 0, 2);
+    try std.testing.expect(editor_manager.handleAutoClose(a, null, ")"));
+    try std.testing.expectEqualStrings("() () ()", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 2), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[1].cursor);
+    try std.testing.expectEqual(@as(usize, 8), ed.allCursors()[2].cursor);
+
+    try ed.setCursors(&inside, 0, 2);
+    try ed.backspace();
+    try std.testing.expectEqualStrings("  ", buffer.copyRange(0, buffer.len, &out));
+    try ed.undo();
+    try std.testing.expectEqualStrings("() () ()", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+}
+
+test "word/line deletions operate across all cursors" {
+    const alloc = std.testing.allocator;
+    // Multi-cursor deleteWordLeft (including floats + CJK)
+    {
+        var buf = try Buffer.init(alloc, "foo 3.14\nhello 你好\nalpha beta");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 8, .anchor = 8, .seq = 1 }, // "foo 3.14|"
+            .{ .cursor = 21, .anchor = 21, .seq = 2 }, // "hello 你好|"
+            .{ .cursor = 32, .anchor = 32, .seq = 3 }, // "alpha beta|"
+        };
+        try ed.setCursors(&cs, 0, 2);
+        try ed.deleteWordLeft(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("foo \nhello \nalpha ", buf.copyRange(0, buf.len, &out));
+        try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+    }
+    // Multi-cursor deleteWordRight
+    {
+        var buf = try Buffer.init(alloc, "one two\nthree four\nfive six");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 },
+            .{ .cursor = 8, .anchor = 8, .seq = 2 },
+            .{ .cursor = 19, .anchor = 19, .seq = 3 },
+        };
+        try ed.setCursors(&cs, 0, 2);
+        try ed.deleteWordRight(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(" two\n four\n six", buf.copyRange(0, buf.len, &out));
+    }
+    // Multi-cursor deleteToLineStart / deleteToLineEnd + CRLF boundary backspace/deleteForward
+    {
+        var buf = try Buffer.init(alloc, "aaXX\r\nbbYY");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 2, .anchor = 2, .seq = 1 }, // "aa|XX"
+            .{ .cursor = 8, .anchor = 8, .seq = 2 }, // "bb|YY"
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.deleteToLineEnd(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("aa\r\nbb", buf.copyRange(0, buf.len, &out));
+        // CRLF backspace right after \r\n removes whole \r\n
+        ed.setSinglePos(4); // "aa\r\n|bb"
+        try ed.backspace();
+        try std.testing.expectEqualStrings("aabb", buf.copyRange(0, buf.len, &out));
+        try ed.undo();
+        try std.testing.expectEqualStrings("aa\r\nbb", buf.copyRange(0, buf.len, &out));
+        // CRLF deleteForward right before \r\n removes whole \r\n
+        ed.setSinglePos(2); // "aa|\r\nbb"
+        try ed.deleteForward();
+        try std.testing.expectEqualStrings("aabb", buf.copyRange(0, buf.len, &out));
+    }
+}
+
+test "lsp acceptCompletion replaces prefix across all cursors in 1 undo step" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "pr + pr + pr");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer a.deferred.deinit(alloc);
+    defer a.workspace.slots.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &ed });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &ed;
+
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 2, .anchor = 2, .seq = 1 },
+        .{ .cursor = 7, .anchor = 7, .seq = 2 },
+        .{ .cursor = 12, .anchor = 12, .seq = 3 },
+    };
+    try ed.setCursors(&cs, 0, 2);
+
+    a.compl_open = true;
+    a.compl_count = 1;
+    a.compl_sel = 0;
+    a.compl_labels[0] = "print";
+    a.compl_path_len = 0;
+
+    @import("lsp/manager.zig").acceptCompletion(a, null);
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("print + print + print", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 13), ed.allCursors()[1].cursor);
+    try std.testing.expectEqual(@as(usize, 21), ed.allCursors()[2].cursor);
+
+    try ed.undo();
+    try std.testing.expectEqualStrings("pr + pr + pr", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
 }

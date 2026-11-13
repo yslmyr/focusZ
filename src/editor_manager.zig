@@ -1022,7 +1022,7 @@ pub fn loadWinPlacement(allocator: std.mem.Allocator) ?platform.Placement {
 }
 
 /// focus's auto_close_brackets + auto_surround_with_brackets_and_quotes.
-/// Returns true when the key was consumed.
+/// Operates atomically across all cursors via `applyEditAcrossCursors`.
 pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
     const Pair = struct { open: []const u8, close: []const u8 };
     const pairs = [_]Pair{
@@ -1032,49 +1032,110 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
         .{ .open = "\"", .close = "\"" },
         .{ .open = "'", .close = "'" },
     };
-    // closing char typed with the same char ahead -> step over
+    const ed = a.workspace.editor;
+    const buf = a.workspace.buffer;
+    const all = ed.allCursors();
+    const n = all.len;
+
+    // Closing char typed when ALL cursors are empty and sit directly before pr.close -> step over.
     for (pairs) |pr| {
-        const p = a.workspace.editor.primary();
-        if (std.mem.eql(u8, s, pr.close) and p.cursor < a.workspace.buffer.len) {
+        if (!std.mem.eql(u8, s, pr.close)) continue;
+        var all_match = true;
+        for (all) |cp| {
+            if (!cp.isEmpty() or cp.cursor >= buf.len) {
+                all_match = false;
+                break;
+            }
             var ahead: [4]u8 = undefined;
-            const nxt = a.workspace.buffer.nextChar(p.cursor);
-            const txt = a.workspace.buffer.copyRange(p.cursor, nxt, &ahead);
-            if (std.mem.eql(u8, txt, pr.close) and !a.workspace.editor.hasSelection()) {
-                a.workspace.editor.setSinglePos(nxt);
-                invalidate(a, hwnd);
-                return true;
+            const nxt = buf.nextChar(cp.cursor);
+            const txt = buf.copyRange(cp.cursor, nxt, &ahead);
+            if (!std.mem.eql(u8, txt, pr.close)) {
+                all_match = false;
+                break;
             }
         }
+        if (!all_match) continue;
+        var plans_stack: [64]Editor.CursorEditPlan = undefined;
+        var plans_heap: ?[]Editor.CursorEditPlan = null;
+        defer if (plans_heap) |h| ed.allocator.free(h);
+        const plans: []Editor.CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+            plans_heap = ed.allocator.alloc(Editor.CursorEditPlan, n) catch return false;
+            break :blk plans_heap.?;
+        };
+        for (all, 0..) |cp, i| {
+            const nxt = buf.nextChar(cp.cursor);
+            plans[i] = .{
+                .del_start = cp.cursor,
+                .del_end = cp.cursor,
+                .new_cursor = nxt,
+                .new_anchor = nxt,
+            };
+        }
+        ed.applyEditAcrossCursors(buf, plans) catch return false;
+        invalidate(a, hwnd);
+        return true;
     }
+
     for (pairs) |pr| {
         if (!std.mem.eql(u8, s, pr.open)) continue;
-        if (a.workspace.editor.hasSelection()) {
-            // surround: opener + selection + closer in ONE undo group
-            // (insertText is delete+insert = two records without it)
-            a.workspace.editor.beginUndoGroup();
-            defer a.workspace.editor.endUndoGroup();
-            const sel = a.workspace.editor.selection();
-            var tmp: [16384]u8 = undefined;
-            const sel_text = a.workspace.buffer.copyRange(sel.start, sel.end, &tmp);
-            var wrapped: [16400]u8 = undefined;
-            if (sel_text.len + pr.open.len + pr.close.len >= wrapped.len) return false;
-            @memcpy(wrapped[0..pr.open.len], pr.open);
-            @memcpy(wrapped[pr.open.len..][0..sel_text.len], sel_text);
-            @memcpy(wrapped[pr.open.len + sel_text.len ..][0..pr.close.len], pr.close);
-            a.workspace.editor.setSingleSelection(sel.start, sel.end); // replace the selection region
-            a.workspace.editor.insertText(wrapped[0 .. pr.open.len + sel_text.len + pr.close.len]) catch return false;
-            // keep the wrapped text selected
-            a.workspace.editor.setSingleSelection(sel.start + pr.open.len, sel.start + pr.open.len + sel_text.len);
-            return true;
+        const Span = struct { off: usize, len: usize };
+        var plans_stack: [64]Editor.CursorEditPlan = undefined;
+        var spans_stack: [64]Span = undefined;
+        var plans_heap: ?[]Editor.CursorEditPlan = null;
+        var spans_heap: ?[]Span = null;
+        defer if (plans_heap) |h| ed.allocator.free(h);
+        defer if (spans_heap) |h| ed.allocator.free(h);
+        const plans: []Editor.CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+            plans_heap = ed.allocator.alloc(Editor.CursorEditPlan, n) catch return false;
+            break :blk plans_heap.?;
+        };
+        const spans: []Span = if (n <= 64) spans_stack[0..n] else blk: {
+            spans_heap = ed.allocator.alloc(Span, n) catch return false;
+            break :blk spans_heap.?;
+        };
+        var pool: std.ArrayListUnmanaged(u8) = .empty;
+        defer pool.deinit(ed.allocator);
+        var tmp: [16384]u8 = undefined;
+        var tmp_heap: ?[]u8 = null;
+        defer if (tmp_heap) |h| ed.allocator.free(h);
+
+        for (all, 0..) |cp, i| {
+            const off = pool.items.len;
+            if (!cp.isEmpty()) {
+                const s0 = cp.start();
+                const e0 = cp.end();
+                const sel_text = ed.copyRangeBig(buf, s0, e0, &tmp, &tmp_heap);
+                pool.ensureUnusedCapacity(ed.allocator, pr.open.len + sel_text.len + pr.close.len) catch return false;
+                pool.appendSliceAssumeCapacity(pr.open);
+                pool.appendSliceAssumeCapacity(sel_text);
+                pool.appendSliceAssumeCapacity(pr.close);
+                spans[i] = .{ .off = off, .len = pool.items.len - off };
+                const inner_s = s0 + pr.open.len;
+                const inner_e = inner_s + sel_text.len;
+                plans[i] = .{
+                    .del_start = s0,
+                    .del_end = e0,
+                    .new_cursor = if (cp.isReversed()) inner_s else inner_e,
+                    .new_anchor = if (cp.isReversed()) inner_e else inner_s,
+                };
+            } else {
+                pool.ensureUnusedCapacity(ed.allocator, pr.open.len + pr.close.len) catch return false;
+                pool.appendSliceAssumeCapacity(pr.open);
+                pool.appendSliceAssumeCapacity(pr.close);
+                spans[i] = .{ .off = off, .len = pool.items.len - off };
+                plans[i] = .{
+                    .del_start = cp.cursor,
+                    .del_end = cp.cursor,
+                    .new_cursor = cp.cursor + pr.open.len,
+                    .new_anchor = cp.cursor + pr.open.len,
+                };
+            }
         }
-        // empty selection: insert pair, caret between
-        if (pr.open.len + pr.close.len > 4) return false;
-        var both: [8]u8 = undefined;
-        @memcpy(both[0..pr.open.len], pr.open);
-        @memcpy(both[pr.open.len..][0..pr.close.len], pr.close);
-        a.workspace.editor.insertText(both[0 .. pr.open.len + pr.close.len]) catch return false;
-        const pos_after = a.workspace.editor.primary().cursor - pr.close.len;
-        a.workspace.editor.setSinglePos(pos_after);
+        for (spans, 0..) |sp, i| {
+            plans[i].insert = pool.items[sp.off .. sp.off + sp.len];
+        }
+        ed.applyEditAcrossCursors(buf, plans) catch return false;
+        invalidate(a, hwnd);
         return true;
     }
     return false;

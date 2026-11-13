@@ -371,28 +371,13 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .move_down_to_empty_line => a.workspace.editor.moveToEmptyLine(a.workspace.buffer, false, shift),
 
         // ---- deletion ----
-        .delete_left_char => {
-            if (a.workspace.editor.cursorCount() > 1) a.workspace.editor.backspaceMulti() catch {} else a.workspace.editor.backspace() catch {};
-        },
+        .delete_left_char => a.workspace.editor.backspace() catch {},
         .delete_left_by_character_type, .delete_left_by_character_type_fast, .delete_left_through_word, .delete_left_through_word_throttled => {
-            const start = a.workspace.editor.primary().cursor;
-            const wcmd = .move_left_through_word;
-            execute(a, wcmd);
-            const cur = a.workspace.editor.primary().cursor;
-            if (cur < start) a.workspace.editor.deleteRangePublic(cur, start) catch {};
+            a.workspace.editor.deleteWordLeft(a.workspace.buffer) catch {};
         },
-        .delete_right_char => {
-            if (a.workspace.editor.cursorCount() > 1) {
-                a.workspace.editor.deleteForwardMulti() catch {};
-            } else {
-                a.workspace.editor.deleteForward() catch {};
-            }
-        },
+        .delete_right_char => a.workspace.editor.deleteForward() catch {},
         .delete_right_by_character_type, .delete_right_by_character_type_fast, .delete_right_through_word, .delete_right_through_word_throttled => {
-            const start = a.workspace.editor.primary().cursor;
-            execute(a, .move_right_through_word);
-            const cur = a.workspace.editor.primary().cursor;
-            if (cur > start) a.workspace.editor.deleteRangePublic(start, cur) catch {};
+            a.workspace.editor.deleteWordRight(a.workspace.buffer) catch {};
         },
         .delete_to_start_of_line => a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {},
         .delete_to_end_of_line => a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {},

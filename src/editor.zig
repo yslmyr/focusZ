@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
 
 pub const max_cursors: usize = 10_000;
+pub const CursorEditPlan = @import("editor/multicursor.zig").CursorEditPlan;
 
 /// One caret position (file-level so Edit / CursorSnapshot can reference it;
 /// `Editor.CursorPos` is an alias kept for existing call sites).
@@ -107,12 +108,16 @@ pub const Editor = struct {
     // --- linops ---
     pub const copyRangeBig = @import("editor/linops.zig").copyRangeBig;
     // --- edit ---
+    pub const CursorEditPlan = @import("editor/multicursor.zig").CursorEditPlan;
+    pub const applyEditAcrossCursors = @import("editor/multicursor.zig").applyEditAcrossCursors;
     pub const insertText = @import("editor/edit.zig").insertText;
     pub const insertNewlineAutoIndent = @import("editor/edit.zig").insertNewlineAutoIndent;
     pub const insertTextMulti = @import("editor/multicursor.zig").insertTextMulti;
     pub const deleteAtAllCursors = @import("editor/multicursor.zig").deleteAtAllCursors;
     pub const backspaceMulti = @import("editor/multicursor.zig").backspaceMulti;
     pub const deleteForwardMulti = @import("editor/multicursor.zig").deleteForwardMulti;
+    pub const deleteWordLeft = @import("editor/multicursor.zig").deleteWordLeft;
+    pub const deleteWordRight = @import("editor/multicursor.zig").deleteWordRight;
     pub const moveAllVertical = @import("editor/multicursor.zig").moveAllVertical;
     pub const selectWordOrAddCursor = @import("editor/multicursor.zig").selectWordOrAddCursor;
     pub const nextOccurrence = @import("editor/multicursor.zig").nextOccurrence;
@@ -594,12 +599,12 @@ fn bufferText(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
 
 /// focus's char classes (src/utils/utils.jai get_char_type_raw) as bit flags,
 /// so a run scan can narrow as it walks (`skippable &= get_char_type(ch)`).
-const CharClass = struct {
-    const word: u8 = 1;
-    const number: u8 = 2; // digits AND '.', so "3.14" is one run
-    const space: u8 = 4;
-    const non_word: u8 = 8;
-    const other: u8 = 16; // '\n' while a selection runs: runs stop at lines
+pub const CharClass = struct {
+    pub const word: u8 = 1;
+    pub const number: u8 = 2; // digits AND '.', so "3.14" is one run
+    pub const space: u8 = 4;
+    pub const non_word: u8 = 8;
+    pub const other: u8 = 16; // '\n' while a selection runs: runs stop at lines
 };
 
 /// focus src/utils/unicode.jai is_unicode_space (line breaks join them, focus
@@ -621,13 +626,103 @@ fn isSeparatorChar(cp: u21) bool {
     };
 }
 
-fn charClass(cp: u21) u8 {
+pub fn charClass(cp: u21) u8 {
     if (cp >= '0' and cp <= '9') return CharClass.word | CharClass.number;
     if (cp == '.') return CharClass.non_word | CharClass.number;
     if (cp == '\n') return CharClass.other;
     if (isUnicodeSpace(cp)) return CharClass.space;
     if (!isSeparatorChar(cp)) return CharClass.word; // letters, '_', ALL of CJK
     return CharClass.non_word;
+}
+
+/// Step left by one grapheme/newline cluster (treats CRLF `\r\n` as a single step).
+pub fn prevCluster(buf: *const Buffer, pos: usize) usize {
+    const p = buf.prevChar(pos);
+    if (p > 0 and p < buf.len and buf.atByte(p) == '\n' and buf.atByte(p - 1) == '\r') {
+        return p - 1;
+    }
+    return p;
+}
+
+/// Step right by one grapheme/newline cluster (treats CRLF `\r\n` as a single step).
+pub fn nextCluster(buf: *const Buffer, pos: usize) usize {
+    if (pos + 1 < buf.len and buf.atByte(pos) == '\r' and buf.atByte(pos + 1) == '\n') {
+        return pos + 2;
+    }
+    return buf.nextChar(pos);
+}
+
+fn consumeSameClassLeft(buf: *const Buffer, start: usize, initial_cp: u21) usize {
+    var p = start;
+    var acc = charClass(initial_cp);
+    while (p > 0) {
+        const p2 = prevCluster(buf, p);
+        if (buf.atByte(p2) == '\n' or buf.atByte(p2) == '\r') break;
+        const c2 = buf.codepointAt(p2) orelse break;
+        const merged = acc & charClass(c2);
+        if (merged == 0) break;
+        acc = merged;
+        p = p2;
+    }
+    return p;
+}
+
+fn consumeSameClassRight(buf: *const Buffer, after_first: usize, initial_cp: u21) usize {
+    var e = after_first;
+    var acc = charClass(initial_cp);
+    while (e < buf.len) {
+        if (buf.atByte(e) == '\r' or buf.atByte(e) == '\n') break;
+        const c2 = buf.codepointAt(e) orelse break;
+        const merged = acc & charClass(c2);
+        if (merged == 0) break;
+        acc = merged;
+        e = buf.nextChar(e);
+    }
+    return e;
+}
+
+/// VS Code / CharClass word boundary moving left from `pos`.
+pub fn wordBoundaryLeft(buf: *const Buffer, pos: usize) usize {
+    if (pos == 0) return 0;
+    const p0 = prevCluster(buf, pos);
+    if (buf.atByte(p0) == '\n' or buf.atByte(p0) == '\r') return p0;
+    var p = p0;
+    const cp0 = buf.codepointAt(p) orelse return p;
+    if ((charClass(cp0) & CharClass.space) != 0) {
+        while (p > 0) {
+            const p2 = prevCluster(buf, p);
+            if (buf.atByte(p2) == '\n' or buf.atByte(p2) == '\r') break;
+            const c2 = buf.codepointAt(p2) orelse break;
+            if ((charClass(c2) & CharClass.space) == 0) break;
+            p = p2;
+        }
+        if (p == 0) return 0;
+        const left_start = prevCluster(buf, p);
+        if (buf.atByte(left_start) == '\n' or buf.atByte(left_start) == '\r') return p;
+        const left_cp = buf.codepointAt(left_start) orelse return p;
+        return consumeSameClassLeft(buf, left_start, left_cp);
+    }
+    return consumeSameClassLeft(buf, p, cp0);
+}
+
+/// VS Code / CharClass word boundary moving right from `pos`.
+pub fn wordBoundaryRight(buf: *const Buffer, pos: usize) usize {
+    if (pos >= buf.len) return buf.len;
+    if (buf.atByte(pos) == '\r' or buf.atByte(pos) == '\n') return nextCluster(buf, pos);
+    var e = buf.nextChar(pos);
+    const cp0 = buf.codepointAt(pos) orelse return e;
+    if ((charClass(cp0) & CharClass.space) != 0) {
+        while (e < buf.len) {
+            if (buf.atByte(e) == '\r' or buf.atByte(e) == '\n') break;
+            const c2 = buf.codepointAt(e) orelse break;
+            if ((charClass(c2) & CharClass.space) == 0) break;
+            e = buf.nextChar(e);
+        }
+        if (e >= buf.len or buf.atByte(e) == '\r' or buf.atByte(e) == '\n') return e;
+        const next_cp = buf.codepointAt(e) orelse return e;
+        return consumeSameClassRight(buf, buf.nextChar(e), next_cp);
+    }
+    return consumeSameClassRight(buf, e, cp0);
 }
 
 /// focus editors.jai select_word, the run selection behind double-click and

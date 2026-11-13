@@ -3,54 +3,67 @@
 //! as decl aliases by editor.zig. Cross-group calls go through
 //! self.method() and keep working regardless of home file.
 
+const std = @import("std");
 const ed = @import("../editor.zig");
 const Editor = ed.Editor;
-const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorPos = @import("../editor.zig").CursorPos;
-const DeleteDir = Editor.DeleteDir;
+const CursorEditPlan = ed.CursorEditPlan;
 pub fn insertText(self: *Editor, text: []const u8) !void {
-    self.checkForeignDrift(); // r5 P1-2: foreign drift dies HERE, not on undo
-    if (self.isMultiCursor()) return self.insertTextMulti(text);
-    if (self.hasSelection()) try self.deleteSelection();
-    const pos = self.primary().cursor;
-    // Atomic record+mutation (fixes-recheck P2 #7): dupe and reserve the
-    // undo slot BEFORE the mutation — every fallible step either runs
-    // before anything changed, or cannot fail afterwards.
-    const record_text = try self.allocator.dupe(u8, text);
-    errdefer self.allocator.free(record_text);
-    try self.reserveUndo(1);
-    // clearRedo only AFTER the mutation succeeds: clearing it first
-    // meant an insert-OOM threw away the user's redo history for
-    // nothing (fixes-recheck §五 P3 redo-loss).
-    try self.buffer.insert(pos, text);
-    self.clearRedo();
-    self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
-    self.setSinglePos(pos + text.len);
-    self.dirty = true;
-    self.stampUndoAfter();
+    return self.insertTextMulti(text);
 }
 
-/// Insert a newline, inheriting the current line's leading whitespace
-/// (focus-style auto-indent).
+/// Insert a newline, inheriting each cursor line's leading whitespace.
 pub fn insertNewlineAutoIndent(self: *Editor, buf: *const Buffer) !void {
+    const src = self.allCursors();
+    const n = src.len;
+    const Span = struct { off: usize, len: usize };
+    var plans_stack: [64]CursorEditPlan = undefined;
+    var spans_stack: [64]Span = undefined;
+    var plans_heap: ?[]CursorEditPlan = null;
+    var spans_heap: ?[]Span = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    defer if (spans_heap) |h| self.allocator.free(h);
+    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    const spans: []Span = if (n <= 64) spans_stack[0..n] else blk: {
+        spans_heap = try self.allocator.alloc(Span, n);
+        break :blk spans_heap.?;
+    };
+
+    var pool: std.ArrayListUnmanaged(u8) = .empty;
+    defer pool.deinit(self.allocator);
     var line_buf: [8192]u8 = undefined;
-    const lc = buf.byteToLineCol(self.primary().cursor);
-    const content = buf.lineSlice(lc.line, &line_buf);
-    // leading whitespace up to the cursor column (or full indent)
-    var indent_len: usize = 0;
-    while (indent_len < content.len and (content[indent_len] == ' ' or content[indent_len] == '\t')) {
-        indent_len += 1;
+    for (src, 0..) |cp, i| {
+        const s = cp.start();
+        const e = cp.end();
+        const lc = buf.byteToLineCol(s);
+        const content = buf.lineSlice(lc.line, &line_buf);
+        var indent_len: usize = 0;
+        while (indent_len < content.len and (content[indent_len] == ' ' or content[indent_len] == '\t')) {
+            indent_len += 1;
+        }
+        if (lc.col < indent_len) indent_len = lc.col;
+        const off = pool.items.len;
+        try pool.ensureUnusedCapacity(self.allocator, 1 + indent_len);
+        pool.appendAssumeCapacity('\n');
+        pool.appendSliceAssumeCapacity(content[0..indent_len]);
+        const ins_len = 1 + indent_len;
+        spans[i] = .{ .off = off, .len = ins_len };
+        plans[i] = .{
+            .del_start = s,
+            .del_end = e,
+            .insert = &.{},
+            .new_cursor = s + ins_len,
+            .new_anchor = s + ins_len,
+            .new_desired_col = indent_len,
+        };
     }
-    // if cursor is inside the indent region, only indent up to the cursor
-    if (lc.col < indent_len) indent_len = lc.col;
-    // +2 slack: 1 newline byte + up to 8192 indent bytes (the old
-    // [8192] buffer overflowed by exactly one byte on a full-width
-    // all-whitespace line).
-    var with_nl: [8194]u8 = undefined;
-    with_nl[0] = '\n';
-    @memcpy(with_nl[1 .. 1 + indent_len], content[0..indent_len]);
-    try self.insertText(with_nl[0 .. 1 + indent_len]);
+    for (spans, 0..) |sp, i| {
+        plans[i].insert = pool.items[sp.off .. sp.off + sp.len];
+    }
+    try self.applyEditAcrossCursors(buf, plans);
 }
 
 /// Delete [start, end) with undo recording (public, used by cut).
@@ -96,23 +109,9 @@ pub fn deleteSelection(self: *Editor) !void {
 }
 
 pub fn backspace(self: *Editor) !void {
-    if (self.hasSelection()) {
-        try self.deleteSelection();
-        return;
-    }
-    const c = self.primary().cursor;
-    const p = self.buffer.prevChar(c);
-    if (p == c) return;
-    try self.deleteRangeRecorded(p, c);
+    return self.deleteAtAllCursors(.left);
 }
 
 pub fn deleteForward(self: *Editor) !void {
-    if (self.hasSelection()) {
-        try self.deleteSelection();
-        return;
-    }
-    const c = self.primary().cursor;
-    const n = self.buffer.nextChar(c);
-    if (n == c) return;
-    try self.deleteRangeRecorded(c, n);
+    return self.deleteAtAllCursors(.right);
 }

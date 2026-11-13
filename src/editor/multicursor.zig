@@ -27,113 +27,276 @@ fn findIndexBySeq(list: []const CursorPos, seq: u64) usize {
     return 0;
 }
 
-/// Insert at EVERY cursor (typed with multi-cursors). Applies
-/// bottom-up so earlier positions stay valid.
-pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
-    self.checkForeignDrift(); // r5 P1-2: before the group opens
-    const src = self.allCursors();
-    const n = src.len;
-    const all = try self.allocator.dupe(CursorPos, src);
-    defer self.allocator.free(all);
-    const old_primary_seq = self.primary().seq;
-    const old_focus_seq = self.focusCursor().seq;
-    sortDescByCursor(all);
-    self.beginUndoGroup(); // one Ctrl+Z undoes the whole multi-insert
-    defer self.endUndoGroup();
-    const out = try self.allocator.alloc(CursorPos, n);
-    defer self.allocator.free(out);
-    var watermark: usize = std.math.maxInt(usize);
-    for (all, 0..) |cp, i| {
-        // Overlap guard (backspaceMulti's M11 pattern): when one
-        // selection swallows another cursor, positions below an applied
-        // deletion are stale - clamp to the deletion watermark instead of
-        // deleting/inserting at offsets that no longer exist (adversarial
-        // review r2, P0-10).
-        var pos = @min(cp.cursor, watermark);
-        const anchor = @min(cp.anchor, watermark);
-        if (anchor != pos) {
-            const s = @min(anchor, pos);
-            const e = @max(anchor, pos);
-            try self.deleteRangeRecorded(s, e);
-            watermark = @min(watermark, s);
-            pos = s;
-        }
-        // Atomic record+mutation per cursor (fixes-recheck P2 #7).
-        try self.reserveUndo(1); // before dupe: a failed reserve cannot leak the copy
-        const record_text = try self.allocator.dupe(u8, text);
-        self.buffer.insert(pos, text) catch |e| {
-            self.allocator.free(record_text); // insert OOM used to leak the record copy (fixes-recheck §五 P3)
-            return e;
-        };
-        self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
-        self.clearRedo();
-        out[i] = .{
-            .cursor = pos + text.len,
-            .anchor = pos + text.len,
-            .desired_col = 0,
-            .seq = cp.seq,
-        };
-    }
-    const p_idx = findIndexBySeq(out, old_primary_seq);
-    const f_idx = findIndexBySeq(out, old_focus_seq);
-    self.dirty = true;
-    self.setCursors(out, p_idx, f_idx) catch {};
+pub const CursorEditPlan = struct {
+    del_start: usize,
+    del_end: usize,
+    insert: []const u8 = &.{},
+    new_cursor: usize,
+    new_anchor: usize,
+    new_desired_col: usize = 0,
+};
+
+fn isEmptyPairAt(buf: *const Buffer, pos: usize) bool {
+    if (pos == 0 or pos >= buf.len) return false;
+    const prev = buf.atByte(pos - 1);
+    const next = buf.atByte(pos);
+    return (prev == '(' and next == ')') or
+        (prev == '[' and next == ']') or
+        (prev == '{' and next == '}') or
+        (prev == '"' and next == '"') or
+        (prev == '\'' and next == '\'');
 }
 
-/// Delete at every cursor — the shared body of backspaceMulti and
-/// deleteForwardMulti (architecture review 2026-09-26, B5): the two
-/// clones differed only in which neighbor char bounds the deletion and
-/// which side the caret lands on.
-pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
-    self.checkForeignDrift(); // r6 P3: BEFORE the group opens, matching insertTextMulti
+/// Apply one edit plan per normalized cursor in linear O(N) time:
+/// Pass 1 applies buffer mutations descending (with overlap watermark);
+/// Pass 2 propagates cumulative signed deltas ascending and normalizes.
+pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const CursorEditPlan) !void {
+    _ = buf;
     const src = self.allCursors();
-    const n = src.len;
-    const all = try self.allocator.dupe(CursorPos, src);
-    defer self.allocator.free(all);
+    const n = plans.len;
+    if (n == 0 or n != src.len) return;
+
+    var has_buffer_edit = false;
+    var undo_ops: usize = 0;
+    for (plans) |plan| {
+        if (plan.del_end > plan.del_start) {
+            has_buffer_edit = true;
+            undo_ops += 1;
+        }
+        if (plan.insert.len > 0) {
+            has_buffer_edit = true;
+            undo_ops += 1;
+        }
+    }
+
+    var deltas_stack: [64]isize = undefined;
+    var seqs_stack: [64]u64 = undefined;
+    var cursors_stack: [64]CursorPos = undefined;
+    var deltas_heap: ?[]isize = null;
+    var seqs_heap: ?[]u64 = null;
+    var cursors_heap: ?[]CursorPos = null;
+    defer if (deltas_heap) |h| self.allocator.free(h);
+    defer if (seqs_heap) |h| self.allocator.free(h);
+    defer if (cursors_heap) |h| self.allocator.free(h);
+
+    const deltas: []isize = if (n <= 64) deltas_stack[0..n] else blk: {
+        deltas_heap = try self.allocator.alloc(isize, n);
+        break :blk deltas_heap.?;
+    };
+    const orig_seqs: []u64 = if (n <= 64) seqs_stack[0..n] else blk: {
+        seqs_heap = try self.allocator.alloc(u64, n);
+        break :blk seqs_heap.?;
+    };
+    const next_cursors: []CursorPos = if (n <= 64) cursors_stack[0..n] else blk: {
+        cursors_heap = try self.allocator.alloc(CursorPos, n);
+        break :blk cursors_heap.?;
+    };
+
     const old_primary_seq = self.primary().seq;
     const old_focus_seq = self.focusCursor().seq;
-    sortDescByCursor(all);
-    const out = try self.allocator.alloc(CursorPos, n);
-    defer self.allocator.free(out);
-    // Overlap guard : when one cursor's selection contains another
-    // cursor, positions below an applied deletion are stale. Applied
-    // desc, so clamp every later cursor to the highest deleted start.
-    var watermark: usize = std.math.maxInt(usize);
-    self.beginUndoGroup();
-    defer self.endUndoGroup();
-    for (all, 0..) |cp, i| {
-        const cur = @min(cp.cursor, watermark);
-        const anc = @min(cp.anchor, watermark);
-        if (anc != cur) {
-            const s = @min(anc, cur);
-            const e = @max(anc, cur);
-            try self.deleteRangeRecorded(s, e);
-            watermark = @min(watermark, s);
-            out[i] = .{ .cursor = s, .anchor = s, .desired_col = 0, .seq = cp.seq };
-            continue;
+    for (src, 0..) |cp, i| orig_seqs[i] = cp.seq;
+
+    if (n > 1) {
+        try self.cursors_buf.ensureTotalCapacity(self.allocator, n);
+    }
+
+    if (!has_buffer_edit) {
+        for (plans, 0..) |plan, idx| {
+            next_cursors[idx] = .{
+                .cursor = @min(plan.new_cursor, self.buffer.len),
+                .anchor = @min(plan.new_anchor, self.buffer.len),
+                .desired_col = plan.new_desired_col,
+                .seq = orig_seqs[idx],
+            };
         }
-        // the neighbor char bounds the deletion; the caret lands on its
-        // far side (back of the deleted span for backspace, front for
-        // delete-forward)
-        const nb = if (dir == .left) self.buffer.prevChar(cur) else self.buffer.nextChar(cur);
-        if (nb == cur) {
-            out[i] = .{ .cursor = cur, .anchor = cur, .desired_col = cp.desired_col, .seq = cp.seq };
+        const p_idx = findIndexBySeq(next_cursors, old_primary_seq);
+        const f_idx = findIndexBySeq(next_cursors, old_focus_seq);
+        try self.setCursors(next_cursors, p_idx, f_idx);
+        return;
+    }
+
+    try self.reserveUndo(undo_ops);
+    self.checkForeignDrift();
+    self.beginUndoGroup();
+    var group_open = true;
+    errdefer if (group_open) self.endUndoGroup();
+
+    // Pass 1: apply mutations bottom-up (descending) so earlier offsets stay valid.
+    var watermark: usize = std.math.maxInt(usize);
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const plan = plans[i];
+        const s = @min(plan.del_start, watermark);
+        const e = @min(plan.del_end, watermark);
+        const eclipsed = (watermark < plan.del_end) or (watermark < plan.del_start);
+        var actual_del: usize = 0;
+        if (e > s) {
+            try self.deleteRangeRecorded(s, e);
+            actual_del = e - s;
+        }
+        watermark = @min(watermark, s);
+        var actual_ins: usize = 0;
+        if (!eclipsed and plan.insert.len > 0) {
+            try self.insertAt(s, plan.insert);
+            actual_ins = plan.insert.len;
+        }
+        deltas[i] = @as(isize, @intCast(actual_ins)) - @as(isize, @intCast(actual_del));
+        const cur_local = if (eclipsed) watermark else plan.new_cursor;
+        const anc_local = if (eclipsed) watermark else plan.new_anchor;
+        next_cursors[i] = .{
+            .cursor = cur_local,
+            .anchor = anc_local,
+            .desired_col = plan.new_desired_col,
+            .seq = orig_seqs[i],
+        };
+    }
+
+    // Pass 2: propagate cumulative signed deltas ascending in O(N).
+    var cum: isize = 0;
+    for (next_cursors, 0..) |*cp, idx| {
+        const c_signed = @as(isize, @intCast(cp.cursor)) + cum;
+        const a_signed = @as(isize, @intCast(cp.anchor)) + cum;
+        cp.cursor = @min(@as(usize, @intCast(@max(@as(isize, 0), c_signed))), self.buffer.len);
+        cp.anchor = @min(@as(usize, @intCast(@max(@as(isize, 0), a_signed))), self.buffer.len);
+        cum += deltas[idx];
+    }
+
+    const p_idx = findIndexBySeq(next_cursors, old_primary_seq);
+    const f_idx = findIndexBySeq(next_cursors, old_focus_seq);
+    try self.setCursors(next_cursors, p_idx, f_idx);
+    self.dirty = true;
+    self.endUndoGroup();
+    group_open = false;
+}
+
+/// Insert `text` at every cursor/selection inside one undo group.
+pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
+    const src = self.allCursors();
+    const n = src.len;
+    var plans_stack: [64]CursorEditPlan = undefined;
+    var plans_heap: ?[]CursorEditPlan = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    for (src, 0..) |cp, i| {
+        const s = cp.start();
+        const e = cp.end();
+        plans[i] = .{
+            .del_start = s,
+            .del_end = e,
+            .insert = text,
+            .new_cursor = s + text.len,
+            .new_anchor = s + text.len,
+            .new_desired_col = 0,
+        };
+    }
+    try self.applyEditAcrossCursors(self.buffer, plans);
+}
+
+/// Delete selection or one neighbor cluster (`\r\n`, empty auto-close pair on
+/// backspace, or UTF-8 codepoint) at every cursor.
+pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
+    const src = self.allCursors();
+    const n = src.len;
+    var plans_stack: [64]CursorEditPlan = undefined;
+    var plans_heap: ?[]CursorEditPlan = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    for (src, 0..) |cp, i| {
+        if (!cp.isEmpty()) {
+            const s = cp.start();
+            plans[i] = .{
+                .del_start = s,
+                .del_end = cp.end(),
+                .new_cursor = s,
+                .new_anchor = s,
+            };
             continue;
         }
         if (dir == .left) {
-            try self.deleteRangeRecorded(nb, cur);
-            watermark = @min(watermark, nb);
-            out[i] = .{ .cursor = nb, .anchor = nb, .desired_col = 0, .seq = cp.seq };
+            if (isEmptyPairAt(self.buffer, cp.cursor)) {
+                plans[i] = .{
+                    .del_start = cp.cursor - 1,
+                    .del_end = cp.cursor + 1,
+                    .new_cursor = cp.cursor - 1,
+                    .new_anchor = cp.cursor - 1,
+                };
+            } else {
+                const nb = ed.prevCluster(self.buffer, cp.cursor);
+                plans[i] = .{
+                    .del_start = nb,
+                    .del_end = cp.cursor,
+                    .new_cursor = nb,
+                    .new_anchor = nb,
+                    .new_desired_col = if (nb == cp.cursor) cp.desired_col else 0,
+                };
+            }
         } else {
-            try self.deleteRangeRecorded(cur, nb);
-            watermark = @min(watermark, cur);
-            out[i] = .{ .cursor = cur, .anchor = cur, .desired_col = 0, .seq = cp.seq };
+            const nb = ed.nextCluster(self.buffer, cp.cursor);
+            plans[i] = .{
+                .del_start = cp.cursor,
+                .del_end = nb,
+                .new_cursor = cp.cursor,
+                .new_anchor = cp.cursor,
+                .new_desired_col = if (nb == cp.cursor) cp.desired_col else 0,
+            };
         }
     }
-    const p_idx = findIndexBySeq(out, old_primary_seq);
-    const f_idx = findIndexBySeq(out, old_focus_seq);
-    self.dirty = true;
-    self.setCursors(out, p_idx, f_idx) catch {};
+    try self.applyEditAcrossCursors(self.buffer, plans);
+}
+
+fn deleteWordsAcrossCursors(self: *Editor, buf: *const Buffer, dir: DeleteDir) !void {
+    const src = self.allCursors();
+    const n = src.len;
+    var plans_stack: [64]CursorEditPlan = undefined;
+    var plans_heap: ?[]CursorEditPlan = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    for (src, 0..) |cp, i| {
+        if (!cp.isEmpty()) {
+            const s = cp.start();
+            plans[i] = .{
+                .del_start = s,
+                .del_end = cp.end(),
+                .new_cursor = s,
+                .new_anchor = s,
+            };
+        } else if (dir == .left) {
+            const b = ed.wordBoundaryLeft(buf, cp.cursor);
+            plans[i] = .{
+                .del_start = b,
+                .del_end = cp.cursor,
+                .new_cursor = b,
+                .new_anchor = b,
+            };
+        } else {
+            const b = ed.wordBoundaryRight(buf, cp.cursor);
+            plans[i] = .{
+                .del_start = cp.cursor,
+                .del_end = b,
+                .new_cursor = cp.cursor,
+                .new_anchor = cp.cursor,
+            };
+        }
+    }
+    try self.applyEditAcrossCursors(buf, plans);
+}
+
+pub fn deleteWordLeft(self: *Editor, buf: *const Buffer) !void {
+    return deleteWordsAcrossCursors(self, buf, .left);
+}
+
+pub fn deleteWordRight(self: *Editor, buf: *const Buffer) !void {
+    return deleteWordsAcrossCursors(self, buf, .right);
 }
 
 /// Backspace at every cursor.
@@ -357,57 +520,50 @@ pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
     }
 }
 
-/// align_cursors (focus Alt-A): pad each extra cursor's line so the
-/// cursors line up in the same column.
-pub fn alignCursors(self: *Editor, buf: *Buffer) !void {
+/// align_cursors (focus Alt-A): pad each cursor's line so the cursors line up in the same column.
+pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
     if (!self.isMultiCursor()) return;
-    self.checkForeignDrift(); // r5 P1-2: before the group opens
     const all = self.allCursors();
     const n = all.len;
-    const cols = try self.allocator.alloc(usize, n);
-    defer self.allocator.free(cols);
+    var cols_stack: [64]usize = undefined;
+    var cols_heap: ?[]usize = null;
+    defer if (cols_heap) |h| self.allocator.free(h);
+    const cols: []usize = if (n <= 64) cols_stack[0..n] else blk: {
+        cols_heap = try self.allocator.alloc(usize, n);
+        break :blk cols_heap.?;
+    };
     var max_col: usize = 0;
     for (all, 0..) |cp, i| {
         cols[i] = buf.byteToLineCol(cp.cursor).col;
         if (cols[i] > max_col) max_col = cols[i];
     }
-    // apply bottom-up
-    const idx = try self.allocator.alloc(usize, n);
-    defer self.allocator.free(idx);
-    for (0..n) |i| idx[i] = i;
-    std.mem.sort(usize, idx, all, struct {
-        fn lt(list: []const CursorPos, a: usize, b: usize) bool {
-            return list[a].cursor > list[b].cursor;
-        }
-    }.lt);
-    // Atomic record+mutation per cursor (fixes-recheck r2 P1 #1: this
-    // was the FIFTH unrecorded write path — align then Ctrl+Z replayed
-    // stale offsets, silently corrupting text). One undo group so the
-    // whole alignment rewinds as a single step, mirroring
-    // insertTextMulti; reserve covers the pushes (max one per cursor).
-    self.beginUndoGroup();
-    defer self.endUndoGroup();
-    var idx_count: usize = 0;
-    for (idx) |i| {
-        if (max_col > cols[i]) idx_count += 1;
-    }
-    if (idx_count == 0) return; // nothing to pad: keep redo + clean flag intact (fixes-recheck r4 P3 #b)
-    try self.reserveUndo(idx_count); // exactly one push per padding cursor (fixes-recheck r3 P3 #4)
-    for (idx) |i| {
+    var max_pad: usize = 0;
+    for (cols) |c| max_pad = @max(max_pad, max_col - c);
+    if (max_pad == 0) return;
+
+    const spaces = try self.allocator.alloc(u8, max_pad);
+    defer self.allocator.free(spaces);
+    @memset(spaces, ' ');
+
+    var plans_stack: [64]CursorEditPlan = undefined;
+    var plans_heap: ?[]CursorEditPlan = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    for (all, 0..) |cp, i| {
         const pad = max_col - cols[i];
-        if (pad == 0) continue;
-        const spaces = try self.allocator.alloc(u8, pad);
-        defer self.allocator.free(spaces);
-        @memset(spaces, ' ');
-        // dupe BEFORE the mutation (fixes-recheck r3 P2 #2: the old
-        // order left an applied-but-unrecorded insert on dupe OOM)
-        const record_text = try self.allocator.dupe(u8, spaces);
-        errdefer self.allocator.free(record_text);
-        try self.buffer.insert(all[i].cursor, spaces);
-        self.pushUndo(.{ .kind = .insert, .pos = all[i].cursor, .text = record_text }) catch unreachable; // capacity reserved above
+        plans[i] = .{
+            .del_start = cp.cursor,
+            .del_end = cp.cursor,
+            .insert = spaces[0..pad],
+            .new_cursor = cp.cursor + pad,
+            .new_anchor = cp.cursor + pad,
+            .new_desired_col = max_col,
+        };
     }
-    self.clearRedo();
-    self.dirty = true;
+    try self.applyEditAcrossCursors(buf, plans);
 }
 
 /// add_cursors_to_line_starts (focus Alt-Shift-Ctrl-I).
