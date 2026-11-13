@@ -78,6 +78,48 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
     }
 }
 
+fn totalSelectedCount(a: *const App) usize {
+    const buf = a.workspace.buffer;
+    const all = a.workspace.editor.allCursors();
+    var total_bytes: usize = 0;
+    for (all) |cp| total_bytes += cp.end() - cp.start();
+    if (total_bytes == 0) return 0;
+    // Fast path past 64KB avoids scanning huge buffers during status paint.
+    if (total_bytes > 65536) return total_bytes;
+    var count: usize = 0;
+    var tmp: [4096]u8 = undefined;
+    for (all) |cp| {
+        if (cp.anchor == cp.cursor) continue;
+        var pos = cp.start();
+        const end = cp.end();
+        while (pos < end) {
+            const chunk_len = @min(end - pos, tmp.len);
+            const s = buf.copyRange(pos, pos + chunk_len, &tmp);
+            for (s) |b| {
+                if ((b & 0xC0) != 0x80) count += 1;
+            }
+            pos += chunk_len;
+        }
+    }
+    return count;
+}
+
+pub fn formatStatusPos(a: *const App, buf: []u8) []const u8 {
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
+    const n = a.workspace.editor.cursorCount();
+    const sel = totalSelectedCount(a);
+    if (n > 1) {
+        return if (sel > 0)
+            i18n.bufFmt(buf, .sb_cursors_sel, .{ n, sel })
+        else
+            i18n.bufFmt(buf, .sb_cursors, .{n});
+    }
+    return if (sel > 0)
+        i18n.bufFmt(buf, .sb_pos_sel, .{ lc.line + 1, lc.col + 1, sel })
+    else
+        i18n.bufFmt(buf, .sb_pos, .{ lc.line + 1, lc.col + 1 });
+}
+
 pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
     const sb_h = statusBarHeight(
         a,
@@ -87,12 +129,8 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
     a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), sb_h, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), 1.0 * a.renderer.dpi_scale, a.renderer.gutter_brush);
 
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     var buf: [128]u8 = undefined;
-    const left = if (a.workspace.editor.cursorCount() > 1)
-        i18n.bufFmt(&buf, .sb_pos_cursors, .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 })
-    else
-        i18n.bufFmt(&buf, .sb_pos, .{ lc.line + 1, lc.col + 1 });
+    const left = formatStatusPos(a, &buf);
     // Vertical centering (user report: the text sat low and its box even
     // crossed the bar's bottom edge): drawText's y is the TOP of a
     // line_height cell (the renderer centers the glyph box inside it), so

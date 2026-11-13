@@ -394,7 +394,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // run after the pump returns (runInputFrame), so a burst of messages is
         // dispatched in order against one consistent frame. Non-input messages
         // keep their synchronous handling above and below.
-        w.WM_KEYDOWN, w.WM_SYSKEYDOWN, w.WM_KEYUP, w.WM_SYSKEYUP, w.WM_CHAR, w.WM_LBUTTONDBLCLK, w.WM_LBUTTONDOWN, w.WM_LBUTTONUP, w.WM_MOUSEMOVE, w.WM_MOUSEWHEEL, 0x020E, 0x02A3 => {
+        w.WM_KEYDOWN, w.WM_SYSKEYDOWN, w.WM_KEYUP, w.WM_SYSKEYUP, w.WM_CHAR, w.WM_LBUTTONDBLCLK, w.WM_LBUTTONDOWN, w.WM_LBUTTONUP, w.WM_MBUTTONDOWN, w.WM_MBUTTONUP, w.WM_MOUSEMOVE, w.WM_MOUSEWHEEL, 0x020E, 0x02A3 => {
             a.input.collect(msg, wparam, lparam);
             return 0;
         },

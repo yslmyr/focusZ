@@ -116,7 +116,7 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
         .text_input => editors.handleText(a, @intCast(ev.utf32)),
         .mouse_dblclick => editors.mouseDoubleClick(a, ev),
         .mouse_button => blk: {
-            if (ev.button != .mouse_left) break :blk false;
+            if (ev.button != .mouse_left and ev.button != .mouse_middle) break :blk false;
             break :blk if (ev.pressed) editors.mouseDown(a, ev) else editors.mouseUp(a, ev);
         },
         .mouse_move => editors.mouseMove(a, ev),

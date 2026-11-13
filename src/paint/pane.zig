@@ -208,6 +208,33 @@ pub fn drawTokens(a: *App, content: []const u8, s: usize, e: usize, tx0: f32, y:
 /// the whole line (s=0, e=content.len). Cursor anchors are absolute buffer
 /// bytes, offset by `line_start` here. The two copies had already drifted
 /// once (the wrapped selection byte base, 2026-09-23 P1).
+/// Binary-search `all_cursors` (sorted, non-overlapping) for cursors touching
+/// `[range_start, range_end]`. Keeps per-row & caret paint `O(log N + K_vis)`.
+fn visibleCursorSlice(all_cursors: []const CursorPos, range_start: usize, range_end: usize) []const CursorPos {
+    if (all_cursors.len == 0 or range_end < range_start) return &.{};
+    var l: usize = 0;
+    var r: usize = all_cursors.len;
+    while (l < r) {
+        const m = l + (r - l) / 2;
+        if (all_cursors[m].end() < range_start) {
+            l = m + 1;
+        } else {
+            r = m;
+        }
+    }
+    const lo = l;
+    r = all_cursors.len;
+    while (l < r) {
+        const m = l + (r - l) / 2;
+        if (all_cursors[m].start() <= range_end) {
+            l = m + 1;
+        } else {
+            r = m;
+        }
+    }
+    return all_cursors[lo..l];
+}
+
 fn drawRowDecorations(
     a: *App,
     content: []const u8,
@@ -220,8 +247,24 @@ fn drawRowDecorations(
     y: f32,
     lh: f32,
 ) void {
-    // current line highlight (every segment row in wrap mode)
-    if (line == cursor_lc.line) {
+    const row_cursors = visibleCursorSlice(all_cursors, line_start + s, line_start + e);
+    const line_cursors = if (s == 0 and e == content.len)
+        row_cursors
+    else
+        visibleCursorSlice(all_cursors, line_start, line_start + content.len);
+
+    // current line highlight (every segment row in wrap mode; highlight active cursor lines)
+    var line_active = (line == cursor_lc.line);
+    if (!line_active) {
+        const line_end = line_start + content.len;
+        for (line_cursors) |cp| {
+            if (cp.cursor >= line_start and cp.cursor <= line_end) {
+                line_active = true;
+                break;
+            }
+        }
+    }
+    if (line_active) {
         a.renderer.fillRect(a.layout.draw_x0 + gutterWidth(
             a,
         ), y, a.layout.draw_w - gutterWidth(
@@ -231,10 +274,17 @@ fn drawRowDecorations(
 
     // selections, clipped to the window (measurements start at the window's
     // first byte, so every row's prefix is its own)
-    for (all_cursors) |cp| {
+    for (row_cursors) |cp| {
         if (cp.anchor == cp.cursor) continue;
         const cs = @min(cp.anchor, cp.cursor);
         const ce = @max(cp.anchor, cp.cursor);
+        if (s == 0 and content.len == 0 and cs <= line_start and ce > line_start) {
+            const sliver_w = @max(4.0 * a.renderer.dpi_scale, a.viewport.char_advance * 0.5);
+            a.renderer.fillRect(textOriginX(
+                a,
+            ), y, sliver_w, lh, a.renderer.selection_brush);
+            continue;
+        }
         const rs = @max(cs, line_start + s);
         const re = @min(ce, line_start + e);
         if (re <= rs) continue;
@@ -531,7 +581,26 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         ), a.layout.draw_h);
         defer a.renderer.popClip();
         if (show) {
-            for (all_cursors) |cp| {
+            const vis_cursors = blk: {
+                const lc_max = a.workspace.buffer.lineCount() -| 1;
+                if (a.layout.line_wrap) {
+                    const tot = viewport.totalVisualRows(a);
+                    const r0 = @min(a.workspace.editor.viewport.scroll_line, tot -| 1);
+                    const r1 = @min(a.workspace.editor.viewport.scroll_line + rows + extra, tot -| 1);
+                    const f0 = viewport.rowToLineSeg(a, r0);
+                    const f1 = viewport.rowToLineSeg(a, r1);
+                    const vs = a.workspace.buffer.lineColToByte(f0.line, 0);
+                    const ve = a.workspace.buffer.lineColToByte(@min(f1.line, lc_max), std.math.maxInt(usize));
+                    break :blk visibleCursorSlice(all_cursors, vs, ve);
+                } else {
+                    const l0 = @min(a.workspace.editor.viewport.scroll_line, lc_max);
+                    const l1 = @min(a.workspace.editor.viewport.scroll_line + rows + extra, lc_max);
+                    const vs = a.workspace.buffer.lineColToByte(l0, 0);
+                    const ve = a.workspace.buffer.lineColToByte(l1, std.math.maxInt(usize));
+                    break :blk visibleCursorSlice(all_cursors, vs, ve);
+                }
+            };
+            for (vis_cursors) |cp| {
                 if (cp.anchor != cp.cursor) continue; // has selection: no caret
                 const lc = a.workspace.buffer.byteToLineCol(cp.cursor);
                 // Visibility guards (unchanged): a no-wrap caret outside the

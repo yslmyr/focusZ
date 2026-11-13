@@ -2358,3 +2358,183 @@ test "Task 7: keyboard columnSelectStep ragged lines, UTF-8, direction flip, >64
     for (0..70) |_| viewport.columnSelectStep(a, .down);
     try std.testing.expectEqual(@as(usize, 71), big_ed.cursorCount());
 }
+
+fn clientPointForLineCol(a: *App, line: usize, col_px: f32) struct { x: i32, y: i32 } {
+    const r = viewport.paneRect(a, a.layout.active_pane);
+    const lh = viewport.lineHeight(a);
+    const x_f = r.x + viewport.gutterWidth(a) + viewport.padLeft(a) - a.workspace.editor.viewport.scroll_x + col_px;
+    const y_f = r.y + @as(f32, @floatFromInt(line)) * lh + lh * 0.5;
+    return .{ .x = @intFromFloat(@round(x_f)), .y = @intFromFloat(@floor(y_f)) };
+}
+
+test "Task 8: Alt+Click add/toggle, Alt+Drag, Alt+DoubleClick, Shift+Click, Middle-Mouse and Shift+Alt+Drag column box" {
+    const alloc = std.testing.allocator;
+    const widgets = @import("widgets/mod.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    app_local.window.client_w = 1000;
+    app_local.window.client_h = 600;
+    app_local.renderer.line_height = 24.0;
+    app_local.renderer.dpi_scale = 1.0;
+    app_local.viewport.char_advance = 8.0;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+
+    var buffer = try Buffer.init(alloc, "abcdef\n\nxy\n123456\nhello world");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // 1. Plain click sets cursor & desired_col (on line 0 col 2)
+    editor.setSinglePos(0);
+    const pt0 = clientPointForLineCol(a, 0, 16.0);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = pt0.x, .y = pt0.y });
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = false, .x = pt0.x, .y = pt0.y });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), editor.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 2), editor.primary().desired_col);
+    try std.testing.expectEqual(app_mod.DragMode.none, a.window.drag_mode);
+
+    // 2. Alt+Click adds cursor on line 3 col 4; Alt+Click same spot toggle-removes it
+    const pt_alt = clientPointForLineCol(a, 3, 32.0);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = pt_alt.x, .y = pt_alt.y, .mods = .{ .alt = true } });
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = false, .x = pt_alt.x, .y = pt_alt.y, .mods = .{ .alt = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 15), editor.focusCursor().cursor); // line 3 start=11 + 4
+
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = pt_alt.x, .y = pt_alt.y, .mods = .{ .alt = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), editor.primary().cursor);
+
+    // Toggle-remove does NOT remove the sole remaining cursor
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = pt0.x, .y = pt0.y, .mods = .{ .alt = true } });
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = false, .x = pt0.x, .y = pt0.y, .mods = .{ .alt = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), editor.cursorCount());
+
+    // 3. Alt+Click + Drag extends ONLY the newly added cursor, keeping cursor 0 untouched
+    const pt_drag_end = clientPointForLineCol(a, 4, 40.0); // line 4 col 5 ("hello| world")
+    const pt_drag_start = clientPointForLineCol(a, 4, 0.0);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = pt_drag_start.x, .y = pt_drag_start.y, .mods = .{ .alt = true } });
+    a.input.push(.{ .kind = .mouse_move, .x = pt_drag_end.x, .y = pt_drag_end.y, .mods = .{ .alt = true } });
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = false, .x = pt_drag_end.x, .y = pt_drag_end.y, .mods = .{ .alt = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), editor.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 2), editor.allCursors()[0].anchor);
+    try std.testing.expectEqual(@as(usize, 18), editor.allCursors()[1].anchor); // line 4 start
+    try std.testing.expectEqual(@as(usize, 23), editor.allCursors()[1].cursor); // +5
+
+    // 4. Alt+DoubleClick adds word ("world") without clearing existing cursors
+    const pt_dbl = clientPointForLineCol(a, 4, 60.0); // inside "world" (bytes 24..29)
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_dblclick, .button = .mouse_left, .pressed = true, .x = pt_dbl.x, .y = pt_dbl.y, .mods = .{ .alt = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 3), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 24), editor.allCursors()[2].anchor);
+    try std.testing.expectEqual(@as(usize, 29), editor.allCursors()[2].cursor);
+
+    // 5. Shift+Click collapses back to primary().anchor extending to clicked byte
+    const pt_shift = clientPointForLineCol(a, 0, 40.0); // line 0 col 5
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = pt_shift.x, .y = pt_shift.y, .mods = .{ .shift = true } });
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = false, .x = pt_shift.x, .y = pt_shift.y, .mods = .{ .shift = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 5), editor.primary().cursor);
+
+    // 6. Middle-Mouse Drag across ragged lines builds rectangular column box
+    const mb0 = clientPointForLineCol(a, 0, 16.0); // line 0 col 2
+    const mb1 = clientPointForLineCol(a, 3, 40.0); // line 3 col 5
+    try std.testing.expect(widgets.dispatch(a, .{ .kind = .mouse_button, .button = .mouse_middle, .pressed = true, .x = mb0.x, .y = mb0.y }));
+    try std.testing.expectEqual(app_mod.DragMode.column_box, a.window.drag_mode);
+    try std.testing.expect(widgets.dispatch(a, .{ .kind = .mouse_move, .x = mb1.x, .y = mb1.y }));
+    try std.testing.expect(widgets.dispatch(a, .{ .kind = .mouse_button, .button = .mouse_middle, .pressed = false, .x = mb1.x, .y = mb1.y }));
+    try std.testing.expectEqual(app_mod.DragMode.none, a.window.drag_mode);
+    try std.testing.expectEqual(@as(usize, 4), editor.cursorCount());
+    // Line 0 ("abcdef"): cols 2..5
+    try std.testing.expectEqual(@as(usize, 2), editor.allCursors()[0].anchor);
+    try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[0].cursor);
+    // Line 1 (blank, byte 7): clamped empty caret at 7
+    try std.testing.expectEqual(@as(usize, 7), editor.allCursors()[1].anchor);
+    try std.testing.expectEqual(@as(usize, 7), editor.allCursors()[1].cursor);
+    // Line 2 ("xy", start=8..10): clamped empty caret at EOL 10
+    try std.testing.expectEqual(@as(usize, 10), editor.allCursors()[2].anchor);
+    try std.testing.expectEqual(@as(usize, 10), editor.allCursors()[2].cursor);
+    // Line 3 ("123456", start=11): cols 2..5 => [13, 16]
+    try std.testing.expectEqual(@as(usize, 13), editor.allCursors()[3].anchor);
+    try std.testing.expectEqual(@as(usize, 16), editor.allCursors()[3].cursor);
+
+    // 7. Shift+Alt+Click from primary() anchor at (line 0 col 1) to (line 3 col 3)
+    editor.setSinglePos(1);
+    const sa_end = clientPointForLineCol(a, 3, 24.0);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = true, .x = sa_end.x, .y = sa_end.y, .mods = .{ .shift = true, .alt = true } });
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_left, .pressed = false, .x = sa_end.x, .y = sa_end.y, .mods = .{ .shift = true, .alt = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 4), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 1), editor.allCursors()[0].anchor);
+    try std.testing.expectEqual(@as(usize, 3), editor.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 12), editor.allCursors()[3].anchor);
+    try std.testing.expectEqual(@as(usize, 14), editor.allCursors()[3].cursor);
+}
+
+test "Task 8: status bar formats 1 cursor, selection count, and N cursors" {
+    const alloc = std.testing.allocator;
+    const chrome = @import("paint/chrome.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+
+    var buffer = try Buffer.init(alloc, "hello\nworld\nfoo");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+
+    var buf: [128]u8 = undefined;
+    editor.setSinglePos(8); // line 1 (Ln 2), col 2 (Col 3)
+    try std.testing.expectEqualStrings("Ln 2, Col 3", chrome.formatStatusPos(a, &buf));
+
+    editor.setSingleSelection(0, 5); // "hello" -> 5 selected
+    try std.testing.expectEqualStrings("Ln 1, Col 6 (5 selected)", chrome.formatStatusPos(a, &buf));
+
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 0, .anchor = 0, .seq = 1 },
+        .{ .cursor = 6, .anchor = 6, .seq = 2 },
+        .{ .cursor = 12, .anchor = 12, .seq = 3 },
+    };
+    try editor.setCursors(&cs, 0, 2);
+    try std.testing.expectEqualStrings("3 cursors", chrome.formatStatusPos(a, &buf));
+
+    const cs_sel = [_]editor_mod.CursorPos{
+        .{ .cursor = 3, .anchor = 0, .seq = 1 },
+        .{ .cursor = 8, .anchor = 6, .seq = 2 },
+    };
+    try editor.setCursors(&cs_sel, 0, 1);
+    try std.testing.expectEqualStrings("2 cursors (5 selected)", chrome.formatStatusPos(a, &buf));
+}

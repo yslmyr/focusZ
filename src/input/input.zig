@@ -212,18 +212,31 @@ pub const Input = struct {
                 }
             },
             W.WM_LBUTTONDBLCLK => {
-                self.mods = translate.modsNow();
-                self.push(translate.fromDoubleClick(pointX(lparam), pointY(lparam)));
+                const mods = translate.modsNow();
+                self.mods = mods;
+                var ev = translate.fromDoubleClick(pointX(lparam), pointY(lparam));
+                ev.mods = mods;
+                self.push(ev);
             },
             W.WM_LBUTTONDOWN, W.WM_RBUTTONDOWN, W.WM_MBUTTONDOWN => {
-                self.mods = translate.modsNow();
-                self.push(translate.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), true));
+                const mods = translate.modsNow();
+                self.mods = mods;
+                var ev = translate.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), true);
+                ev.mods = mods;
+                self.push(ev);
             },
             W.WM_LBUTTONUP, W.WM_RBUTTONUP, W.WM_MBUTTONUP => {
-                self.mods = translate.modsNow();
-                self.push(translate.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), false));
+                const mods = translate.modsNow();
+                self.mods = mods;
+                var ev = translate.fromMouseButton(buttonVk(msg), pointX(lparam), pointY(lparam), false);
+                ev.mods = mods;
+                self.push(ev);
             },
-            W.WM_MOUSEMOVE => self.push(translate.fromMouseMove(pointX(lparam), pointY(lparam))),
+            W.WM_MOUSEMOVE => {
+                var ev = translate.fromMouseMove(pointX(lparam), pointY(lparam));
+                ev.mods = translate.modsNow();
+                self.push(ev);
+            },
             W.WM_MOUSEWHEEL => {
                 self.mods = translate.modsNow();
                 self.push(translate.fromWheel(wparam, lparam));

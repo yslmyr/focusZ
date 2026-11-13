@@ -178,11 +178,17 @@ pub const PaneLayout = struct {
 };
 
 /// Native window + chrome state.
+pub const DragMode = enum { none, normal, add_drag, column_box };
+
 pub const WindowChrome = struct {
     hwnd: w.HWND = null,
     client_w: i32 = 1000,
     client_h: i32 = 700,
     mouse_dragging: bool = false,
+    drag_mode: DragMode = .none,
+    col_drag_anchor_line: usize = 0,
+    col_drag_anchor_x: f32 = 0,
+    add_drag_anchor: usize = 0,
     tracking_mouse: bool = false, // TrackMouseEvent active (for WM_MOUSELEAVE)
     surrogate_combiner: wchar.SurrogateCombiner = .{},
     last_input_tick: u64 = 0, // force cursor visible shortly after input

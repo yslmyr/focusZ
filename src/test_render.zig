@@ -3387,3 +3387,98 @@ test "overlay replace-field backspace keeps the pattern consistent" {
     @import("overlay.zig").overlayBackspace(a);
     try std.testing.expectEqual(@as(usize, 2), a.overlay.replace_len);
 }
+
+test "Task 8: multi-cursor rendering supports >64 cursors (80 visible+offscreen) and blank-line sliver" {
+    const alloc = std.testing.allocator;
+    var text_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_list.deinit(alloc);
+    // Line 0: "alpha", Line 1: "", Line 2..119: "row line text" (for 80 cursors + blank line selection)
+    try text_list.appendSlice(alloc, "alpha\n\nomega\n");
+    for (3..120) |_| try text_list.appendSlice(alloc, "row line text\n");
+
+    var fx: CaretFx = .{};
+    try fx.setup(text_list.items);
+    defer fx.teardown();
+    const a = &fx.app;
+
+    // 1. Blank-line selection sliver: select from line 0 col 2 across empty line 1 to line 2 col 2
+    a.workspace.editor.setSingleSelection(2, 9);
+    {
+        const px = try fx.paintAndRead();
+        defer alloc.free(px);
+        const bw: usize = @intCast(a.renderer.backSize().w);
+        const lh = viewport.lineHeight(a);
+        const y_blank: usize = @intFromFloat(@floor(viewport.padTop(a) + lh + lh * 0.5));
+        const x_text0: usize = @intFromFloat(@floor(viewport.textOriginX(a) + 2.0));
+        const bg_rgb = a.theme.background & 0x00FFFFFF;
+        var found_sliver = false;
+        var sx = x_text0;
+        while (sx < x_text0 + 10 and sx < bw) : (sx += 1) {
+            if (px[y_blank * bw + sx] != bg_rgb) {
+                found_sliver = true;
+                break;
+            }
+        }
+        try std.testing.expect(found_sliver);
+    }
+
+    // 2. 80 empty cursors spanning lines 0..79 (far past old 64 cap, mix of visible and offscreen)
+    var cs: [80]@import("editor.zig").CursorPos = undefined;
+    for (0..80) |li| {
+        const line_end = a.workspace.buffer.lineColToByte(li, std.math.maxInt(usize));
+        cs[li] = .{ .cursor = line_end, .anchor = line_end, .seq = li + 1 };
+    }
+    try a.workspace.editor.setCursors(&cs, 0, 79);
+    a.window.last_input_tick = platform.nowTicks();
+
+    // Scroll to bottom lines (around line 75..79 — indices past 64!) so cursors #75..79 are visible
+    a.workspace.editor.viewport.scroll_line = 75;
+    viewport.syncScrollPx(a);
+    {
+        const px = try fx.paintAndRead();
+        defer alloc.free(px);
+        const bw: usize = @intCast(a.renderer.backSize().w);
+        const lh = viewport.lineHeight(a);
+        const want = a.theme.cursor & 0x00FFFFFF;
+        // Row 4 in viewport corresponds to line 79 (80th cursor!)
+        const row4_y0: usize = @intFromFloat(@floor(viewport.padTop(a) + 4.0 * lh + 2.0));
+        const row4_y1: usize = @intFromFloat(@floor(viewport.padTop(a) + 4.5 * lh));
+        var row4_caret_px: usize = 0;
+        var yy = row4_y0;
+        while (yy < row4_y1 and yy < @as(usize, @intCast(a.window.client_h))) : (yy += 1) {
+            for (0..bw) |xx| {
+                if (px[yy * bw + xx] == want) row4_caret_px += 1;
+            }
+        }
+        try std.testing.expect(row4_caret_px > 0);
+    }
+}
+
+test "Task 8: syncImePos follows focusCursor rather than stale cursor 0" {
+    var fx: CaretFx = .{};
+    try fx.setup(repeatBytes("hello world abcdefgh\n", 15));
+    defer fx.teardown();
+    const a = &fx.app;
+    a.window.ime_composing = true;
+
+    const p0 = a.workspace.buffer.lineColToByte(1, 2);
+    const p1 = a.workspace.buffer.lineColToByte(5, 7);
+    const cs = [_]@import("editor.zig").CursorPos{
+        .{ .cursor = p0, .anchor = p0, .seq = 1 },
+        .{ .cursor = p1, .anchor = p1, .seq = 2 },
+    };
+    try a.workspace.editor.setCursors(&cs, 0, 1); // focus is cursor 1 (line 5 col 7)
+
+    try std.testing.expect(syncImePos(a, true));
+    const lc_foc = a.workspace.buffer.byteToLineCol(p1);
+    const want_foc = @import("paint.zig").caretOrigin(a, 0, 0, 0, lc_foc, lc_foc.line);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_foc.y))), a.window.ime_anchor_y);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_foc.x))), a.window.ime_anchor_x);
+
+    // Adding a new cursor above (focused at line 0 col 1) moves the IME anchor up cleanly
+    a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
+    const new_foc_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
+    try std.testing.expect(syncImePos(a, false));
+    const want_up = @import("paint.zig").caretOrigin(a, 0, 0, 0, new_foc_lc, new_foc_lc.line);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_up.y))), a.window.ime_anchor_y);
+}

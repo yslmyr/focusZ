@@ -256,6 +256,8 @@ pub const Editor = struct {
         self.cursors_buf.clearRetainingCapacity();
         self.primary_index = 0;
         self.focus_index = 0;
+        self.col_sel = null;
+        self.word_match_whole = null;
     }
 
     pub fn setSinglePos(self: *Editor, pos: usize) void {

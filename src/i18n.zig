@@ -51,7 +51,10 @@ pub const Key = enum {
     lang_zh,
     // ---- status bar / build panel ----
     sb_pos,
+    sb_pos_sel,
     sb_pos_cursors,
+    sb_cursors,
+    sb_cursors_sel,
     bp_running,
     bp_errors,
     // ---- notifies ----
@@ -114,7 +117,10 @@ const table = [_]Entry{
     .{ .en = "中文", .zh = "中文" },
 
     .{ .en = "Ln {d}, Col {d}", .zh = "行 {d}，列 {d}" },
+    .{ .en = "Ln {d}, Col {d} ({d} selected)", .zh = "行 {d}，列 {d}（已选 {d}）" },
     .{ .en = "Ln {d}, Col {d} (+{d} cursors)", .zh = "行 {d}，列 {d}（+{d} 个光标）" },
+    .{ .en = "{d} cursors", .zh = "{d} 个光标" },
+    .{ .en = "{d} cursors ({d} selected)", .zh = "{d} 个光标（已选 {d}）" },
     .{ .en = "[{s}]  running…  (Ctrl+B hide)", .zh = "[{s}]  运行中…（Ctrl+B 隐藏）" },
     .{ .en = "[{s}]  errors: {d}  (F4 next / Shift-F4 prev / Ctrl+B hide)", .zh = "[{s}]  错误：{d}（F4 下一个 / Shift-F4 上一个 / Ctrl+B 隐藏）" },
 
@@ -126,7 +132,7 @@ const table = [_]Entry{
     .{ .en = "build_command or run_command must be set in the config", .zh = "配置中必须设置 build_command 或 run_command" },
     .{ .en = "No command is currently running", .zh = "当前没有正在运行的命令" },
     .{ .en = "undo history dropped: the shared file changed elsewhere", .zh = "撤销历史已丢弃：共享文件在别处被修改" },
-    .{ .en = "cursor limit: only the first 64 cursors respond", .zh = "光标上限：仅前 64 个光标生效" },
+    .{ .en = "cursor limit: max 10000 cursors", .zh = "光标上限：最多支持 10000 个光标" },
     .{ .en = "replace all: partially completed", .zh = "全部替换：部分完成" },
     .{ .en = "replace all: match limit reached, later matches skipped", .zh = "全部替换：已达匹配上限，后续匹配已跳过" },
     .{ .en = "Theme: {s}", .zh = "主题：{s}" },

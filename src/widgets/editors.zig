@@ -119,6 +119,15 @@ pub fn handleText(a: *App, cp: u16) bool {
 /// ours; the WM_CHAR echo budget in input.noteKeyboardOutcome handles the
 /// rest.
 
+fn docXAt(a: *App, client_x: i32) f32 {
+    const r = paneRect(a, a.layout.active_pane);
+    return @max(0.0, @as(f32, @floatFromInt(client_x)) - r.x - gutterWidth(
+        a,
+    ) - padLeft(
+        a,
+    ) + a.workspace.editor.viewport.scroll_x);
+}
+
 // ---- mouse hit test ----
 pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     // Map to the ACTIVE pane's local coordinates; clicks below the text
@@ -134,9 +143,9 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     const row_i: usize = @intFromFloat(@max(0.0, row_f));
     var line: usize = undefined;
     var seg_base: usize = 0;
-    var line_buf: [8192]u8 = undefined;
 
     if (a.layout.line_wrap) {
+        var line_buf: [8192]u8 = undefined;
         // The scroll position IS an absolute visual row: row_i is the offset
         // within the visible window, so the clicked absolute row is
         // scroll_line + row_i; the wrap row table maps it back to (logical
@@ -156,61 +165,7 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         line = @min(a.workspace.editor.viewport.scroll_line + row_i, a.workspace.buffer.lineCount() -| 1);
         seg_base = 0;
     }
-    // column: linear scan measuring UTF-8 prefixes (within the segment)
-    var content_heap: ?[]u8 = null;
-    defer if (content_heap) |hh| a.workspace.buffer.allocator.free(hh);
-    const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
-    // r.x matters for non-first panes: without it a click in the right pane
-    // measures its column from the LEFT pane's text origin — hundreds of px
-    // past the click — and the caret always clamps to end-of-line.
-    const target_x = @as(f32, @floatFromInt(x)) - r.x - gutterWidth(
-        a,
-    ) - padLeft(
-        a,
-    ) + a.workspace.editor.viewport.scroll_x;
-    if (target_x <= 0) return .{ .line = line, .col = seg_base }; // segment's left edge
-
-    // UTF-16 mirror sized to the content (the fixed [8192]u16 mapped
-    // clicks past ~8K units to a truncated prefix; UTF-16 units never
-    // exceed the UTF-8 byte count, so content.len always suffices).
-    var w16: [8192]u16 = undefined;
-    var w16_heap: ?[]u16 = null;
-    defer if (w16_heap) |hh| a.allocator.free(hh);
-    const w16_dst: []u16 = if (content.len <= w16.len) w16[0..] else blk: {
-        const hh = a.allocator.alloc(u16, content.len) catch break :blk w16[0..];
-        w16_heap = hh;
-        break :blk hh;
-    };
-    const n16 = render.toUtf16(content, w16_dst);
-    // Walk CODE POINTS (a surrogate pair is one character): per-unit byte
-    // arithmetic counted an emoji as 6 UTF-8 bytes and could stop between
-    // its halves - the caret landed mid-sequence and Backspace then deleted
-    // half of it, saving invalid UTF-8 (adversarial review r2, P0-9).
-    var byte_pos: usize = seg_base; // start of current char
-    var i: usize = 0;
-    // advance i until the byte offset reaches the segment base
-    var byte_track: usize = 0;
-    while (i < n16 and byte_track < seg_base) {
-        byte_track += render.utf16CodepointBytes(w16_dst, i);
-        i += render.utf16CodepointUnits(w16_dst, i);
-    }
-    // Within-SEGMENT measurement: the segment is drawn at the text origin,
-    // so its first char's x is 0. Measuring from the LINE start compared the
-    // click against a prefix that includes every earlier segment, and the
-    // first comparison already won — clicks after the first wrap segment
-    // always landed on the segment's first char (architecture review
-    // 2026-09-23, P1 折行点击). Without wrap seg_base is 0 and this is the
-    // plain line-relative scan.
-    var prev_end: f32 = 0.0;
-    while (i < n16) {
-        const units = render.utf16CodepointUnits(w16_dst, i);
-        const char_end = prev_end + a.renderer.measureUtf16(w16_dst[i..], units);
-        if (target_x < (prev_end + char_end) / 2.0) break; // left half -> caret before char
-        byte_pos += render.utf16CodepointBytes(w16_dst, i);
-        prev_end = char_end;
-        i += units;
-    }
-    return .{ .line = line, .col = byte_pos };
+    return .{ .line = line, .col = viewport.xToLineByteFrom(a, line, seg_base, docXAt(a, x)) };
 }
 
 /// WM_SYSKEYDOWN fall-through (Alt+X palette, Alt+D duplicate lines, Alt+I
@@ -262,7 +217,30 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
     return false;
 }
 
-/// WM_LBUTTONDBLCLK: select the word under the pointer.
+fn removeCursorAt(a: *App, ed: *Editor, idx: usize) void {
+    const all = ed.allCursors();
+    if (all.len <= 1 or idx >= all.len) return;
+    var stack: [64]editor.CursorPos = undefined;
+    var heap: ?[]editor.CursorPos = null;
+    defer if (heap) |h| a.allocator.free(h);
+    const keep_len = all.len - 1;
+    const out: []editor.CursorPos = if (keep_len <= stack.len) stack[0..keep_len] else blk: {
+        heap = a.allocator.alloc(editor.CursorPos, keep_len) catch return;
+        break :blk heap.?;
+    };
+    @memcpy(out[0..idx], all[0..idx]);
+    @memcpy(out[idx..keep_len], all[idx + 1 ..]);
+    const old_prim = ed.primary_index;
+    const old_foc = ed.focus_index;
+    const new_prim: usize = if (old_prim == idx) 0 else if (old_prim > idx) old_prim - 1 else old_prim;
+    const new_foc: usize = if (old_foc == idx) @min(idx, keep_len - 1) else if (old_foc > idx) old_foc - 1 else old_foc;
+    ed.pushCursorHistory();
+    ed.col_sel = null;
+    ed.word_match_whole = null;
+    ed.setCursors(out, new_prim, new_foc) catch {};
+}
+
+/// WM_LBUTTONDBLCLK: select the word under the pointer (Alt adds word cursor).
 pub fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
     const hwnd = a.window.hwnd;
     a.window.last_input_tick = platform.nowTicks();
@@ -274,36 +252,50 @@ pub fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
     // char (CJK included), punctuation and whitespace select as runs, a
     // newline selects nothing (editors.jai select_word / utils get_char_type).
     if (editor.selectWordAt(a.workspace.buffer, pos)) |r| {
-        a.workspace.editor.setSingleSelection(r.start, r.end);
+        const ed = a.workspace.editor;
+        if (ev.mods.alt and !ev.mods.ctrl and !ev.mods.shift) {
+            ed.pushCursorHistory();
+            ed.col_sel = null;
+            ed.word_match_whole = null;
+            const dcol = a.workspace.buffer.byteToLineCol(r.end).col;
+            ed.addCursor(.{
+                .cursor = r.end,
+                .anchor = r.start,
+                .desired_col = dcol,
+                .seq = ed.nextSeq(),
+            }, true) catch {};
+        } else {
+            ed.setSingleSelection(r.start, r.end);
+        }
         paint.invalidate(a, hwnd);
     }
     return true;
 }
 
-/// WM_LBUTTONDOWN: activate the clicked pane, grab the scrollbar thumb or
-/// start a text selection drag.
+/// WM_LBUTTONDOWN / WM_MBUTTONDOWN: activate pane, handle splitter/scrollbar,
+/// or start normal / Shift-extend / Alt-add / Middle/Shift+Alt column-box drag.
 pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
     const hwnd = a.window.hwnd;
     a.window.last_input_tick = platform.nowTicks();
     const x = ev.x;
     const y = ev.y;
-    if (splitterAt(a, @floatFromInt(x), @floatFromInt(y))) |axis| {
-        a.viewport.splitter_dragging = true;
-        a.viewport.splitter_hot = true;
-        a.viewport.splitter_axis = axis;
-        _ = platform.setCapture(hwnd);
-        paint.invalidate(a, hwnd);
-        return true;
+    if (ev.button == .mouse_left) {
+        if (splitterAt(a, @floatFromInt(x), @floatFromInt(y))) |axis| {
+            a.viewport.splitter_dragging = true;
+            a.viewport.splitter_hot = true;
+            a.viewport.splitter_axis = axis;
+            _ = platform.setCapture(hwnd);
+            paint.invalidate(a, hwnd);
+            return true;
+        }
     }
     // activate the pane that was clicked
-    const pr = paneRect(a, paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y))));
-    _ = pr;
     const clicked = paneAt(a, @as(f32, @floatFromInt(x)), @as(f32, @floatFromInt(y)));
     if (clicked != a.layout.active_pane) {
         editor_manager.activatePane(a, clicked);
         editor_manager.updateTitle(a, hwnd);
     }
-    if (inScrollbar(a, x, y)) {
+    if (ev.button == .mouse_left and inScrollbar(a, x, y)) {
         a.viewport.sb_dragging = true;
         _ = platform.setCapture(hwnd);
         // focus: grab the thumb where it was clicked; clicking the
@@ -330,19 +322,95 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
         paint.invalidate(a, hwnd);
         return true;
     }
+
+    const ht = hitTest(a, x, y);
+    const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
+    const ed = a.workspace.editor;
+    const doc_x = docXAt(a, x);
+
+    if (ev.button == .mouse_middle or (ev.button == .mouse_left and ev.mods.shift and ev.mods.alt and !ev.mods.ctrl)) {
+        const anc_st: struct { line: usize, px: f32 } = if (ev.button == .mouse_middle)
+            .{ .line = ht.line, .px = doc_x }
+        else if (ed.col_sel) |cs|
+            .{ .line = cs.anchor_line, .px = cs.anchor_px }
+        else blk: {
+            const alc = a.workspace.buffer.byteToLineCol(ed.primary().anchor);
+            break :blk .{ .line = alc.line, .px = viewport.lineByteToX(a, alc.line, alc.col) };
+        };
+        a.window.col_drag_anchor_line = anc_st.line;
+        a.window.col_drag_anchor_x = anc_st.px;
+        a.window.drag_mode = .column_box;
+        a.window.mouse_dragging = true;
+        _ = platform.setCapture(hwnd);
+        ed.pushCursorHistory();
+        viewport.applyColumnBox(a, .{
+            .anchor_line = anc_st.line,
+            .anchor_px = anc_st.px,
+            .active_line = ht.line,
+            .active_px = doc_x,
+        });
+        paint.invalidate(a, hwnd);
+        return true;
+    }
+
+    if (ev.button == .mouse_left and ev.mods.alt and !ev.mods.shift and !ev.mods.ctrl) {
+        const all = ed.allCursors();
+        if (all.len > 1) {
+            for (all, 0..) |cp, idx| {
+                if (pos >= cp.start() and pos <= cp.end()) {
+                    removeCursorAt(a, ed, idx);
+                    paint.invalidate(a, hwnd);
+                    return true;
+                }
+            }
+        }
+        ed.pushCursorHistory();
+        ed.col_sel = null;
+        ed.word_match_whole = null;
+        ed.addCursor(.{
+            .cursor = pos,
+            .anchor = pos,
+            .desired_col = ht.col,
+            .seq = ed.nextSeq(),
+        }, true) catch {};
+        a.window.add_drag_anchor = pos;
+        a.window.drag_mode = .add_drag;
+        a.window.mouse_dragging = true;
+        _ = platform.setCapture(hwnd);
+        paint.invalidate(a, hwnd);
+        return true;
+    }
+
+    if (ev.button == .mouse_left and ev.mods.shift and !ev.mods.alt and !ev.mods.ctrl) {
+        const anchor = ed.primary().anchor;
+        if (ed.isMultiCursor()) ed.pushCursorHistory();
+        ed.col_sel = null;
+        ed.word_match_whole = null;
+        ed.setSingle(pos, anchor, ht.col);
+        a.window.drag_mode = .normal;
+        a.window.mouse_dragging = true;
+        _ = platform.setCapture(hwnd);
+        paint.invalidate(a, hwnd);
+        return true;
+    }
+
+    if (ed.isMultiCursor()) ed.pushCursorHistory();
+    ed.col_sel = null;
+    ed.word_match_whole = null;
+    ed.setSingle(pos, pos, ht.col);
+    a.window.drag_mode = .normal;
     a.window.mouse_dragging = true;
     _ = platform.setCapture(hwnd);
-    const ht = hitTest(a, x, y);
-    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(ht.line, ht.col));
     paint.invalidate(a, hwnd);
     return true;
 }
 
-/// WM_LBUTTONUP: end the drag and release the capture.
+/// WM_LBUTTONUP / WM_MBUTTONUP: end the drag and release the capture.
 pub fn mouseUp(a: *App, _: input_mod.Event) bool {
     const hwnd = a.window.hwnd;
     const was_splitter = a.viewport.splitter_dragging;
     a.window.mouse_dragging = false;
+    a.window.drag_mode = .none;
     a.viewport.sb_dragging = false;
     a.viewport.splitter_dragging = false;
     _ = platform.releaseCapture();
@@ -411,8 +479,32 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         const y = ev.y;
         const ht = hitTest(a, x, y);
         const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-        const p0 = a.workspace.editor.primary();
-        a.workspace.editor.setSingle(pos, p0.anchor, a.workspace.buffer.byteToLineCol(pos).col);
+        const ed = a.workspace.editor;
+        switch (a.window.drag_mode) {
+            .normal => {
+                const p0 = ed.primary();
+                ed.setSingle(pos, p0.anchor, a.workspace.buffer.byteToLineCol(pos).col);
+            },
+            .add_drag => {
+                const foc_idx = ed.focus_index;
+                const all = ed.allCursorsMut();
+                if (foc_idx < all.len) {
+                    all[foc_idx].anchor = a.window.add_drag_anchor;
+                    all[foc_idx].cursor = pos;
+                    all[foc_idx].desired_col = a.workspace.buffer.byteToLineCol(pos).col;
+                    ed.normalizeCursors();
+                }
+            },
+            .column_box => {
+                viewport.applyColumnBox(a, .{
+                    .anchor_line = a.window.col_drag_anchor_line,
+                    .anchor_px = a.window.col_drag_anchor_x,
+                    .active_line = ht.line,
+                    .active_px = docXAt(a, x),
+                });
+            },
+            .none => {},
+        }
         ensureCursorVisible(
             a,
         );
