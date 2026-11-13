@@ -11,9 +11,9 @@ const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 pub fn insertText(self: *Editor, text: []const u8) !void {
     self.checkForeignDrift(); // r5 P1-2: foreign drift dies HERE, not on undo
-    if (self.extra_cursors.items.len > 0) return self.insertTextMulti(text);
+    if (self.isMultiCursor()) return self.insertTextMulti(text);
     if (self.hasSelection()) try self.deleteSelection();
-    const pos = self.cursor;
+    const pos = self.primary().cursor;
     // Atomic record+mutation (fixes-recheck P2 #7): dupe and reserve the
     // undo slot BEFORE the mutation — every fallible step either runs
     // before anything changed, or cannot fail afterwards.
@@ -26,8 +26,7 @@ pub fn insertText(self: *Editor, text: []const u8) !void {
     try self.buffer.insert(pos, text);
     self.clearRedo();
     self.pushUndo(.{ .kind = .insert, .pos = pos, .text = record_text }) catch unreachable; // capacity reserved above
-    self.cursor = pos + text.len;
-    self.anchor = self.cursor;
+    self.setSinglePos(pos + text.len);
     self.dirty = true;
 }
 
@@ -35,7 +34,7 @@ pub fn insertText(self: *Editor, text: []const u8) !void {
 /// (focus-style auto-indent).
 pub fn insertNewlineAutoIndent(self: *Editor, buf: *const Buffer) !void {
     var line_buf: [8192]u8 = undefined;
-    const lc = buf.byteToLineCol(self.cursor);
+    const lc = buf.byteToLineCol(self.primary().cursor);
     const content = buf.lineSlice(lc.line, &line_buf);
     // leading whitespace up to the cursor column (or full indent)
     var indent_len: usize = 0;
@@ -84,8 +83,7 @@ pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
     // undo() treats our own deletion as foreign drift and burns the whole
     // ledger (fixes-recheck r5 P0: backspace→Ctrl+Z destroyed history).
     self.last_seen_serial = self.buffer.edit_serial;
-    self.cursor = start;
-    self.anchor = start;
+    self.setSinglePos(start);
     self.dirty = true;
 }
 
@@ -100,9 +98,10 @@ pub fn backspace(self: *Editor) !void {
         try self.deleteSelection();
         return;
     }
-    const p = self.buffer.prevChar(self.cursor);
-    if (p == self.cursor) return;
-    try self.deleteRangeRecorded(p, self.cursor);
+    const c = self.primary().cursor;
+    const p = self.buffer.prevChar(c);
+    if (p == c) return;
+    try self.deleteRangeRecorded(p, c);
 }
 
 pub fn deleteForward(self: *Editor) !void {
@@ -110,7 +109,8 @@ pub fn deleteForward(self: *Editor) !void {
         try self.deleteSelection();
         return;
     }
-    const n = self.buffer.nextChar(self.cursor);
-    if (n == self.cursor) return;
-    try self.deleteRangeRecorded(self.cursor, n);
+    const c = self.primary().cursor;
+    const n = self.buffer.nextChar(c);
+    if (n == c) return;
+    try self.deleteRangeRecorded(c, n);
 }

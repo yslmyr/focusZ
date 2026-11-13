@@ -663,8 +663,7 @@ pub fn jumpToLine(a: *App, line: usize) void {
 /// push into / truncate the very ring being traversed.
 pub fn jumpToLineNoAnchor(a: *App, line: usize) void {
     const target = @min(line, a.workspace.buffer.lineCount() -| 1);
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(target, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(target, 0));
     const rows = visibleRows(a);
     // wrap: scroll in VISUAL rows — start at the target line's first segment
     a.workspace.editor.viewport.scroll_line = lineStartRow(a, target) -| (rows / 2);
@@ -709,12 +708,13 @@ fn wrapSegOf(a: *App, line: usize, col: usize) WrapSeg {
 /// that IS the visual column. Without wrap callers use editor.moveUp/moveDown.
 pub fn moveUpVisual(a: *App, shift: bool) void {
     const ed = a.workspace.editor;
-    if (!shift and ed.hasSelection()) {
-        ed.cursor = ed.selection().start;
-        ed.anchor = ed.cursor;
+    const p = ed.primary();
+    if (!shift and !p.isEmpty()) {
+        const s = p.start();
+        ed.setPrimaryAt(s, s, p.desired_col);
         return;
     }
-    const lc = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const lc = a.workspace.buffer.byteToLineCol(p.cursor);
     const cur = wrapSegOf(a, lc.line, lc.col);
     const rel = lc.col - cur.start;
     var target_line = lc.line;
@@ -729,18 +729,19 @@ pub fn moveUpVisual(a: *App, shift: bool) void {
     } else {
         return; // top of document
     }
-    ed.cursor = a.workspace.buffer.lineColToByte(target_line, target_col);
-    if (!shift) ed.anchor = ed.cursor; // shift extends the selection (editor.moveUp parity)
+    const new_cur = a.workspace.buffer.lineColToByte(target_line, target_col);
+    ed.setPrimaryAt(new_cur, if (!shift) new_cur else p.anchor, p.desired_col);
 }
 
 pub fn moveDownVisual(a: *App, shift: bool) void {
     const ed = a.workspace.editor;
-    if (!shift and ed.hasSelection()) {
-        ed.cursor = ed.selection().end;
-        ed.anchor = ed.cursor;
+    const p = ed.primary();
+    if (!shift and !p.isEmpty()) {
+        const e = p.end();
+        ed.setPrimaryAt(e, e, p.desired_col);
         return;
     }
-    const lc = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const lc = a.workspace.buffer.byteToLineCol(p.cursor);
     const cur = wrapSegOf(a, lc.line, lc.col);
     const rel = lc.col - cur.start;
     var target_line = lc.line;
@@ -755,12 +756,12 @@ pub fn moveDownVisual(a: *App, shift: bool) void {
     } else {
         return; // bottom of document
     }
-    ed.cursor = a.workspace.buffer.lineColToByte(target_line, target_col);
-    if (!shift) ed.anchor = ed.cursor; // shift extends the selection (editor.moveDown parity)
+    const new_cur = a.workspace.buffer.lineColToByte(target_line, target_col);
+    ed.setPrimaryAt(new_cur, if (!shift) new_cur else p.anchor, p.desired_col);
 }
 
 pub fn ensureCursorVisible(a: *App) void {
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     const rows = visibleRows(
         a,
     );

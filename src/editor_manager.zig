@@ -56,9 +56,17 @@ pub fn splitPane(a: *App, rows: bool) void {
     const buf = a.workspace.slots.items[old_idx].buffer;
     const e = alloc.create(Editor) catch return;
     e.* = Editor.init(alloc, buf);
-    e.cursor = src.cursor;
-    e.anchor = src.anchor;
-    e.desired_col = src.desired_col;
+    if (src.captureSnapshot(alloc)) |snap_const| {
+        var snap = snap_const;
+        defer Editor.deinitSnapshot(&snap, alloc);
+        e.applySnapshot(&snap, buf) catch {
+            const p = src.primary();
+            e.setSingle(p.cursor, p.anchor, p.desired_col);
+        };
+    } else |_| {
+        const p = src.primary();
+        e.setSingle(p.cursor, p.anchor, p.desired_col);
+    }
     e.viewport = src.viewport;
     // ATOMIC slot append: the old tail-array catch {} calls left
     // buffers/editors in place with the tail arrays missing on OOM — a
@@ -110,8 +118,8 @@ pub fn selfReportFlags(a: *App) void {
         a.workspace.editor.history_dropped = false;
         a.notify.push(i18n.t(.n_undo_dropped));
     }
-    if (a.workspace.editor.cursor_overflow) {
-        a.workspace.editor.cursor_overflow = false;
+    if (a.workspace.editor.cursor_limit_hit) {
+        a.workspace.editor.cursor_limit_hit = false;
         a.notify.push(i18n.t(.n_cursor_limit));
     }
 }
@@ -170,11 +178,15 @@ fn shiftLedger(stack: *std.ArrayList(@import("editor.zig").Edit), buf: *const Bu
 
 /// Apply one notification to a sibling editor.
 pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void {
-    e.cursor = migratePos(buf, e.cursor, n);
-    e.anchor = migratePos(buf, e.anchor, n);
-    for (e.extra_cursors.items) |*x| {
-        x.cursor = migratePos(buf, x.cursor, n);
-        x.anchor = migratePos(buf, x.anchor, n);
+    if (e.cursors_buf.items.len > 0) {
+        for (e.cursors_buf.items) |*cp| {
+            cp.cursor = migratePos(buf, cp.cursor, n);
+            cp.anchor = migratePos(buf, cp.anchor, n);
+        }
+        e.normalizeCursors();
+    } else {
+        e.inline_primary[0].cursor = migratePos(buf, e.inline_primary[0].cursor, n);
+        e.inline_primary[0].anchor = migratePos(buf, e.inline_primary[0].anchor, n);
     }
     // Viewport anchor (line-based): edits above the top row move it by the
     // line delta, then clamp to the new row count. Edits below don't move it.
@@ -802,8 +814,20 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     if (a.workspace.buffer.replaceAll(out.items)) |_| {
         a.workspace.editor.clearUndoRedo();
         a.workspace.editor.dirty = true;
-        a.workspace.editor.cursor = clampToCodepoint(a.workspace.buffer, a.workspace.editor.cursor);
-        a.workspace.editor.anchor = clampToCodepoint(a.workspace.buffer, a.workspace.editor.anchor);
+        if (a.workspace.editor.cursors_buf.items.len > 0) {
+            for (a.workspace.editor.cursors_buf.items) |*cp| {
+                cp.cursor = clampToCodepoint(a.workspace.buffer, cp.cursor);
+                cp.anchor = clampToCodepoint(a.workspace.buffer, cp.anchor);
+            }
+            a.workspace.editor.normalizeCursors();
+        } else {
+            const p = a.workspace.editor.primary();
+            a.workspace.editor.setSingle(
+                clampToCodepoint(a.workspace.buffer, p.cursor),
+                clampToCodepoint(a.workspace.buffer, p.anchor),
+                p.desired_col,
+            );
+        }
     } else |_| {}
 }
 
@@ -1008,13 +1032,13 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
     };
     // closing char typed with the same char ahead -> step over
     for (pairs) |pr| {
-        if (std.mem.eql(u8, s, pr.close) and a.workspace.editor.cursor < a.workspace.buffer.len) {
+        const p = a.workspace.editor.primary();
+        if (std.mem.eql(u8, s, pr.close) and p.cursor < a.workspace.buffer.len) {
             var ahead: [4]u8 = undefined;
-            const nxt = a.workspace.buffer.nextChar(a.workspace.editor.cursor);
-            const txt = a.workspace.buffer.copyRange(a.workspace.editor.cursor, nxt, &ahead);
+            const nxt = a.workspace.buffer.nextChar(p.cursor);
+            const txt = a.workspace.buffer.copyRange(p.cursor, nxt, &ahead);
             if (std.mem.eql(u8, txt, pr.close) and !a.workspace.editor.hasSelection()) {
-                a.workspace.editor.cursor = nxt;
-                a.workspace.editor.anchor = nxt;
+                a.workspace.editor.setSinglePos(nxt);
                 invalidate(a, hwnd);
                 return true;
             }
@@ -1035,12 +1059,10 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
             @memcpy(wrapped[0..pr.open.len], pr.open);
             @memcpy(wrapped[pr.open.len..][0..sel_text.len], sel_text);
             @memcpy(wrapped[pr.open.len + sel_text.len ..][0..pr.close.len], pr.close);
-            a.workspace.editor.anchor = sel.start; // replace the selection region
-            a.workspace.editor.cursor = sel.end;
+            a.workspace.editor.setSingleSelection(sel.start, sel.end); // replace the selection region
             a.workspace.editor.insertText(wrapped[0 .. pr.open.len + sel_text.len + pr.close.len]) catch return false;
             // keep the wrapped text selected
-            a.workspace.editor.anchor = sel.start + pr.open.len;
-            a.workspace.editor.cursor = sel.start + pr.open.len + sel_text.len;
+            a.workspace.editor.setSingleSelection(sel.start + pr.open.len, sel.start + pr.open.len + sel_text.len);
             return true;
         }
         // empty selection: insert pair, caret between
@@ -1049,8 +1071,8 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
         @memcpy(both[0..pr.open.len], pr.open);
         @memcpy(both[pr.open.len..][0..pr.close.len], pr.close);
         a.workspace.editor.insertText(both[0 .. pr.open.len + pr.close.len]) catch return false;
-        a.workspace.editor.cursor -= pr.close.len;
-        a.workspace.editor.anchor = a.workspace.editor.cursor;
+        const pos_after = a.workspace.editor.primary().cursor - pr.close.len;
+        a.workspace.editor.setSinglePos(pos_after);
         return true;
     }
     return false;

@@ -95,7 +95,7 @@ pub fn handleText(a: *App, cp: u16) bool {
             @import("../render.zig").trace("text_input cp=0x{X} bytes={d} cursor={d}", .{
                 full_cp,
                 s.len,
-                a.workspace.editor.cursor,
+                a.workspace.editor.focusCursor().cursor,
             });
             // focus: auto-close brackets/quotes + surround selection
             if (editor_manager.handleAutoClose(a, hwnd, s)) {
@@ -281,9 +281,7 @@ pub fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
     // char (CJK included), punctuation and whitespace select as runs, a
     // newline selects nothing (editors.jai select_word / utils get_char_type).
     if (editor.selectWordAt(a.workspace.buffer, pos)) |r| {
-        a.workspace.editor.clearExtraCursors();
-        a.workspace.editor.anchor = r.start;
-        a.workspace.editor.cursor = r.end;
+        a.workspace.editor.setSingleSelection(r.start, r.end);
         paint.invalidate(a, hwnd);
     }
     return true;
@@ -342,9 +340,7 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
     a.window.mouse_dragging = true;
     _ = platform.setCapture(hwnd);
     const ht = hitTest(a, x, y);
-    a.workspace.editor.clearExtraCursors();
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(ht.line, ht.col));
     paint.invalidate(a, hwnd);
     return true;
 }
@@ -421,7 +417,9 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         const x = ev.x;
         const y = ev.y;
         const ht = hitTest(a, x, y);
-        a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(ht.line, ht.col);
+        const pos = a.workspace.buffer.lineColToByte(ht.line, ht.col);
+        const p0 = a.workspace.editor.primary();
+        a.workspace.editor.setSingle(pos, p0.anchor, a.workspace.buffer.byteToLineCol(pos).col);
         ensureCursorVisible(
             a,
         );

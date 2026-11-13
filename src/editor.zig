@@ -4,15 +4,46 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
 
-pub const ExtraCursor = struct {
-    cursor: usize,
-    anchor: usize,
+pub const max_cursors: usize = 10_000;
+
+/// One caret position (file-level so Edit / CursorSnapshot can reference it;
+/// `Editor.CursorPos` is an alias kept for existing call sites).
+pub const CursorPos = struct {
+    cursor: usize = 0,
+    anchor: usize = 0,
     desired_col: usize = 0,
+    seq: u64 = 0,
+
+    pub fn start(self: CursorPos) usize {
+        return @min(self.cursor, self.anchor);
+    }
+
+    pub fn end(self: CursorPos) usize {
+        return @max(self.cursor, self.anchor);
+    }
+
+    pub fn isEmpty(self: CursorPos) bool {
+        return self.cursor == self.anchor;
+    }
+
+    pub fn isReversed(self: CursorPos) bool {
+        return self.cursor < self.anchor;
+    }
 };
 
-/// One caret position (file-level so Edit.cursor_before can reference it;
-/// `Editor.CursorPos` is an alias kept for the existing call sites).
-pub const CursorPos = struct { cursor: usize, anchor: usize, desired_col: usize = 0 };
+pub const CursorSnapshot = struct {
+    primary_index: usize = 0,
+    focus_index: usize = 0,
+    one: CursorPos = .{},
+    many: []CursorPos = &.{},
+};
+
+pub const ColumnBoxState = struct {
+    anchor_line: usize = 0,
+    anchor_px: f32 = 0,
+    active_line: usize = 0,
+    active_px: f32 = 0,
+};
 
 pub const Edit = struct {
     kind: enum { insert, delete },
@@ -74,12 +105,7 @@ pub const Editor = struct {
     pub const applyUndoOne = @import("editor/undo.zig").applyUndoOne;
     pub const applyRedoOne = @import("editor/undo.zig").applyRedoOne;
     // --- multicursor ---
-    pub const cursorCount = @import("editor/multicursor.zig").cursorCount;
-    pub const clearExtraCursors = @import("editor/multicursor.zig").clearExtraCursors;
-    pub const getAllCursors = @import("editor/multicursor.zig").getAllCursors;
-    pub const writeBackCursors = @import("editor/multicursor.zig").writeBackCursors;
     pub const sortDescByCursor = @import("editor/multicursor.zig").sortDescByCursor;
-    pub const mergeCursors = @import("editor/multicursor.zig").mergeCursors;
     // --- linops ---
     pub const copyRangeBig = @import("editor/linops.zig").copyRangeBig;
     // --- edit ---
@@ -142,10 +168,15 @@ pub const Editor = struct {
     viewport: EditorViewport = .{},
     allocator: Allocator,
     buffer: *Buffer,
-    cursor: usize = 0, // PRIMARY cursor (multi-cursor: extras live below)
-    anchor: usize = 0,
-    desired_col: usize = 0,
-    extra_cursors: std.ArrayList(ExtraCursor) = .empty,
+    inline_primary: [1]CursorPos = .{.{}},
+    cursors_buf: std.ArrayList(CursorPos) = .empty,
+    primary_index: usize = 0,
+    focus_index: usize = 0,
+    next_cursor_seq: u64 = 1,
+    cursor_limit_hit: bool = false,
+    col_sel: ?ColumnBoxState = null,
+    word_match_whole: ?bool = null,
+    cursor_history: std.ArrayList(CursorSnapshot) = .empty,
     undo_stack: std.ArrayList(Edit) = .empty,
     redo_stack: std.ArrayList(Edit) = .empty,
     dirty: bool = false,
@@ -156,23 +187,9 @@ pub const Editor = struct {
     next_group: u32 = 1,
 
     /// The buffer's edit_serial as of our last recorded/observed interaction.
-    /// Split panes share ONE buffer across several Editors, each with its own
-    /// undo ledger: when a sibling editor (or reload/convert, which replace
-    /// the buffer wholesale) mutates the shared buffer, every recorded
-    /// offset in OUR ledger goes stale. Compared at EDIT-PRIMITIVE entry
-    /// and at undo()/redo() entry; the ledger is dropped on drift
-    /// (fixes-recheck r3 P1 + r5 P1-2: the r5 redesign — pushUndo only
-    /// WRITES the resync, it never compares).
     last_seen_serial: u64 = 0,
-    /// Caret snapshot taken at EDIT-PRIMITIVE ENTRY (checkForeignDrift runs
-    /// before any mutation): the before-state for the group's first undo
-    /// record (report step #3, focus's cursors_before). Consumed by pushUndo.
     undo_cursor_pending: CursorPos = .{ .cursor = 0, .anchor = 0 },
-    /// Set when the drift guard dropped a ledger (surfaces as a notify via
-    /// the action layer — the Editor has no UI access) and when the
-    /// 64-cursor fixed arrays truncated extras (r5 P1-5).
     history_dropped: bool = false,
-    cursor_overflow: bool = false,
 
     pub fn init(allocator: Allocator, buffer: *Buffer) Editor {
         return .{ .allocator = allocator, .buffer = buffer, .last_seen_serial = buffer.edit_serial };
@@ -181,25 +198,340 @@ pub const Editor = struct {
     pub fn deinit(self: *Editor) void {
         for (self.undo_stack.items) |*e| e.deinit(self.allocator);
         for (self.redo_stack.items) |*e| e.deinit(self.allocator);
+        for (self.cursor_history.items) |*s| deinitSnapshot(s, self.allocator);
         self.undo_stack.deinit(self.allocator);
         self.redo_stack.deinit(self.allocator);
-        self.extra_cursors.deinit(self.allocator);
+        self.cursor_history.deinit(self.allocator);
+        self.cursors_buf.deinit(self.allocator);
     }
 
     pub const max_undo_entries = 4096; // bound undo memory on long sessions
 
+    // ---- unified cursor state ----
+
+    pub fn allCursors(self: *const Editor) []const CursorPos {
+        if (self.cursors_buf.items.len > 0) return self.cursors_buf.items;
+        return &self.inline_primary;
+    }
+
+    pub fn cursorCount(self: *const Editor) usize {
+        return self.allCursors().len;
+    }
+
+    pub fn isMultiCursor(self: *const Editor) bool {
+        return self.allCursors().len > 1;
+    }
+
+    pub fn primary(self: *const Editor) CursorPos {
+        const all = self.allCursors();
+        return all[@min(self.primary_index, all.len - 1)];
+    }
+
+    pub fn focusCursor(self: *const Editor) CursorPos {
+        const all = self.allCursors();
+        return all[@min(self.focus_index, all.len - 1)];
+    }
+
+    pub fn setSingle(self: *Editor, pos: usize, anchor_pos: usize, desired: usize) void {
+        self.inline_primary[0] = .{
+            .cursor = pos,
+            .anchor = anchor_pos,
+            .desired_col = desired,
+            .seq = self.nextSeq(),
+        };
+        self.cursors_buf.clearRetainingCapacity();
+        self.primary_index = 0;
+        self.focus_index = 0;
+    }
+
+    pub fn setSinglePos(self: *Editor, pos: usize) void {
+        self.setSingle(pos, pos, 0);
+    }
+
+    pub fn setSingleSelection(self: *Editor, anchor_pos: usize, pos: usize) void {
+        self.setSingle(pos, anchor_pos, 0);
+    }
+
+    pub fn setSingleKeepCol(self: *Editor, pos: usize, anchor_pos: usize) void {
+        const dc = self.primary().desired_col;
+        self.setSingle(pos, anchor_pos, dc);
+    }
+
+    pub fn setPrimaryAt(self: *Editor, pos: usize, anchor_pos: usize, desired: usize) void {
+        if (self.cursors_buf.items.len == 0) {
+            self.inline_primary[0].cursor = pos;
+            self.inline_primary[0].anchor = anchor_pos;
+            self.inline_primary[0].desired_col = desired;
+            return;
+        }
+        const idx = @min(self.primary_index, self.cursors_buf.items.len - 1);
+        self.cursors_buf.items[idx].cursor = pos;
+        self.cursors_buf.items[idx].anchor = anchor_pos;
+        self.cursors_buf.items[idx].desired_col = desired;
+        self.normalizeCursors();
+    }
+
+    pub fn setPrimaryDesiredCol(self: *Editor, col: usize) void {
+        if (self.cursors_buf.items.len == 0) {
+            self.inline_primary[0].desired_col = col;
+        } else {
+            const idx = @min(self.primary_index, self.cursors_buf.items.len - 1);
+            self.cursors_buf.items[idx].desired_col = col;
+        }
+    }
+
+    pub fn clearExtraCursors(self: *Editor) void {
+        const p = self.primary();
+        self.setSingle(p.cursor, p.anchor, p.desired_col);
+        self.col_sel = null;
+        self.word_match_whole = null;
+    }
+
+    fn nextSeq(self: *Editor) u64 {
+        const s = self.next_cursor_seq;
+        self.next_cursor_seq +%= 1;
+        if (self.next_cursor_seq == 0) self.next_cursor_seq = 1;
+        return s;
+    }
+
+    fn ensureUniqueSeqs(self: *Editor, items: []CursorPos) void {
+        for (items, 0..) |*cp, i| {
+            var unique = cp.seq != 0;
+            if (unique) {
+                for (items[0..i]) |prev| {
+                    if (prev.seq == cp.seq) {
+                        unique = false;
+                        break;
+                    }
+                }
+            }
+            if (!unique) cp.seq = self.nextSeq();
+            if (cp.seq >= self.next_cursor_seq) self.next_cursor_seq = cp.seq + 1;
+        }
+    }
+
+    pub fn setCursors(self: *Editor, list: []const CursorPos, primary_idx: usize, focus_idx: usize) !void {
+        if (list.len == 0) {
+            self.setSingle(0, 0, 0);
+            return;
+        }
+        var take_len = list.len;
+        if (take_len > max_cursors) {
+            self.cursor_limit_hit = true;
+            take_len = max_cursors;
+        }
+        if (take_len == 1) {
+            const only = list[0];
+            self.setSingle(only.cursor, only.anchor, only.desired_col);
+            if (only.seq > 0) {
+                self.inline_primary[0].seq = only.seq;
+                if (only.seq >= self.next_cursor_seq) self.next_cursor_seq = only.seq + 1;
+            }
+            return;
+        }
+        try self.cursors_buf.ensureTotalCapacity(self.allocator, take_len);
+        self.cursors_buf.clearRetainingCapacity();
+        self.cursors_buf.appendSliceAssumeCapacity(list[0..take_len]);
+        self.ensureUniqueSeqs(self.cursors_buf.items);
+        self.primary_index = @min(primary_idx, take_len - 1);
+        self.focus_index = @min(focus_idx, take_len - 1);
+        self.normalizeCursors();
+    }
+
+    pub fn addCursor(self: *Editor, cp: CursorPos, make_focus: bool) !void {
+        const cur_len = self.cursorCount();
+        if (cur_len >= max_cursors) {
+            self.cursor_limit_hit = true;
+            return;
+        }
+        if (self.cursors_buf.items.len == 0) {
+            try self.cursors_buf.ensureTotalCapacity(self.allocator, 2);
+            if (self.inline_primary[0].seq == 0) self.inline_primary[0].seq = self.nextSeq();
+            self.cursors_buf.appendAssumeCapacity(self.inline_primary[0]);
+            self.primary_index = 0;
+            self.focus_index = 0;
+        }
+        try self.cursors_buf.ensureTotalCapacity(self.allocator, self.cursors_buf.items.len + 1);
+        var added = cp;
+        var dup_seq = added.seq == 0;
+        if (!dup_seq) {
+            for (self.cursors_buf.items) |existing| {
+                if (existing.seq == added.seq) {
+                    dup_seq = true;
+                    break;
+                }
+            }
+        }
+        if (dup_seq) added.seq = self.nextSeq();
+        if (added.seq >= self.next_cursor_seq) self.next_cursor_seq = added.seq + 1;
+        self.cursors_buf.appendAssumeCapacity(added);
+        if (make_focus) self.focus_index = self.cursors_buf.items.len - 1;
+        self.normalizeCursors();
+    }
+
+    pub fn normalizeCursors(self: *Editor) void {
+        if (self.cursors_buf.items.len == 0) {
+            self.primary_index = 0;
+            self.focus_index = 0;
+            return;
+        }
+        if (self.cursors_buf.items.len == 1) {
+            self.inline_primary[0] = self.cursors_buf.items[0];
+            self.cursors_buf.clearRetainingCapacity();
+            self.primary_index = 0;
+            self.focus_index = 0;
+            return;
+        }
+        self.ensureUniqueSeqs(self.cursors_buf.items);
+        const items = self.cursors_buf.items;
+        const p_idx = @min(self.primary_index, items.len - 1);
+        const f_idx = @min(self.focus_index, items.len - 1);
+        const prim_seq = items[p_idx].seq;
+        const foc_seq = items[f_idx].seq;
+
+        std.mem.sort(CursorPos, items, {}, struct {
+            fn lt(_: void, a: CursorPos, b: CursorPos) bool {
+                const as = a.start();
+                const bs = b.start();
+                if (as != bs) return as < bs;
+                const ae = a.end();
+                const be = b.end();
+                if (ae != be) return ae < be;
+                return a.seq < b.seq;
+            }
+        }.lt);
+
+        var w: usize = 0;
+        var w_has_prim = (items[0].seq == prim_seq);
+        var w_has_foc = (items[0].seq == foc_seq);
+        var new_prim: usize = 0;
+        var new_foc: usize = 0;
+
+        for (items[1..]) |item| {
+            const a = items[w];
+            const overlaps = item.start() < a.end() or
+                (item.start() == a.end() and (a.isEmpty() or item.isEmpty()));
+            if (overlaps) {
+                const m_start = a.start();
+                const m_end = @max(a.end(), item.end());
+                const item_is_prim = (item.seq == prim_seq);
+                const item_is_foc = (item.seq == foc_seq);
+                const winner = if (w_has_prim) a else if (item_is_prim) item else if (item.seq >= a.seq) item else a;
+                const rev = winner.isReversed();
+                items[w] = .{
+                    .cursor = if (rev) m_start else m_end,
+                    .anchor = if (rev) m_end else m_start,
+                    .desired_col = winner.desired_col,
+                    .seq = if (w_has_prim) a.seq else if (item_is_prim) item.seq else @max(a.seq, item.seq),
+                };
+                w_has_prim = w_has_prim or item_is_prim;
+                w_has_foc = w_has_foc or item_is_foc;
+            } else {
+                if (w_has_prim) new_prim = w;
+                if (w_has_foc) new_foc = w;
+                w += 1;
+                items[w] = item;
+                w_has_prim = (item.seq == prim_seq);
+                w_has_foc = (item.seq == foc_seq);
+            }
+        }
+        if (w_has_prim) new_prim = w;
+        if (w_has_foc) new_foc = w;
+
+        const new_len = w + 1;
+        if (new_len == 1) {
+            self.inline_primary[0] = items[0];
+            self.cursors_buf.clearRetainingCapacity();
+            self.primary_index = 0;
+            self.focus_index = 0;
+        } else {
+            self.cursors_buf.items.len = new_len;
+            self.primary_index = @min(new_prim, new_len - 1);
+            self.focus_index = @min(new_foc, new_len - 1);
+        }
+    }
+
+    pub fn clampPosToBuffer(buf: *const Buffer, raw: usize) usize {
+        var pos = @min(raw, buf.len);
+        if (pos < buf.len) {
+            while (pos > 0 and (buf.at(pos) & 0xC0) == 0x80) pos -= 1;
+        }
+        if (pos > 0 and pos < buf.len and buf.at(pos - 1) == '\r' and buf.at(pos) == '\n') {
+            pos -= 1;
+        }
+        return pos;
+    }
+
+    pub fn captureSnapshot(self: *const Editor, alloc: Allocator) !CursorSnapshot {
+        const all = self.allCursors();
+        if (all.len <= 1) {
+            return .{
+                .primary_index = 0,
+                .focus_index = 0,
+                .one = all[0],
+                .many = &.{},
+            };
+        }
+        const dup = try alloc.dupe(CursorPos, all);
+        return .{
+            .primary_index = @min(self.primary_index, dup.len - 1),
+            .focus_index = @min(self.focus_index, dup.len - 1),
+            .one = .{},
+            .many = dup,
+        };
+    }
+
+    pub fn applySnapshot(self: *Editor, snap: *const CursorSnapshot, buf: *const Buffer) !void {
+        if (snap.many.len == 0) {
+            self.setSingle(
+                clampPosToBuffer(buf, snap.one.cursor),
+                clampPosToBuffer(buf, snap.one.anchor),
+                snap.one.desired_col,
+            );
+            return;
+        }
+        try self.cursors_buf.ensureTotalCapacity(self.allocator, snap.many.len);
+        self.cursors_buf.clearRetainingCapacity();
+        for (snap.many) |cp| {
+            var clamped = cp;
+            clamped.cursor = clampPosToBuffer(buf, cp.cursor);
+            clamped.anchor = clampPosToBuffer(buf, cp.anchor);
+            self.cursors_buf.appendAssumeCapacity(clamped);
+        }
+        self.ensureUniqueSeqs(self.cursors_buf.items);
+        self.primary_index = @min(snap.primary_index, self.cursors_buf.items.len - 1);
+        self.focus_index = @min(snap.focus_index, self.cursors_buf.items.len - 1);
+        self.normalizeCursors();
+    }
+
+    pub fn deinitSnapshot(snap: *CursorSnapshot, alloc: Allocator) void {
+        if (snap.many.len > 0) {
+            alloc.free(snap.many);
+            snap.many = &.{};
+        }
+    }
+
     // ---- selection ----
 
     pub fn hasSelection(self: *const Editor) bool {
-        return self.anchor != self.cursor;
+        return !self.primary().isEmpty();
+    }
+
+    pub fn hasAnySelection(self: *const Editor) bool {
+        for (self.allCursors()) |c| {
+            if (!c.isEmpty()) return true;
+        }
+        return false;
     }
 
     pub fn selection(self: *const Editor) struct { start: usize, end: usize } {
-        return .{ .start = @min(self.anchor, self.cursor), .end = @max(self.anchor, self.cursor) };
+        const p = self.primary();
+        return .{ .start = p.start(), .end = p.end() };
     }
 
     fn clearSelection(self: *Editor) void {
-        self.anchor = self.cursor;
+        const p = self.primary();
+        self.setPrimaryAt(p.cursor, p.cursor, p.desired_col);
     }
 
     // ---- multi-cursor ----
@@ -223,25 +555,28 @@ pub const Editor = struct {
     /// toggle_expand: collapse the selection to its end (focus re-expands on
     /// repeat; we implement the collapse half which is the common need).
     pub fn collapseSelection(self: *Editor) void {
-        self.anchor = self.cursor;
+        const p = self.primary();
+        self.setPrimaryAt(p.cursor, p.cursor, p.desired_col);
     }
 
     /// delete/cut to line start or end (clipboard copy + delete).
     pub fn cutToLineStart(self: *Editor, buf: *const Buffer, clipboard: []u8) ![]const u8 {
-        const lc = buf.byteToLineCol(self.cursor);
+        const cur = self.primary().cursor;
+        const lc = buf.byteToLineCol(cur);
         const start = buf.lineColToByte(lc.line, 0);
-        if (start >= self.cursor) return clipboard[0..0];
-        const copied = buf.copyRange(start, self.cursor, clipboard);
-        try self.deleteRangeRecorded(start, self.cursor);
+        if (start >= cur) return clipboard[0..0];
+        const copied = buf.copyRange(start, cur, clipboard);
+        try self.deleteRangeRecorded(start, cur);
         return copied;
     }
 
     pub fn cutToLineEnd(self: *Editor, buf: *const Buffer, clipboard: []u8) ![]const u8 {
-        const lc = buf.byteToLineCol(self.cursor);
+        const cur = self.primary().cursor;
+        const lc = buf.byteToLineCol(cur);
         const end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-        if (end <= self.cursor) return clipboard[0..0];
-        const copied = buf.copyRange(self.cursor, end, clipboard);
-        try self.deleteRangeRecorded(self.cursor, end);
+        if (end <= cur) return clipboard[0..0];
+        const copied = buf.copyRange(cur, end, clipboard);
+        try self.deleteRangeRecorded(cur, end);
         return copied;
     }
 
@@ -357,7 +692,7 @@ test "H2: moveLines with a >16KB line block loses no bytes" {
     var ed = Editor.init(testing.allocator, &buf);
     defer ed.deinit();
 
-    ed.cursor = 4 + big.len / 2; // inside the big line
+    ed.setSinglePos(4 + big.len / 2); // inside the big line
     try ed.moveLines(&buf, true); // move big line above "aaa"
 
     // the buffer content must be a permutation of the original bytes
@@ -377,8 +712,7 @@ test "M1: indentLines is one undo step" {
     var ed = Editor.init(testing.allocator, &buf);
     defer ed.deinit();
 
-    ed.anchor = 0;
-    ed.cursor = buf.len; // select all three lines
+    ed.setSingleSelection(0, buf.len); // select all three lines
     try ed.indentLines(&buf);
     {
         const snap = try bufferText(testing.allocator, &buf);
@@ -400,46 +734,38 @@ test "H1: undo after multi-cursor input does not corrupt" {
     defer ed.deinit();
 
     // two cursors: end of line 1 and end of line 2
-    ed.cursor = 3;
-    ed.anchor = 3;
-    try ed.extra_cursors.append(testing.allocator, .{ .cursor = 7, .anchor = 7 });
+    ed.setSinglePos(3);
+    try ed.addCursor(.{ .cursor = 7, .anchor = 7 }, true);
     try ed.insertText("X");
     try ed.insertText("Y");
-    try testing.expectEqual(@as(usize, 1), ed.extra_cursors.items.len); // 2 cursors = primary + 1 extra
+    try testing.expectEqual(@as(usize, 2), ed.cursorCount());
     try ed.undo();
     try ed.undo();
     // single further input must land cleanly (no stale-offset insert)
     ed.clearExtraCursors();
-    ed.cursor = 0;
-    ed.anchor = 0;
+    ed.setSinglePos(0);
     try ed.insertText("Z");
     const got = try bufferText(testing.allocator, &buf);
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("Zone\ntwo\n", got);
 }
 
-test "typing with overlapping multi-cursor selections applies the watermark" {
-    // Adversarial review r2, P0-10: insertTextMulti had none of backspaceMulti's
-    // overlap guards - a selection swallowing another cursor deleted/inserted at
-    // stale offsets (Ctrl+D twice + Shift+End + type duplicated or dropped text).
+test "typing with overlapping multi-cursor selections collapses overlap on addCursor" {
+    // Unified VS Code normalization: adding a caret INSIDE an existing selection
+    // merges [0, 10) + [5, 5] into [0, 10) immediately instead of inserting twice.
     var buf = try Buffer.init(testing.allocator, "0123456789REST");
     defer buf.deinit();
     var ed = Editor.init(testing.allocator, &buf);
     defer ed.deinit();
 
-    // Primary selects [0,10); a second cursor sits INSIDE that selection.
-    ed.cursor = 10;
-    ed.anchor = 0;
-    try ed.extra_cursors.append(testing.allocator, .{ .cursor = 5, .anchor = 5 });
+    ed.setSingleSelection(0, 10);
+    try ed.addCursor(.{ .cursor = 5, .anchor = 5 }, true);
+    try testing.expectEqual(@as(usize, 1), ed.cursorCount());
     try ed.insertText("X");
 
     const got = try bufferText(testing.allocator, &buf);
     defer testing.allocator.free(got);
-    // Both cursors clamp to the deletion start (watermark 0) and each types
-    // one X there, then merge (same end position). The stale-offset path
-    // inserted the second X at 5 - past the deletion, at end-of-buffer
-    // ("XRESTX") - duplicating text in the wrong place.
-    try testing.expectEqualStrings("XXREST", got);
+    try testing.expectEqualStrings("XREST", got);
 }
 
 test "selectWordAt: focus select_word parity (CJK, punctuation, whitespace, newline)" {
@@ -533,13 +859,83 @@ test "selectWordOrAddCursor selects a CJK word (Ctrl+D on 中文)" {
     defer buf.deinit();
     var ed = Editor.init(alloc, &buf);
     defer ed.deinit();
-    ed.cursor = 3; // inside 中/文 run
-    ed.anchor = 3;
+    ed.setSinglePos(3); // inside 中/文 run
     try ed.selectWordOrAddCursor(&buf);
-    try testing.expectEqual(@as(usize, 0), ed.anchor);
-    try testing.expectEqual(@as(usize, 12), ed.cursor);
+    try testing.expectEqual(@as(usize, 0), ed.primary().anchor);
+    try testing.expectEqual(@as(usize, 12), ed.primary().cursor);
     // a second Ctrl+D with the selection alive adds the next occurrence
     // (single-cursor case stays an occurrence-add, unchanged by this fix)
+}
+
+test "unified cursor normalize preserves adjacent non-empty ranges and merges overlap/empty" {
+    const alloc = testing.allocator;
+    var buf = try Buffer.init(alloc, "0123456789abcdef");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    // Adjacent non-empty ranges [0, 2) and [2, 4) MUST NOT merge.
+    const adjacent = [_]CursorPos{
+        .{ .cursor = 2, .anchor = 0, .seq = 1 },
+        .{ .cursor = 4, .anchor = 2, .seq = 2 },
+    };
+    try ed.setCursors(&adjacent, 0, 1);
+    try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+    try testing.expectEqual(@as(usize, 0), ed.allCursors()[0].start());
+    try testing.expectEqual(@as(usize, 2), ed.allCursors()[0].end());
+    try testing.expectEqual(@as(usize, 2), ed.allCursors()[1].start());
+    try testing.expectEqual(@as(usize, 4), ed.allCursors()[1].end());
+
+    // Overlapping [0, 3) and [2, 5) merge into [0, 5) preserving primary direction (reversed).
+    const overlapping = [_]CursorPos{
+        .{ .cursor = 0, .anchor = 3, .seq = 1 }, // primary reversed
+        .{ .cursor = 5, .anchor = 2, .seq = 2 },
+    };
+    try ed.setCursors(&overlapping, 0, 1);
+    try testing.expectEqual(@as(usize, 1), ed.cursorCount());
+    try testing.expect(!ed.isMultiCursor());
+    try testing.expectEqual(@as(usize, 5), ed.primary().anchor);
+    try testing.expectEqual(@as(usize, 0), ed.primary().cursor);
+
+    // Non-empty [0, 2) touching empty [2, 2] merges into [0, 2).
+    const touch_empty = [_]CursorPos{
+        .{ .cursor = 2, .anchor = 0, .seq = 1 },
+        .{ .cursor = 2, .anchor = 2, .seq = 2 },
+    };
+    try ed.setCursors(&touch_empty, 1, 1);
+    try testing.expectEqual(@as(usize, 1), ed.cursorCount());
+    try testing.expectEqual(@as(usize, 0), ed.primary().start());
+    try testing.expectEqual(@as(usize, 2), ed.primary().end());
+
+    // Duplicate empty [6, 6] + [6, 6] collapses to 1 cursor in inline storage.
+    const dup_empty = [_]CursorPos{
+        .{ .cursor = 6, .anchor = 6, .seq = 1 },
+        .{ .cursor = 6, .anchor = 6, .seq = 2 },
+    };
+    try ed.setCursors(&dup_empty, 0, 0);
+    try testing.expectEqual(@as(usize, 1), ed.cursorCount());
+    try testing.expectEqual(@as(usize, 6), ed.primary().cursor);
+}
+
+test "unified cursor scale exceeds 64 limit up to dynamic storage" {
+    const alloc = testing.allocator;
+    var text: [1000]u8 = undefined;
+    @memset(&text, 'a');
+    var buf = try Buffer.init(alloc, &text);
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    ed.setSinglePos(0);
+    var i: usize = 1;
+    while (i < 200) : (i += 1) {
+        try ed.addCursor(.{ .cursor = i * 2, .anchor = i * 2 }, true);
+    }
+    try testing.expectEqual(@as(usize, 200), ed.cursorCount());
+    try testing.expect(ed.isMultiCursor());
+    try testing.expect(!ed.cursor_limit_hit);
+    try testing.expectEqual(@as(usize, 398), ed.focusCursor().cursor);
+    try testing.expectEqual(@as(usize, 0), ed.primary().cursor);
 }
 
 test {

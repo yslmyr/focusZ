@@ -216,8 +216,7 @@ fn drawRowDecorations(
     line: usize,
     line_start: usize,
     cursor_lc: anytype,
-    all_cursors: []CursorPos,
-    cursor_n: usize,
+    all_cursors: []const CursorPos,
     y: f32,
     lh: f32,
 ) void {
@@ -232,7 +231,7 @@ fn drawRowDecorations(
 
     // selections, clipped to the window (measurements start at the window's
     // first byte, so every row's prefix is its own)
-    for (all_cursors[0..cursor_n]) |cp| {
+    for (all_cursors) |cp| {
         if (cp.anchor == cp.cursor) continue;
         const cs = @min(cp.anchor, cp.cursor);
         const ce = @max(cp.anchor, cp.cursor);
@@ -320,7 +319,7 @@ fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
     }
 }
 
-pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []CursorPos, cursor_n: usize) void {
+pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: []const CursorPos) void {
     const lh = lineHeight(
         a,
     );
@@ -367,7 +366,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
             // pipelines in opposite orders (rectification re-review).
             if (seg == 0) drawIndentGuides(a, content, y, lh);
 
-            drawRowDecorations(a, content, s, e, line, start, cursor_lc, all_cursors, cursor_n, y, lh);
+            drawRowDecorations(a, content, s, e, line, start, cursor_lc, all_cursors, y, lh);
 
             // line number on the first segment only (cached strip)
             if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
@@ -420,9 +419,8 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     );
     const rows: usize = @intFromFloat(@max(1.0, a.layout.draw_h / lh));
     const extra: usize = if (a.workspace.editor.viewport.scroll_yoff < 0) 1 else 0; // partial row peeking in at the bottom
-    var all_cursors: [64]CursorPos = undefined;
-    const cursor_n = a.workspace.editor.getAllCursors(&all_cursors);
-    const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const all_cursors = a.workspace.editor.allCursors();
+    const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
 
     var line_buf: [8192]u8 = undefined;
     a.window.indent_current = null; // scan restarts at the top visible line
@@ -451,7 +449,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         });
     }
     if (a.layout.line_wrap) {
-        drawWrappedLines(a, rows + extra, cursor_lc, &all_cursors, cursor_n);
+        drawWrappedLines(a, rows + extra, cursor_lc, all_cursors);
     } else {
         var line = a.workspace.editor.viewport.scroll_line;
         while (line < a.workspace.buffer.lineCount() and line < a.workspace.editor.viewport.scroll_line + rows + extra) : (line += 1) {
@@ -487,7 +485,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             // current-line/selection/find pass (B1: one implementation for
             // both layouts — the window here is the whole line).
             drawIndentGuides(a, content, y, lh);
-            drawRowDecorations(a, content, 0, content.len, line, start, cursor_lc, &all_cursors, cursor_n, y, lh);
+            drawRowDecorations(a, content, 0, content.len, line, start, cursor_lc, all_cursors, y, lh);
 
             // line content with syntax highlighting (cached strip: scrolling
             // blits pre-rendered lines, only newly exposed lines rasterize;
@@ -533,7 +531,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         ), a.layout.draw_h);
         defer a.renderer.popClip();
         if (show) {
-            for (all_cursors[0..cursor_n]) |cp| {
+            for (all_cursors) |cp| {
                 if (cp.anchor != cp.cursor) continue; // has selection: no caret
                 const lc = a.workspace.buffer.byteToLineCol(cp.cursor);
                 // Visibility guards (unchanged): a no-wrap caret outside the

@@ -25,7 +25,7 @@ pub fn endUndoGroup(self: *Editor) void {
     if (self.undo_group != 0 and self.undo_stack.items.len > 0) {
         const last = &self.undo_stack.items[self.undo_stack.items.len - 1];
         if (last.group == self.undo_group and last.cursor_after == null) {
-            last.cursor_after = .{ .cursor = self.cursor, .anchor = self.anchor };
+            last.cursor_after = self.primary();
         }
     }
     self.undo_group = 0;
@@ -54,7 +54,7 @@ pub fn checkForeignDrift(self: *Editor) void {
     // state pushUndo writes into the group's first record (report step #3).
     // Taken unconditionally — a burnt ledger still starts a fresh group
     // whose before-state is exactly the caret as it stands here.
-    self.undo_cursor_pending = .{ .cursor = self.cursor, .anchor = self.anchor };
+    self.undo_cursor_pending = self.primary();
     if (self.last_seen_serial != self.buffer.edit_serial) {
         const had_history = self.undo_stack.items.len > 0 or self.redo_stack.items.len > 0;
         const group = self.undo_group;
@@ -194,9 +194,9 @@ pub fn undo(self: *Editor) !void {
     {
         const last = &self.undo_stack.items[self.undo_stack.items.len - 1];
         const after = last.cursor_after orelse afterCursorOf(last);
-        if (self.cursor != after.cursor or self.anchor != after.anchor) {
-            self.cursor = after.cursor;
-            self.anchor = after.anchor;
+        const cur_p = self.primary();
+        if (cur_p.cursor != after.cursor or cur_p.anchor != after.anchor) {
+            self.setSingle(after.cursor, after.anchor, cur_p.desired_col);
             return;
         }
     }
@@ -217,8 +217,7 @@ pub fn undo(self: *Editor) !void {
     // Land the caret on the group's before-state (null = constructed
     // record: keep the replay's edit.pos landing).
     if (before) |cb| {
-        self.cursor = cb.cursor;
-        self.anchor = cb.anchor;
+        self.setSingle(cb.cursor, cb.anchor, cb.desired_col);
     }
     self.last_seen_serial = self.buffer.edit_serial; // our replay is the observed state now
     self.dirty = true;
@@ -235,8 +234,7 @@ pub fn applyUndoOne(self: *Editor, edit_in: Edit) !void {
         .insert => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
         .delete => try self.buffer.insert(edit.pos, edit.text),
     }
-    self.cursor = edit.pos;
-    self.anchor = edit.pos;
+    self.setSinglePos(edit.pos);
     self.dirty = true; // set per applied step (r6 P3): a mid-group OOM used to leave an applied half unmarked
     self.last_seen_serial = self.buffer.edit_serial; // per-step resync (r5 P2-8)
     // The redo mirror KEEPS the record's kind (fixes-recheck r6 P0-1):
@@ -276,9 +274,9 @@ pub fn redo(self: *Editor) !void {
     // first (visual feedback), a caret already there replays immediately.
     const before = self.redo_stack.items[self.redo_stack.items.len - 1].cursor_before;
     if (before) |cb| {
-        if (self.cursor != cb.cursor or self.anchor != cb.anchor) {
-            self.cursor = cb.cursor;
-            self.anchor = cb.anchor;
+        const cur_p = self.primary();
+        if (cur_p.cursor != cb.cursor or cur_p.anchor != cb.anchor) {
+            self.setSingle(cb.cursor, cb.anchor, cb.desired_col);
             return;
         }
     }
@@ -300,8 +298,7 @@ pub fn redo(self: *Editor) !void {
         const edit = self.redo_stack.pop().?;
         try self.applyRedoOne(edit);
     }
-    self.cursor = deepest_after.cursor;
-    self.anchor = deepest_after.anchor;
+    self.setSingle(deepest_after.cursor, deepest_after.anchor, deepest_after.desired_col);
     self.last_seen_serial = self.buffer.edit_serial;
     self.dirty = true;
 }
@@ -318,8 +315,7 @@ pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
         .insert => try self.buffer.insert(edit.pos, edit.text),
         .delete => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
     }
-    self.cursor = edit.pos + if (edit.kind == .insert) edit.text.len else 0;
-    self.anchor = self.cursor;
+    self.setSinglePos(edit.pos + if (edit.kind == .insert) edit.text.len else 0);
     self.dirty = true; // set per applied step (r6 P3)
     // Resync per applied step (fixes-recheck r5 P2-8): a mid-group OOM
     // used to skip the tail resync while the applied half already moved
@@ -351,8 +347,7 @@ test "delete then undo restores text (r5 P0 repro)" {
     defer buf.deinit();
     var e = Editor.init(alloc, &buf);
     defer e.deinit();
-    e.cursor = 5; // insert at the tail
-    e.anchor = 5;
+    e.setSinglePos(5); // insert at the tail
     try e.insertText(" world");
     try expectText("hello world", &buf);
     try e.deleteRangeRecorded(5, 11);
@@ -374,14 +369,11 @@ test "interleaved sibling edit does not replay stale offsets (r5 P1-2)" {
     defer a.deinit();
     var b = Editor.init(alloc, &buf);
     defer b.deinit();
-    a.cursor = 4;
-    a.anchor = 4;
+    a.setSinglePos(4);
     try a.insertText("X"); // "abcdX", a's ledger: insert@4
-    b.cursor = 0;
-    b.anchor = 0;
+    b.setSinglePos(0);
     try b.insertText("Y"); // "YabcdX" — a's offsets stale by 1
-    a.cursor = 6;
-    a.anchor = 6;
+    a.setSinglePos(6);
     try a.insertText("Z"); // drift check fires: a's stale ledger dropped; fresh: insert@6
     try a.undo();
     try expectText("YabcdX", &buf); // only Z reverted; no byte-eating from stale replay
@@ -401,14 +393,12 @@ test "redo guard drops ledger on drift (r5 P2-10)" {
     defer a.deinit();
     var b = Editor.init(alloc, &buf);
     defer b.deinit();
-    a.cursor = 3;
-    a.anchor = 3;
+    a.setSinglePos(3);
     try a.insertText("!"); // redoable state after an undo below
     try a.undo();
     try expectText("one", &buf);
     try std.testing.expect(a.redo_stack.items.len > 0);
-    b.cursor = 0;
-    b.anchor = 0;
+    b.setSinglePos(0);
     try b.insertText(">>"); // drift: a's redo offsets stale
     try a.redo(); // must no-op via the guard, not replay
     try expectText(">>one", &buf);
@@ -434,8 +424,7 @@ test "4097th standalone keystroke keeps a rolling window (r5 P1-3)" {
     // parked at the record's after-state first — these pushes bypass the
     // edit primitives, so no caret snapshot was taken; a caret elsewhere
     // makes the two-phase undo only MOVE the caret, by design.)
-    e.cursor = 1;
-    e.anchor = 1;
+    e.setSinglePos(1);
     try e.undo();
     try std.testing.expectEqual(cap - 1, e.undo_stack.items.len);
 }
@@ -460,8 +449,7 @@ test "closed huge group then keystroke: evicted as a WHOLE group, never cut mid-
     try std.testing.expectEqual(@as(usize, 1), e.undo_stack.items.len);
     // and that survivor is undoable (caret parked at its after-state — see
     // the rolling-window test's note on bypassing the edit primitives)
-    e.cursor = 1;
-    e.anchor = 1;
+    e.setSinglePos(1);
     try e.undo();
     try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
 }
@@ -472,8 +460,7 @@ test "redo after undo of a mid-line insert restores it (r6 P0-1)" {
     defer buf.deinit();
     var e = Editor.init(alloc, &buf);
     defer e.deinit();
-    e.cursor = 2;
-    e.anchor = 2;
+    e.setSinglePos(2);
     try e.insertText("X"); // "heXllo"
     try e.undo(); // "hello"
     try e.redo(); // must be "heXllo" again — the old flipped mirror ate 'l'
@@ -501,14 +488,12 @@ test "drift burn keeps OUR open group whole (r6 P2-6)" {
     var b = Editor.init(alloc, &buf);
     defer b.deinit();
     // B mutates the shared buffer AFTER A already has history
-    b.cursor = 0;
-    b.anchor = 0;
+    b.setSinglePos(0);
     try b.insertText(">");
     // A's composite op (indentLines = beginUndoGroup + insertAt per line)
     // must still land as ONE undo step despite the drift burn at its first
     // primitive entry.
-    a.anchor = 0;
-    a.cursor = buf.len;
+    a.setSingleSelection(0, buf.len);
     try a.indentLines(&buf);
     try expectText("    >a\n    b\n", &buf);
     try a.undo(); // whole indent reverts in one step
@@ -523,8 +508,7 @@ test "empty ledger does not raise history_dropped on drift (r6 P3)" {
     defer a.deinit();
     var b = Editor.init(alloc, &buf);
     defer b.deinit();
-    b.cursor = 1;
-    b.anchor = 1;
+    b.setSinglePos(1);
     try b.insertText("y");
     a.undo() catch {}; // A never edited: drift present, nothing to drop
     try std.testing.expect(!a.history_dropped);

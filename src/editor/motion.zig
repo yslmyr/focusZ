@@ -11,81 +11,82 @@ const Buffer = @import("../buffer.zig").Buffer;
 const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 pub fn moveTo(self: *Editor, pos: usize, shift: bool) void {
-    self.cursor = pos;
-    if (!shift) self.anchor = self.cursor;
-    const lc = self.buffer.byteToLineCol(self.cursor);
-    self.desired_col = lc.col;
+    const prev = self.primary();
+    const lc = self.buffer.byteToLineCol(pos);
+    self.setPrimaryAt(pos, if (!shift) pos else prev.anchor, lc.col);
 }
 
 pub fn moveLeft(self: *Editor, shift: bool) void {
-    if (!shift and self.hasSelection()) {
-        self.cursor = self.selection().start;
-        self.anchor = self.cursor;
+    const p = self.primary();
+    if (!shift and !p.isEmpty()) {
+        const s = p.start();
+        self.setPrimaryAt(s, s, p.desired_col);
         return;
     }
-    self.moveTo(self.buffer.prevChar(self.cursor), shift);
+    self.moveTo(self.buffer.prevChar(p.cursor), shift);
 }
 
 pub fn moveRight(self: *Editor, shift: bool) void {
-    if (!shift and self.hasSelection()) {
-        self.cursor = self.selection().end;
-        self.anchor = self.cursor;
+    const p = self.primary();
+    if (!shift and !p.isEmpty()) {
+        const e = p.end();
+        self.setPrimaryAt(e, e, p.desired_col);
         return;
     }
-    self.moveTo(self.buffer.nextChar(self.cursor), shift);
+    self.moveTo(self.buffer.nextChar(p.cursor), shift);
 }
 
 pub fn moveUp(self: *Editor, shift: bool) void {
-    if (!shift and self.hasSelection()) {
-        self.cursor = self.selection().start;
-        self.anchor = self.cursor;
+    const p = self.primary();
+    if (!shift and !p.isEmpty()) {
+        const s = p.start();
+        self.setPrimaryAt(s, s, p.desired_col);
         return;
     }
-    const lc = self.buffer.byteToLineCol(self.cursor);
+    const lc = self.buffer.byteToLineCol(p.cursor);
     if (lc.line == 0) {
-        if (!shift) self.anchor = self.cursor;
+        if (!shift) self.setPrimaryAt(p.cursor, p.cursor, p.desired_col);
         return;
     }
-    const target = self.buffer.lineColToByte(lc.line - 1, self.desired_col);
-    self.cursor = target;
-    if (!shift) self.anchor = self.cursor;
+    const target = self.buffer.lineColToByte(lc.line - 1, p.desired_col);
+    self.setPrimaryAt(target, if (!shift) target else p.anchor, p.desired_col);
 }
 
 pub fn moveDown(self: *Editor, shift: bool) void {
-    if (!shift and self.hasSelection()) {
-        self.cursor = self.selection().end;
-        self.anchor = self.cursor;
+    const p = self.primary();
+    if (!shift and !p.isEmpty()) {
+        const e = p.end();
+        self.setPrimaryAt(e, e, p.desired_col);
         return;
     }
-    const lc = self.buffer.byteToLineCol(self.cursor);
+    const lc = self.buffer.byteToLineCol(p.cursor);
     if (lc.line + 1 >= self.buffer.lineCount()) {
-        if (!shift) self.anchor = self.cursor;
+        if (!shift) self.setPrimaryAt(p.cursor, p.cursor, p.desired_col);
         return;
     }
-    const target = self.buffer.lineColToByte(lc.line + 1, self.desired_col);
-    self.cursor = target;
-    if (!shift) self.anchor = self.cursor;
+    const target = self.buffer.lineColToByte(lc.line + 1, p.desired_col);
+    self.setPrimaryAt(target, if (!shift) target else p.anchor, p.desired_col);
 }
 
 pub fn moveHome(self: *Editor, shift: bool) void {
-    const lc = self.buffer.byteToLineCol(self.cursor);
+    const lc = self.buffer.byteToLineCol(self.primary().cursor);
     self.moveTo(self.buffer.lineColToByte(lc.line, 0), shift);
 }
 
 pub fn moveEnd(self: *Editor, shift: bool) void {
-    const lc = self.buffer.byteToLineCol(self.cursor);
+    const lc = self.buffer.byteToLineCol(self.primary().cursor);
     self.moveTo(self.buffer.lineColToByte(lc.line, std.math.maxInt(usize)), shift);
 }
 
 pub fn selectAll(self: *Editor) void {
-    self.anchor = 0;
-    self.cursor = self.buffer.len;
+    self.setSingleSelection(0, self.buffer.len);
 }
 
 /// jump_to_matching_bracket (focus Ctrl+M).
 pub fn jumpToMatchingBracket(self: *Editor, buf: *const Buffer) void {
     const pairs = [_][2]u8{ .{ '(', ')' }, .{ '[', ']' }, .{ '{', '}' }, .{ '<', '>' } };
-    const at = if (self.cursor < buf.len) self.cursor else buf.len -| 1;
+    const p = self.primary();
+    const at = if (p.cursor < buf.len) p.cursor else buf.len -| 1;
     const ch = buf.atByte(@min(at, buf.len -| 1));
     var open: u8 = 0;
     var close: u8 = 0;
@@ -114,8 +115,7 @@ pub fn jumpToMatchingBracket(self: *Editor, buf: *const Buffer) void {
         if (c == close) {
             depth -= 1;
             if (depth == 0) {
-                self.cursor = i;
-                self.anchor = i;
+                self.setPrimaryAt(i, i, p.desired_col);
                 return;
             }
         }
@@ -126,7 +126,8 @@ pub fn jumpToMatchingBracket(self: *Editor, buf: *const Buffer) void {
 
 /// move_up_to_empty_line / move_down_to_empty_line.
 pub fn moveToEmptyLine(self: *Editor, buf: *const Buffer, up: bool, shift: bool) void {
-    const lc = buf.byteToLineCol(self.cursor);
+    const p = self.primary();
+    const lc = buf.byteToLineCol(p.cursor);
     var line_buf: [8192]u8 = undefined;
     var ln = lc.line;
     while (true) {
@@ -141,6 +142,5 @@ pub fn moveToEmptyLine(self: *Editor, buf: *const Buffer, up: bool, shift: bool)
         if (content.len == 0) break;
     }
     const pos = buf.lineColToByte(ln, 0);
-    self.cursor = pos;
-    if (!shift) self.anchor = pos;
+    self.setPrimaryAt(pos, if (!shift) pos else p.anchor, p.desired_col);
 }

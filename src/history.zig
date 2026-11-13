@@ -25,7 +25,7 @@ const min_line_threshold: usize = 10;
 
 /// The caret's current anchor: slot index + line.
 fn currentAnchor(a: *App) app_mod.HistoryEntry {
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     return .{ .slot = a.workspace.active, .line = lc.line };
 }
 

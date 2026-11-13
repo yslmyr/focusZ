@@ -316,9 +316,7 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
         _ = platform.setFocus(a.window.hwnd);
     }
     const line = @min(res.line -| 1, a.workspace.buffer.lineCount() -| 1);
-    a.workspace.editor.clearExtraCursors();
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(line, 0));
     const rows = visibleRows(
         a,
     );

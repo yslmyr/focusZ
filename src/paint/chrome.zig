@@ -87,7 +87,7 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
     a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), sb_h, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), 1.0 * a.renderer.dpi_scale, a.renderer.gutter_brush);
 
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     var buf: [128]u8 = undefined;
     const left = if (a.workspace.editor.cursorCount() > 1)
         i18n.bufFmt(&buf, .sb_pos_cursors, .{ lc.line + 1, lc.col + 1, a.workspace.editor.cursorCount() - 1 })

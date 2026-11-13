@@ -33,7 +33,7 @@ pub fn copyRangeBig(self: *Editor, buf: *const Buffer, start: usize, end: usize,
 /// Line text of the line containing pos (with newline), for
 /// whole-line copy/cut when nothing is selected (focus behavior).
 pub fn currentLineRange(self: *Editor, buf: *const Buffer) struct { start: usize, end: usize } {
-    const lc = buf.byteToLineCol(self.cursor);
+    const lc = buf.byteToLineCol(self.primary().cursor);
     const start = buf.lineColToByte(lc.line, 0);
     var end = start + buf.lineLenNoNewline(lc.line);
     if (lc.line + 1 < buf.lineCount()) end += 1; // include the newline
@@ -43,7 +43,7 @@ pub fn currentLineRange(self: *Editor, buf: *const Buffer) struct { start: usize
 /// Lines spanned by the selection (or the cursor's line when empty).
 pub fn selectionLineSpan(self: *Editor, buf: *const Buffer) struct { l1: usize, l2: usize } {
     if (!self.hasSelection()) {
-        const l = buf.byteToLineCol(self.cursor).line;
+        const l = buf.byteToLineCol(self.primary().cursor).line;
         return .{ .l1 = l, .l2 = l };
     }
     const sel = self.selection();
@@ -91,8 +91,7 @@ pub fn duplicateLinesBelow(self: *Editor, buf: *const Buffer) !void {
     self.beginUndoGroup();
     defer self.endUndoGroup();
     try self.insertAt(r.end, text);
-    self.cursor = r.end + text.len;
-    self.anchor = r.end; // select the duplicate
+    self.setSingleSelection(r.end, r.end + text.len); // select the duplicate
 }
 
 /// Alt-Up / Alt-Down: move the spanned lines up/down one line.
@@ -110,8 +109,7 @@ pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
         const text = self.copyRangeBig(buf, r.start, r.end, &tmp, &heap);
         try self.deleteRangeRecorded(r.start, r.end);
         try self.insertAt(prev_start, text);
-        self.anchor = prev_start;
-        self.cursor = prev_start + text.len;
+        self.setSingleSelection(prev_start, prev_start + text.len);
     } else {
         if (span.l2 + 1 >= buf.lineCount()) return;
         const next_r = lineBlockRange(buf, span.l2 + 1, span.l2 + 1);
@@ -126,14 +124,13 @@ pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
         try self.deleteRangeRecorded(r.start, next_r.end);
         try self.insertAt(r.start, next_text);
         try self.insertAt(r.start + next_text.len, cur_text);
-        self.anchor = r.start + next_text.len;
-        self.cursor = self.anchor + cur_text.len;
+        self.setSingleSelection(r.start + next_text.len, r.start + next_text.len + cur_text.len);
     }
 }
 
 /// Ctrl-J: join the current line with the next (drop newline + indent).
 pub fn joinLines(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.cursor);
+    const lc = buf.byteToLineCol(self.primary().cursor);
     if (lc.line + 1 >= buf.lineCount()) return;
     const nl_pos = buf.lineColToByte(lc.line, std.math.maxInt(usize));
     const next_start = nl_pos + 1;
@@ -143,8 +140,7 @@ pub fn joinLines(self: *Editor, buf: *const Buffer) !void {
     while (ws < next_line.len and (next_line[ws] == ' ' or next_line[ws] == '\t')) ws += 1;
     const del_end = if (next_start + ws < buf.len) next_start + ws else buf.len;
     if (del_end > nl_pos) try self.deleteRangeRecorded(nl_pos, del_end);
-    self.cursor = nl_pos;
-    self.anchor = nl_pos;
+    self.setSinglePos(nl_pos);
 }
 
 /// Ctrl-] : indent the spanned lines by one unit.
@@ -229,9 +225,9 @@ pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
 
 /// Ctrl-L : select the spanned lines.
 pub fn selectLine(self: *Editor, buf: *const Buffer) void {
-    const lc = buf.byteToLineCol(self.cursor);
-    self.anchor = buf.lineColToByte(lc.line, 0);
-    self.cursor = self.anchor + buf.lineLenNoNewline(lc.line);
+    const lc = buf.byteToLineCol(self.primary().cursor);
+    const s = buf.lineColToByte(lc.line, 0);
+    self.setSingleSelection(s, s + buf.lineLenNoNewline(lc.line));
 }
 
 /// Ctrl-Delete / Ctrl-Backspace: delete to line end / start.
@@ -240,9 +236,10 @@ pub fn deleteToLineEnd(self: *Editor, buf: *const Buffer) !void {
         try self.deleteSelection();
         return;
     }
-    const lc = buf.byteToLineCol(self.cursor);
+    const cur = self.primary().cursor;
+    const lc = buf.byteToLineCol(cur);
     const end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-    if (end > self.cursor) try self.deleteRangeRecorded(self.cursor, end);
+    if (end > cur) try self.deleteRangeRecorded(cur, end);
 }
 
 pub fn deleteToLineStart(self: *Editor, buf: *const Buffer) !void {
@@ -250,9 +247,10 @@ pub fn deleteToLineStart(self: *Editor, buf: *const Buffer) !void {
         try self.deleteSelection();
         return;
     }
-    const lc = buf.byteToLineCol(self.cursor);
+    const cur = self.primary().cursor;
+    const lc = buf.byteToLineCol(cur);
     const start = buf.lineColToByte(lc.line, 0);
-    if (start < self.cursor) try self.deleteRangeRecorded(start, self.cursor);
+    if (start < cur) try self.deleteRangeRecorded(start, cur);
 }
 
 /// Ctrl-U : cycle case lower -> UPPER -> Title over the selection.
@@ -302,16 +300,14 @@ pub fn changeCaseCycle(self: *Editor, buf: *const Buffer) !void {
     defer self.endUndoGroup();
     try self.deleteRangeRecorded(sel.start, sel.end);
     try self.insertAt(sel.start, out[0..text.len]);
-    self.anchor = sel.start;
-    self.cursor = sel.start + text.len;
+    self.setSingleSelection(sel.start, sel.start + text.len);
 }
 
 /// Ctrl-Enter : new line below without breaking the current one.
 pub fn newLineBelow(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.cursor);
+    const lc = buf.byteToLineCol(self.primary().cursor);
     const line_end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-    self.cursor = line_end;
-    self.anchor = line_end;
+    self.setSinglePos(line_end);
     try self.insertNewlineAutoIndent(buf);
 }
 
@@ -344,8 +340,7 @@ pub fn sortLines(self: *Editor, buf: *const Buffer) !void {
     defer self.endUndoGroup();
     try self.deleteRangeRecorded(r.start, r.end);
     try self.insertAt(r.start, out.items);
-    self.anchor = r.start;
-    self.cursor = r.start + out.items.len;
+    self.setSingleSelection(r.start, r.start + out.items.len);
 }
 
 /// delete_line: remove the spanned lines entirely.
@@ -370,23 +365,20 @@ pub fn deleteLineAndGoUp(self: *Editor, buf: *const Buffer) !void {
     const r = lineBlockRange(buf, span.l1, span.l2);
     if (r.end > r.start) try self.deleteRangeRecorded(r.start, r.end);
     if (r.start > 0) {
-        self.cursor = r.start - 1; // sit on the previous newline
-        self.cursor = buf.lineColToByte(buf.byteToLineCol(self.cursor).line, std.math.maxInt(usize));
-        self.anchor = self.cursor;
+        const prev_pos = buf.lineColToByte(buf.byteToLineCol(r.start - 1).line, std.math.maxInt(usize));
+        self.setSinglePos(prev_pos);
     } else {
-        self.cursor = 0;
-        self.anchor = 0;
+        self.setSinglePos(0);
     }
 }
 
 /// new_line_above_without_breaking (focus Ctrl+Shift+Enter).
 pub fn newLineAbove(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.cursor);
+    const lc = buf.byteToLineCol(self.primary().cursor);
     const line_start = buf.lineColToByte(lc.line, 0);
-    self.cursor = line_start;
-    self.anchor = line_start;
+    self.setSinglePos(line_start);
     var indent_copy: [8192]u8 = undefined;
-    const lc2 = buf.byteToLineCol(self.cursor);
+    const lc2 = buf.byteToLineCol(self.primary().cursor);
     const content = buf.lineSlice(lc2.line, &indent_copy);
     var indent_len: usize = 0;
     while (indent_len < content.len and (content[indent_len] == ' ' or content[indent_len] == '\t')) indent_len += 1;
@@ -398,13 +390,12 @@ pub fn newLineAbove(self: *Editor, buf: *const Buffer) !void {
 
 /// join_lines_no_spaces_in_between (focus Ctrl+Shift+J).
 pub fn joinLinesTight(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.cursor);
+    const lc = buf.byteToLineCol(self.primary().cursor);
     if (lc.line + 1 >= buf.lineCount()) return;
     const nl_pos = buf.lineColToByte(lc.line, std.math.maxInt(usize));
     const next_start = nl_pos + 1;
     if (next_start <= buf.len) try self.deleteRangeRecorded(nl_pos, next_start);
-    self.cursor = nl_pos;
-    self.anchor = nl_pos;
+    self.setSinglePos(nl_pos);
 }
 
 /// change_case_to_upper / lower / caps over the selection.
@@ -442,8 +433,7 @@ pub fn changeCase(self: *Editor, buf: *const Buffer, mode: enum { upper, lower, 
     defer self.endUndoGroup();
     try self.deleteRangeRecorded(sel.start, sel.end);
     try self.insertAt(sel.start, out);
-    self.anchor = sel.start;
-    self.cursor = sel.start + out.len;
+    self.setSingleSelection(sel.start, sel.start + out.len);
 }
 
 /// strip_trailing_whitespace over the spanned lines (or whole buffer when

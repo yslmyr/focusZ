@@ -91,8 +91,7 @@ test "scroll frames match a clean repaint at fractional positions in both direct
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
     // Keep selection and scrollbar visible without depending on blink time.
-    editor.anchor = 0;
-    editor.cursor = 80;
+    editor.setSingleSelection(0, 80);
     app_local.viewport.sb_dragging = true;
     defer app_local.viewport.sb_dragging = false;
     app_local.window.client_w = 480;
@@ -250,8 +249,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    editor.anchor = 0;
-    editor.cursor = 80;
+    editor.setSingleSelection(0, 80);
     app_local.viewport.sb_dragging = true; // scrollbar visible deterministically
     app_local.window.show_line_numbers = false; // ISOLATE: gutter digits off
     defer app_local.viewport.sb_dragging = false;
@@ -1209,28 +1207,26 @@ test "wrap-aware Up/Down move by visual row" {
     const ed = a.workspace.editor;
 
     // One char into segment 1 -> Up lands one char into segment 0.
-    ed.cursor = a.workspace.buffer.lineColToByte(0, starts[1] + 1);
-    ed.anchor = ed.cursor;
+    ed.setSinglePos(a.workspace.buffer.lineColToByte(0, starts[1] + 1));
     viewport.moveUpVisual(a, false);
-    const up_lc = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const up_lc = a.workspace.buffer.byteToLineCol(ed.primary().cursor);
     try std.testing.expectEqual(@as(usize, 0), up_lc.line);
     try std.testing.expectEqual(@as(usize, starts[0] + 1), up_lc.col);
 
     // Back down returns to the same spot in segment 1.
     viewport.moveDownVisual(a, false);
-    try std.testing.expectEqual(@as(usize, starts[1] + 1), a.workspace.buffer.byteToLineCol(ed.cursor).col);
+    try std.testing.expectEqual(@as(usize, starts[1] + 1), a.workspace.buffer.byteToLineCol(ed.primary().cursor).col);
 
     // Line 1 ("x", single segment) -> Up goes to the LAST segment of line 0.
-    ed.cursor = a.workspace.buffer.lineColToByte(1, 0);
-    ed.anchor = ed.cursor;
+    ed.setSinglePos(a.workspace.buffer.lineColToByte(1, 0));
     viewport.moveUpVisual(a, false);
-    const lc0 = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const lc0 = a.workspace.buffer.byteToLineCol(ed.primary().cursor);
     try std.testing.expectEqual(@as(usize, 0), lc0.line);
     try std.testing.expectEqual(@as(usize, starts[nsegs - 1]), lc0.col);
 
     // And Down from the last segment of line 0 returns to line 1.
     viewport.moveDownVisual(a, false);
-    const lc1 = a.workspace.buffer.byteToLineCol(ed.cursor);
+    const lc1 = a.workspace.buffer.byteToLineCol(ed.primary().cursor);
     try std.testing.expectEqual(@as(usize, 1), lc1.line);
     try std.testing.expectEqual(@as(usize, 0), lc1.col);
 }
@@ -1248,8 +1244,7 @@ test "wrap mode never scrolls horizontally in ensureCursorVisible" {
     fx.syncLayout();
     // A caret deep in the wrapped line: its LINE prefix is far beyond the
     // viewport width.
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, 300);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(0, 300));
     a.workspace.editor.viewport.scroll_x = 0;
     viewport.ensureCursorVisible(a);
     try std.testing.expectEqual(@as(f32, 0), a.workspace.editor.viewport.scroll_x);
@@ -1339,14 +1334,12 @@ test "ensureCursorVisible scrolls by absolute visual row in wrap" {
 
     a.workspace.editor.viewport.scroll_line = 0;
     a.workspace.editor.viewport.scroll_px = 0;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(2, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(2, 0));
     viewport.ensureCursorVisible(a);
     try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.viewport.scroll_line);
 
     const far_line: usize = nsegs + rows + 5;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(far_line, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(far_line, 0));
     viewport.ensureCursorVisible(a);
     const abs = viewport.cursorAbsRow(a, .{ .line = far_line, .col = 0 });
     // The follow scroll retargets the 0.1s pixel tween; the contract here is
@@ -1512,8 +1505,7 @@ test "strip cache entries are pixel buffers (Linux-port refactor)" {
         app_local.workspace.editor = &editor;
         app_local.window.client_w = 480;
         app_local.window.client_h = 320;
-        editor.cursor = 0;
-        editor.anchor = 0;
+        editor.setSinglePos(0);
 
         var r: render.Renderer = .{};
         try r.startup();
@@ -1668,8 +1660,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     // always cut mid-height). Line-aligned scroll, the state clampScroll
     // keeps — only the cursor-follow would move it.
     const caret_line = buffer.lineCount() - 2; // "hello" row; -1 is the empty trailing row
-    editor.cursor = buffer.lineColToByte(caret_line, 0);
-    editor.anchor = editor.cursor;
+    editor.setSinglePos(buffer.lineColToByte(caret_line, 0));
     const rows = visibleRows(a);
     const sl: usize = caret_line - rows + 1;
     a.workspace.editor.viewport.scroll_line = sl;
@@ -1686,8 +1677,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
 
     // selection ending on the partial caret row: selection copied,
     // viewport must not move
-    editor.anchor = buffer.lineColToByte(caret_line - 1, 0);
-    editor.cursor = buffer.lineColToByte(caret_line, 0);
+    editor.setSingleSelection(buffer.lineColToByte(caret_line - 1, 0), buffer.lineColToByte(caret_line, 0));
     a.workspace.editor.viewport.scroll_line = sl;
     clampScroll(a);
     command_mod.execute(a, .copy);
@@ -1700,8 +1690,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     try std.testing.expect(std.mem.indexOf(u8, sel, "hello") != null);
 
     // no selection on a text line copies the whole line (focus semantics)
-    editor.cursor = buffer.lineColToByte(caret_line, 0);
-    editor.anchor = editor.cursor;
+    editor.setSinglePos(buffer.lineColToByte(caret_line, 0));
     command_mod.execute(a, .copy);
     const line = em.clipboardReadText(null, alloc) orelse return error.ClipboardFailed;
     defer alloc.free(line);
@@ -1769,8 +1758,7 @@ test "arrow-key cursor follow starts a tween that survives afterEdit" {
     );
     try std.testing.expect(rows < buffer.lineCount()); // viewport smaller than file
     const below = rows + 3; // a few rows past the last visible line
-    editor.cursor = buffer.lineColToByte(below, 0);
-    editor.anchor = editor.cursor;
+    editor.setSinglePos(buffer.lineColToByte(below, 0));
 
     afterEdit(a, null);
 
@@ -2459,8 +2447,7 @@ test "caret client position matches the painted cursor block" {
     // End of line: the block is drawn over nothing, so its pixels stay solid
     // (mid-line the character is repainted on top of it).
     const col = a.workspace.buffer.lineLenNoNewline(line);
-    a.workspace.editor.cursor = line_start + col;
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(line_start + col);
 
     const r = paneRect(a, 0);
     const want_x = r.x + gutterWidth(a) + padLeft(a) - a.workspace.editor.viewport.scroll_x +
@@ -2512,8 +2499,7 @@ test "caret client position follows the active pane origin in a split" {
     a.layout.active_pane = 1;
     const line: usize = 3;
     const col: usize = 4;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(line, col);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(line, col));
     const line_start = a.workspace.buffer.lineColToByte(line, 0);
     const prefix = viewport.measurePrefixBytes(a, line_start, col);
 
@@ -2542,8 +2528,7 @@ test "caret client position tracks the gutter toggle and horizontal scroll" {
     try fx.setup(repeatBytes("aa bb cc dd ee ff\n", 40));
     defer fx.teardown();
     const a = &fx.app;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(1, 6);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(1, 6));
 
     a.window.show_line_numbers = true;
     const with_gutter = caretClientPos(a);
@@ -2574,9 +2559,8 @@ test "caret client position uses the wrap segment row" {
     const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
     try std.testing.expect(nsegs >= 2); // 120 chars vs the estimated chars-per-row
     const seg = @min(nsegs - 1, 2);
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(0, starts[seg] + 1));
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor);
     try std.testing.expectEqual(@as(usize, seg), caretRowOffset(a, lc));
 
     const r = paneRect(a, 0);
@@ -2609,8 +2593,7 @@ test "caret x resets to the wrap segment start when crossing a wrap boundary" {
     const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
     try std.testing.expect(nsegs >= 2);
     const seg = 1;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(0, starts[seg] + 1); // one char into segment 1
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(0, starts[seg] + 1)); // one char into segment 1
 
     const r = paneRect(a, 0);
     const text_left = r.x + gutterWidth(a) + padLeft(a);
@@ -2634,8 +2617,7 @@ test "caret client position keeps the sub-row scroll remainder" {
     const scroll_rows: usize = 3;
     a.workspace.editor.viewport.scroll_line = scroll_rows;
     a.workspace.editor.viewport.scroll_px = @as(f32, @floatFromInt(scroll_rows)) * lh + lh * 0.5;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(scroll_rows + 1, 2);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(scroll_rows + 1, 2));
     const yoff = activePaneYOff(a);
     try std.testing.expectApproxEqAbs(-lh * 0.5, yoff, 0.001);
 
@@ -2656,8 +2638,7 @@ test "IME anchor sync only pushes when the caret moved" {
     try fx.setup(repeatBytes("hello world abcdefgh\n", 40));
     defer fx.teardown();
     const a = &fx.app;
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(3, 2);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(3, 2));
 
     // Outside a composition the per-frame syncs cost NOTHING: no measurement,
     // no IMM call (this gate is what keeps wheel scrolling / scrollbar dragging
@@ -2674,7 +2655,7 @@ test "IME anchor sync only pushes when the caret moved" {
     try std.testing.expect(syncImePos(a, true)); // forced (composition starts)
 
     // Typing / arrows move the caret: the anchor follows.
-    a.workspace.editor.cursor += 1;
+    a.workspace.editor.setSinglePos(a.workspace.editor.primary().cursor + 1);
     try std.testing.expect(syncImePos(a, false));
     try std.testing.expect(caretClientPos(a).x != pos.x);
 
@@ -2962,8 +2943,7 @@ test "a full repaint after a focus loss keeps the last line's pixels on screen" 
     const last_line = a.workspace.buffer.lineCount() - 1;
     // Ctrl+End, exactly like the user: caret to the end, the cursor follow
     // starts the 0.1s chase tween.
-    a.workspace.editor.cursor = a.workspace.buffer.len;
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.len);
     afterEdit(a, null);
     a.workspace.editor.viewport.scroll_anim_t0 = qpcNow() -| (viewport.qpcFreqCached(a) / 4);
     _ = updateScrollTween(a);
@@ -3186,15 +3166,13 @@ test "shared-buffer drift guard: sibling edit drops OUR stale undo ledger" {
     defer b.deinit();
 
     // A records one edit (tail insert "X" at offset 11)
-    a.cursor = 11;
-    a.anchor = 11;
+    a.setSinglePos(11);
     try a.insertText("X");
     try std.testing.expectEqual(@as(usize, 1), a.undo_stack.items.len);
 
     // B (the sibling pane) edits the SHARED buffer: head insert "Y" shifts
     // every offset A recorded by one.
-    b.cursor = 0;
-    b.anchor = 0;
+    b.setSinglePos(0);
     try b.insertText("Y");
     const probe0 = try buffer_copy(alloc, &buffer);
     defer alloc.free(probe0);
@@ -3223,8 +3201,7 @@ test "shared-buffer drift guard: reload clears the sibling ledger via drift" {
     defer sibling.deinit();
 
     // sibling has history against the OLD content
-    sibling.cursor = 4;
-    sibling.anchor = 4;
+    sibling.setSinglePos(4);
     try sibling.insertText("!");
     // the "reload": whole-buffer replace (exactly what replaceAll does).
     // The reload action clears the ACTIVE editor's ledger (a, here) — the

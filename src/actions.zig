@@ -295,11 +295,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // switch did visual rows — the behavior depended on which path
             // the key arrived through; architecture review 2026-09-26, A4).
             const rows = viewport.visibleRows(a);
-            const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const p0 = a.workspace.editor.primary();
+            const lc0 = a.workspace.buffer.byteToLineCol(p0.cursor);
             const nl_row = viewport.cursorAbsRow(a, lc0) -| rows;
             const hit = viewport.rowToLineSeg(a, nl_row);
-            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
-            if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
+            const new_pos = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
+            a.workspace.editor.setPrimaryAt(new_pos, if (!shift) new_pos else p0.anchor, p0.desired_col);
             viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
             paint.invalidate(a, hwnd);
         },
@@ -313,18 +314,20 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .move_down_one_page => {
             // Visual-row paging, mirroring .move_up_one_page (A4).
             const rows = viewport.visibleRows(a);
-            const lc0 = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const p0 = a.workspace.editor.primary();
+            const lc0 = a.workspace.buffer.byteToLineCol(p0.cursor);
             const nl_row = @min(viewport.cursorAbsRow(a, lc0) + rows, viewport.totalVisualRows(a) - 1);
             const hit = viewport.rowToLineSeg(a, nl_row);
-            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
-            if (!shift) a.workspace.editor.anchor = a.workspace.editor.cursor;
+            const new_pos = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
+            a.workspace.editor.setPrimaryAt(new_pos, if (!shift) new_pos else p0.anchor, p0.desired_col);
             viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
             paint.invalidate(a, hwnd);
         },
         .move_left => a.workspace.editor.moveLeft(shift),
         .move_left_by_character_type, .move_left_by_character_type_fast, .move_left_through_word_throttled, .move_left_through_word => {
             // word-left: to the start of the previous word
-            var pos = a.workspace.editor.cursor;
+            const p0 = a.workspace.editor.primary();
+            var pos = p0.cursor;
             const prev = a.workspace.buffer.prevChar(pos);
             if (prev == pos) return;
             pos = prev;
@@ -339,26 +342,26 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 if (search.isWordChar(a.workspace.buffer.atByte(p2))) break;
                 pos = p2;
             }
-            a.workspace.editor.cursor = pos;
-            if (!shift) a.workspace.editor.anchor = pos;
+            a.workspace.editor.setPrimaryAt(pos, if (!shift) pos else p0.anchor, p0.desired_col);
         },
         .move_right => a.workspace.editor.moveRight(shift),
         .move_right_by_character_type, .move_right_by_character_type_fast, .move_right_through_word_throttled, .move_right_through_word => {
-            var pos = a.workspace.editor.cursor;
+            const p0 = a.workspace.editor.primary();
+            var pos = p0.cursor;
             while (pos < a.workspace.buffer.len and !search.isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
             while (pos < a.workspace.buffer.len and search.isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
-            a.workspace.editor.cursor = pos;
-            if (!shift) a.workspace.editor.anchor = pos;
+            a.workspace.editor.setPrimaryAt(pos, if (!shift) pos else p0.anchor, p0.desired_col);
         },
         .jump_to_line_start => a.workspace.editor.moveHome(shift),
         .jump_to_line_end => a.workspace.editor.moveEnd(shift),
         .jump_to_file_start => {
-            a.workspace.editor.cursor = 0;
-            if (!shift) a.workspace.editor.anchor = 0;
+            const p0 = a.workspace.editor.primary();
+            a.workspace.editor.setPrimaryAt(0, if (!shift) 0 else p0.anchor, 0);
         },
         .jump_to_file_end => {
-            a.workspace.editor.cursor = a.workspace.buffer.len;
-            if (!shift) a.workspace.editor.anchor = a.workspace.buffer.len;
+            const p0 = a.workspace.editor.primary();
+            const len = a.workspace.buffer.len;
+            a.workspace.editor.setPrimaryAt(len, if (!shift) len else p0.anchor, a.workspace.buffer.byteToLineCol(len).col);
         },
         .jump_to_matching_bracket => {
             @import("history.zig").pushCurrentBeforeJump(a);
@@ -372,10 +375,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (a.workspace.editor.cursorCount() > 1) a.workspace.editor.backspaceMulti() catch {} else a.workspace.editor.backspace() catch {};
         },
         .delete_left_by_character_type, .delete_left_by_character_type_fast, .delete_left_through_word, .delete_left_through_word_throttled => {
-            const start = a.workspace.editor.cursor;
+            const start = a.workspace.editor.primary().cursor;
             const wcmd = .move_left_through_word;
             execute(a, wcmd);
-            if (a.workspace.editor.cursor < start) a.workspace.editor.deleteRangePublic(a.workspace.editor.cursor, start) catch {};
+            const cur = a.workspace.editor.primary().cursor;
+            if (cur < start) a.workspace.editor.deleteRangePublic(cur, start) catch {};
         },
         .delete_right_char => {
             if (a.workspace.editor.cursorCount() > 1) {
@@ -385,9 +389,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
         .delete_right_by_character_type, .delete_right_by_character_type_fast, .delete_right_through_word, .delete_right_through_word_throttled => {
-            const start = a.workspace.editor.cursor;
+            const start = a.workspace.editor.primary().cursor;
             execute(a, .move_right_through_word);
-            if (a.workspace.editor.cursor > start) a.workspace.editor.deleteRangePublic(start, a.workspace.editor.cursor) catch {};
+            const cur = a.workspace.editor.primary().cursor;
+            if (cur > start) a.workspace.editor.deleteRangePublic(start, cur) catch {};
         },
         .delete_to_start_of_line => a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {},
         .delete_to_end_of_line => a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {},
@@ -658,8 +663,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             out_buf[1] = '*';
             out_buf[2 + text.len] = '*';
             out_buf[3 + text.len] = '/';
-            a.workspace.editor.anchor = sel.start;
-            a.workspace.editor.cursor = sel.end;
+            a.workspace.editor.setSingleSelection(sel.start, sel.end);
             a.workspace.editor.insertText(out_buf[0..total]) catch {};
         },
         .select_line => a.workspace.editor.selectLine(a.workspace.buffer),
@@ -682,20 +686,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .scroll_viewport_right => a.workspace.editor.viewport.scroll_x += 40.0 * a.renderer.dpi_scale,
         .center_viewport_on_cursor => {
-            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
             const rows = viewport.visibleRows(
                 a,
             );
             viewport.scrollToLineTarget(a, @intFromFloat(@as(f32, @floatFromInt(lc.line)) - @as(f32, @floatFromInt(rows)) / 2.0));
         },
         .move_cursor_to_viewport_center => {
-            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const p0 = a.workspace.editor.primary();
+            const lc = a.workspace.buffer.byteToLineCol(p0.cursor);
             const rows = viewport.visibleRows(
                 a,
             );
             const target_line = a.workspace.editor.viewport.scroll_line + rows / 2;
-            a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(@min(target_line, a.workspace.buffer.lineCount() -| 1), lc.col);
-            a.workspace.editor.anchor = a.workspace.editor.cursor;
+            const pos = a.workspace.buffer.lineColToByte(@min(target_line, a.workspace.buffer.lineCount() -| 1), lc.col);
+            a.workspace.editor.setPrimaryAt(pos, pos, p0.desired_col);
         },
 
         // ---- buffers / files ----
@@ -720,7 +725,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // cursor byte offset -> (line, UTF-16 column) for the LSP position
             const protocol = @import("lsp/protocol.zig");
             const buf = a.workspace.buffer;
-            const lc = buf.byteToLineCol(a.workspace.editor.cursor);
+            const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
             var lb: [8192]u8 = undefined;
             var lb_heap: ?[]u8 = null;
             defer if (lb_heap) |h| buf.allocator.free(h);
@@ -743,7 +748,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .toggle_line_numbers, .toggle_pane_numbers => a.window.show_line_numbers = !a.window.show_line_numbers,
         .toggle_indent_guides => a.window.show_indent_guides = !a.window.show_indent_guides,
         .copy_current_line_info => {
-            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+            const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
             var buf: [128]u8 = undefined;
             const info = std.fmt.bufPrint(&buf, "{s}:{d}:{d}", .{
                 a.workspace.slots.items[a.workspace.active].path orelse "untitled", lc.line + 1, lc.col + 1,
@@ -781,8 +786,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // before the next keystroke records against a stale cursor — a
             // byte-granular @min could land mid-UTF-8 and split the char
             // (fixes-recheck r4 P3 #h, codepoint-aware per r6 P3).
-            a.workspace.editor.cursor = editor_manager.clampToCodepoint(a.workspace.buffer, a.workspace.editor.cursor);
-            a.workspace.editor.anchor = editor_manager.clampToCodepoint(a.workspace.buffer, a.workspace.editor.anchor);
+            const clamp = editor_manager.clampToCodepoint;
+            if (a.workspace.editor.cursors_buf.items.len > 0) {
+                for (a.workspace.editor.cursors_buf.items) |*cp| {
+                    cp.cursor = clamp(a.workspace.buffer, cp.cursor);
+                    cp.anchor = clamp(a.workspace.buffer, cp.anchor);
+                }
+                a.workspace.editor.normalizeCursors();
+            } else {
+                const p0 = a.workspace.editor.primary();
+                a.workspace.editor.setSingle(
+                    clamp(a.workspace.buffer, p0.cursor),
+                    clamp(a.workspace.buffer, p0.anchor),
+                    p0.desired_col,
+                );
+            }
         },
         .convert_buffer_to_crlf => {
             if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = true;

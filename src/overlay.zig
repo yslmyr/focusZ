@@ -209,7 +209,7 @@ pub fn findNextMatch(a: *App) void {
     var line_buf: [8192]u8 = undefined;
 
     // Search after the current selection (so F3 advances past the hit).
-    const search_origin = @max(a.workspace.editor.cursor, a.workspace.editor.anchor);
+    const search_origin = a.workspace.editor.primary().end();
     const start_line = a.workspace.buffer.byteToLineCol(search_origin).line;
     var pass: usize = 0;
     while (pass < 2) : (pass += 1) {
@@ -226,9 +226,8 @@ pub fn findNextMatch(a: *App) void {
             if (from > content.len) continue;
             if (std.mem.indexOf(u8, content[from..], needle)) |idx| {
                 const line_start = a.workspace.buffer.lineColToByte(line_i, 0);
-                a.workspace.editor.clearExtraCursors();
-                a.workspace.editor.cursor = line_start + from + idx;
-                a.workspace.editor.anchor = a.workspace.editor.cursor + needle.len;
+                const hit = line_start + from + idx;
+                a.workspace.editor.setSingleSelection(hit + needle.len, hit);
                 ensureCursorVisible(
                     a,
                 );
@@ -303,22 +302,19 @@ pub fn replaceNext(a: *App) void {
     if (a.overlay.find_len == 0) return;
     const needle = a.overlay.find_text[0..a.overlay.find_len];
     const repl = a.overlay.replace_text[0..a.overlay.replace_len];
-    const cur = a.workspace.editor.cursor;
-    const anch = a.workspace.editor.anchor;
-    const sel_start = @min(cur, anch);
-    const sel_len = cur ^ anch ^ sel_start; // |cur - anch|
+    const p0 = a.workspace.editor.primary();
+    const sel_start = p0.start();
+    const sel_len = p0.end() - sel_start;
     if (sel_len == needle.len) {
         const buf = a.workspace.buffer;
         var probe: [256]u8 = undefined;
         const n = @min(sel_len, probe.len);
         _ = buf.copyRange(sel_start, sel_start + n, &probe);
         if (std.mem.eql(u8, probe[0..n], needle)) {
-            a.workspace.editor.cursor = sel_start;
-            a.workspace.editor.anchor = sel_start + sel_len;
             // Same pre-clear as replaceAll (fixes-recheck r5 P2-7): a live
             // extra-cursor set dispatches insertText to insertTextMulti —
             // nested begin/end group + injection at every cursor.
-            a.workspace.editor.clearExtraCursors();
+            a.workspace.editor.setSingleSelection(sel_start + sel_len, sel_start);
             a.workspace.editor.beginUndoGroup();
             a.workspace.editor.insertText(repl) catch {};
             a.workspace.editor.endUndoGroup();
@@ -376,8 +372,7 @@ pub fn replaceAll(a: *App) void {
     var applied: usize = 0;
     while (i > 0) {
         i -= 1;
-        a.workspace.editor.cursor = starts[i];
-        a.workspace.editor.anchor = starts[i] + needle.len;
+        a.workspace.editor.setSingleSelection(starts[i] + needle.len, starts[i]);
         a.workspace.editor.insertText(a.overlay.replace_text[0..a.overlay.replace_len]) catch break;
         applied += 1;
     }
@@ -387,8 +382,7 @@ pub fn replaceAll(a: *App) void {
         // closing first made the snapshot point at the last replacement,
         // so every Ctrl+Z just moved the caret instead of reverting
         // (report step #3's two-phase undo caught it).
-        a.workspace.editor.cursor = 0;
-        a.workspace.editor.anchor = 0;
+        a.workspace.editor.setSinglePos(0);
     }
     a.workspace.editor.endUndoGroup();
     if (applied < count) {

@@ -80,8 +80,8 @@ test "one input frame drives the key table, the overlay and the buffer" {
     a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13 });
     drainInputFrame(a);
     try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
-    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor);
-    try std.testing.expectEqual(@as(usize, 11), a.workspace.editor.anchor);
+    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 11), a.workspace.editor.primary().anchor);
 
     // Frame 3: a wheel burst in one batch keeps every sub-notch delta, and the
     // frame is drained exactly once (the table survives until beginFrame).
@@ -109,7 +109,7 @@ test "one input frame drives the key table, the overlay and the buffer" {
     });
     drainInputFrame(a);
     try std.testing.expectEqual(keymap_mod.ChordPrefix.split, a.keymap.chord);
-    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.cursor); // untouched: no cut
+    try std.testing.expectEqual(@as(usize, 6), a.workspace.editor.primary().cursor); // untouched: no cut
 }
 
 test "plain characters typed in an overlay reach its field" {
@@ -213,8 +213,8 @@ test "plain characters typed in an overlay reach its field" {
     a.input.collect(@import("c.zig").w.WM_CHAR, 0x0D, 0);
     drainInputFrame(a);
     try std.testing.expectEqual(app_mod.OverlayKind.none, a.overlay.kind);
-    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.cursor);
-    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.anchor);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.editor.primary().anchor);
 }
 
 test "Enter in the editor breaks the line and inherits the auto-indent" {
@@ -249,8 +249,7 @@ test "Enter in the editor breaks the line and inherits the auto-indent" {
 
     // Cursor at the end of "    aaa"; Enter arrives as the Windows pair
     // WM_KEYDOWN VK_RETURN + WM_CHAR 0x0D.
-    editor.cursor = 7;
-    editor.anchor = 7;
+    editor.setSinglePos(7);
     const lines_before = buffer.lineCount();
     a.input.beginFrame();
     a.input.push(.{ .kind = .keyboard, .key = .enter, .vk = 13, .text_input_count = 0 });
@@ -596,8 +595,7 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     // (afterEdit -> clampScroll -> ensureCursorVisible -> scrollToLineTarget)
     // retargets the 0.1s chase tween - the same path a wheel burst to the
     // bottom ends in.
-    editor.cursor = buffer.len;
-    editor.anchor = editor.cursor;
+    editor.setSinglePos(buffer.len);
     editor_manager.afterEdit(a, null);
     try std.testing.expect(app_local.workspace.editor.viewport.scroll_anim_active);
     // Land the tween (0.1s of qpc time in the app; jump the tween clock here).
@@ -618,7 +616,7 @@ test "the cursor-follow tween lands on the last row and a focus loss leaves it t
     const r = viewport.paneRect(a, 0);
     try std.testing.expect(viewport.padTop(a) + @as(f32, @floatFromInt(rows)) * viewport.lineHeight(a) <= r.h + 0.01);
     // ... and the caret's row is one of the rows that fit.
-    const lc = buffer.byteToLineCol(editor.cursor);
+    const lc = buffer.byteToLineCol(editor.primary().cursor);
     try std.testing.expectEqual(@as(usize, rows - 1), @import("paint.zig").caretRowOffset(a, lc));
 
     // Losing the focus runs the REAL handler the window proc calls.
@@ -799,14 +797,12 @@ test "edit notifications migrate a sibling editor's cursor, viewport and ledger"
     a.workspace.active = 1;
     a.workspace.buffer = &buffer;
     a.workspace.editor = &edB;
-    edB.cursor = 12;
-    edB.anchor = 12;
+    edB.setSinglePos(12);
     try edB.insertText("x"); // ledger record {pos=12}; cursor now 13
     editor_manager.afterEdit(a, null); // real frame tail: B's own notification flushes to A and is consumed
     edB.viewport.scroll_line = 2; // re-pin AFTER the frame tail: ensureCursorVisible retargets the ACTIVE pane's scroll (B was active)
-    edB.cursor = 10;
-    edB.anchor = 10;
-    edB.extra_cursors.append(alloc, .{ .cursor = 14, .anchor = 14 }) catch unreachable; // freed by edB.deinit
+    edB.setSinglePos(10);
+    try edB.addCursor(.{ .cursor = 14, .anchor = 14 }, false);
 
     // A inserts at byte 0 (BEFORE everything): B's cursors and ledger shift
     // by +6, the viewport anchor follows the +1 line delta.
@@ -816,9 +812,9 @@ test "edit notifications migrate a sibling editor's cursor, viewport and ledger"
     try edA.insertText("delta\n");
     editor_manager.afterEdit(a, null);
 
-    try std.testing.expectEqual(@as(usize, 16), edB.cursor);
-    try std.testing.expectEqual(@as(usize, 16), edB.anchor);
-    try std.testing.expectEqual(@as(usize, 20), edB.extra_cursors.items[0].cursor);
+    try std.testing.expectEqual(@as(usize, 16), edB.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 16), edB.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 20), edB.allCursors()[1].cursor);
     try std.testing.expectEqual(@as(usize, 3), edB.viewport.scroll_line);
     try std.testing.expectEqual(@as(usize, 18), edB.undo_stack.items[0].pos);
     // The sibling is reconciled: the drift guard must NOT burn its ledger.
@@ -827,11 +823,11 @@ test "edit notifications migrate a sibling editor's cursor, viewport and ledger"
 
     // A deletes [0,6) ("delta\n"): everything shifts back; a cursor INSIDE
     // the deleted range clamps to its start.
-    edB.cursor = 3; // inside "delta\n"
+    edB.setPrimaryAt(3, edB.primary().anchor, 0); // inside "delta\n"
     try edA.deleteRangePublic(0, 6);
     editor_manager.afterEdit(a, null);
-    try std.testing.expectEqual(@as(usize, 0), edB.cursor);
-    try std.testing.expectEqual(@as(usize, 10), edB.anchor); // was 16, back to 10
+    try std.testing.expectEqual(@as(usize, 0), edB.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 10), edB.primary().anchor); // was 16, back to 10
     try std.testing.expectEqual(@as(usize, 2), edB.viewport.scroll_line);
 
     // Notifications are consumed: nothing pending after the flush.
@@ -844,9 +840,7 @@ test "edit notifications migrate a sibling editor's cursor, viewport and ledger"
     a.workspace.active = 1;
     a.workspace.buffer = &buffer;
     a.workspace.editor = &edB;
-    edB.extra_cursors.clearRetainingCapacity();
-    edB.cursor = 0;
-    edB.anchor = 0;
+    edB.setSinglePos(0);
     try edB.insertText("Z");
     try std.testing.expect(editor_manager.clampToCodepoint(&buffer, 1) == 1); // "Zalpha..."
     try std.testing.expectEqualStrings("Zalpha\nbeta\ngxamma\n", blk: {
@@ -892,12 +886,10 @@ test "edit notifications: full_replace flush clears the sibling ledger and clamp
     a.workspace.active = 1;
     a.workspace.buffer = &buffer;
     a.workspace.editor = &edB;
-    edB.cursor = 7;
-    edB.anchor = 7;
+    edB.setSinglePos(7);
     try edB.insertText("q"); // ledger record {pos=7}; consumed by this frame tail
     editor_manager.afterEdit(a, null);
-    edB.cursor = buffer.len;
-    edB.anchor = buffer.len;
+    edB.setSinglePos(buffer.len);
     a.workspace.active = 0;
     a.workspace.buffer = &buffer;
     a.workspace.editor = &edA;
@@ -909,8 +901,8 @@ test "edit notifications: full_replace flush clears the sibling ledger and clamp
     try std.testing.expect(buffer.notifications.items[0].full_replace);
     editor_manager.afterEdit(a, null); // flush to the sibling
 
-    try std.testing.expectEqual(@as(usize, 3), edB.cursor); // clamped to the new EOF
-    try std.testing.expectEqual(@as(usize, 3), edB.anchor);
+    try std.testing.expectEqual(@as(usize, 3), edB.primary().cursor); // clamped to the new EOF
+    try std.testing.expectEqual(@as(usize, 3), edB.primary().anchor);
     try std.testing.expectEqual(@as(usize, 0), edB.undo_stack.items.len); // ledger cleared (one {offset,delta} can't shift it)
     try std.testing.expectEqual(@as(usize, 0), buffer.notifications.items.len); // consumed
     try std.testing.expectEqual(buffer.edit_serial, edB.last_seen_serial); // reconciled, not burnt
@@ -930,22 +922,20 @@ test "two-phase undo: caret away from the edit re-arms before replay; redo mirro
     defer editor.deinit();
 
     // Edit at offset 5 (before the newline; the after-state is cursor 6).
-    editor.cursor = 5;
-    editor.anchor = 5;
+    editor.setSinglePos(5);
     try editor.insertText("X"); // "helloX\n"
-    try std.testing.expectEqual(@as(usize, 6), editor.cursor);
+    try std.testing.expectEqual(@as(usize, 6), editor.primary().cursor);
     try std.testing.expectEqualStrings("helloX\n", blk: {
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
     // A caret WANDER after the edit (the user clicked elsewhere).
-    editor.cursor = 0;
-    editor.anchor = 0;
+    editor.setSinglePos(0);
 
     // Phase 1: the caret moves to the group's after-state; text unchanged.
     try editor.undo();
-    try std.testing.expectEqual(@as(usize, 6), editor.cursor);
-    try std.testing.expectEqual(@as(usize, 6), editor.anchor);
+    try std.testing.expectEqual(@as(usize, 6), editor.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 6), editor.primary().anchor);
     try std.testing.expectEqualStrings("helloX\n", blk: {
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
@@ -958,8 +948,8 @@ test "two-phase undo: caret away from the edit re-arms before replay; redo mirro
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
-    try std.testing.expectEqual(@as(usize, 5), editor.cursor);
-    try std.testing.expectEqual(@as(usize, 5), editor.anchor);
+    try std.testing.expectEqual(@as(usize, 5), editor.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 5), editor.primary().anchor);
 
     // Redo with the caret at the before-state: replays IMMEDIATELY, landing
     // at the after-state.
@@ -968,18 +958,17 @@ test "two-phase undo: caret away from the edit re-arms before replay; redo mirro
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
     });
-    try std.testing.expectEqual(@as(usize, 6), editor.cursor);
+    try std.testing.expectEqual(@as(usize, 6), editor.primary().cursor);
 
     // Undo again (caret is at the after-state: replays immediately), then
     // redo with a WANDERED caret: phase 1 moves it to the before-state.
     try editor.undo();
-    editor.cursor = 2;
-    editor.anchor = 2;
+    editor.setSinglePos(2);
     try editor.redo();
     // phase 1 must have MOVED the caret to the before-state (5) without
     // replaying; the text is still the undone one.
-    try std.testing.expectEqual(@as(usize, 5), editor.cursor); // before-state
-    try std.testing.expectEqual(@as(usize, 5), editor.anchor);
+    try std.testing.expectEqual(@as(usize, 5), editor.primary().cursor); // before-state
+    try std.testing.expectEqual(@as(usize, 5), editor.primary().anchor);
     try std.testing.expectEqualStrings("hello\n", blk: {
         var out: [16]u8 = undefined;
         break :blk buffer.copyRange(0, buffer.len, &out);
@@ -1069,16 +1058,14 @@ test "navigation history: jump anchors, thresholds, edit shift, back/forward acr
     // caller moves; simulate by pushing and landing elsewhere.
     hist.pushCurrentBeforeJump(a);
     try std.testing.expectEqual(@as(usize, 1), a.workspace.cursor_hist_len);
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(10, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(10, 0));
     hist.pushCurrentBeforeJump(a); // anchor for the NEXT jump: line 10 recorded
     try std.testing.expectEqual(@as(usize, 2), a.workspace.cursor_hist_len);
     const top = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % a.workspace.cursor_hist.len];
     try std.testing.expectEqual(@as(usize, 10), top.line);
 
     // Edits SHIFT the anchors: insert 2 newlines above line 10 -> it is now 12.
-    a.workspace.editor.cursor = 0;
-    a.workspace.editor.anchor = 0;
+    a.workspace.editor.setSinglePos(0);
     try edA.insertText("x\ny\n");
     @import("editor_manager.zig").afterEdit(a, null);
     const shifted = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % a.workspace.cursor_hist.len];
@@ -1092,14 +1079,14 @@ test "navigation history: jump anchors, thresholds, edit shift, back/forward acr
     // differs; from line 2 that is the line-12 anchor.
 
     hist.goBack(a, null);
-    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.primary().cursor);
     // and back again to the line-2 anchor.
     hist.goBack(a, null);
-    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.primary().cursor);
 
     // goForward returns to line 12.
     hist.goForward(a, null);
-    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.primary().cursor);
 
     // Cross-buffer: anchor buffer1's line 12, switch to buffer 2, land on
     // its line 2, then goBack must CROSS BACK to buffer 1 at line 12.
@@ -1107,17 +1094,15 @@ test "navigation history: jump anchors, thresholds, edit shift, back/forward acr
     a.workspace.active = 1;
     a.workspace.buffer = &buffer2;
     a.workspace.editor = &edB;
-    edB.cursor = a.workspace.buffer.lineColToByte(2, 0);
-    edB.anchor = edB.cursor;
+    edB.setSinglePos(a.workspace.buffer.lineColToByte(2, 0));
     hist.pushCurrentBeforeJump(a); // anchor = buffer2 line 2
-    edB.cursor = a.workspace.buffer.lineColToByte(0, 0);
-    edB.anchor = edB.cursor;
+    edB.setSinglePos(a.workspace.buffer.lineColToByte(0, 0));
     hist.goBack(a, null); // first hop: buffer2 line 2 (the anchor above us)
     try std.testing.expectEqual(@as(usize, 1), a.workspace.active);
-    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.primary().cursor);
     hist.goBack(a, null); // second hop: cross back to buffer 1, line 12
     try std.testing.expectEqual(@as(usize, 0), a.workspace.active);
-    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.cursor);
+    try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.primary().cursor);
 }
 
 test "navigation history: a frame-tick update after goBack keeps goForward alive" {
@@ -1146,19 +1131,18 @@ test "navigation history: a frame-tick update after goBack keeps goForward alive
     a.workspace.editor = &editor;
 
     hist.pushCurrentBeforeJump(a); // anchor line 0
-    a.workspace.editor.cursor = a.workspace.buffer.lineColToByte(10, 0);
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(a.workspace.buffer.lineColToByte(10, 0));
     hist.pushCurrentBeforeJump(a); // anchor line 10 (we "jumped" here)
-    try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
+    try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor).line);
 
     // The user goes back to line 0, and THE SAME FRAME's tick runs.
     hist.goBack(a, null);
-    try std.testing.expectEqual(@as(usize, 0), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor).line);
     hist.update(a); // the frame tick — must not touch the forward tail
 
     // goForward is alive: back to line 10.
     hist.goForward(a, null);
-    try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor).line);
+    try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor).line);
 }
 
 test "watcher flags the search cache stale; next keystroke rebuilds" {

@@ -131,7 +131,7 @@ pub fn caretClientPos(a: *App) CaretPos {
     // An open input overlay owns the caret: composed text lands in ITS row, not
     // in the editor pane behind it (Ctrl+F / Ctrl+H / Ctrl+G typing).
     if (overlayInputCaretPos(a)) |p| return p;
-    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.cursor);
+    const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     const r = paneRect(a, a.layout.active_pane);
     const p = caretOrigin(a, r.x, r.y, activePaneYOff(a), lc, caretRowOffset(a, lc));
     // IMM takes integers, and the anchor must be the block's FIRST PIXEL:
