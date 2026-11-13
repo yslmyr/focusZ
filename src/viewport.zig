@@ -703,61 +703,78 @@ fn wrapSegOf(a: *App, line: usize, col: usize) WrapSeg {
     return .{ .start = starts[k], .seg = k, .nsegs = nsegs, .seg_len = seg_end - starts[k] };
 }
 
-/// Wrap-aware vertical navigation: Up/Down move by VISUAL row (wrap
-/// segment), keeping the within-segment column — on the fixed character grid
-/// that IS the visual column. Without wrap callers use editor.moveUp/moveDown.
-pub fn moveUpVisual(a: *App, shift: bool) void {
+/// Wrap-aware vertical navigation across ALL cursors: Up/Down move by VISUAL row
+/// (wrap segment), preserving per-cursor desired_col / relative within-segment col.
+pub fn moveVisualSteps(a: *App, steps: usize, up: bool, shift: bool) void {
     const ed = a.workspace.editor;
-    const p = ed.primary();
-    if (!shift and !p.isEmpty()) {
-        const s = p.start();
-        ed.setPrimaryAt(s, s, p.desired_col);
+    const buf = a.workspace.buffer;
+    ed.col_sel = null;
+    if (steps == 0) return;
+    if (steps > 1) {
+        const total_rows = totalVisualRows(a);
+        if (total_rows == 0) return;
+        for (ed.allCursorsMut()) |*c| {
+            const lc = buf.byteToLineCol(c.cursor);
+            const sticky = @max(c.desired_col, lc.col);
+            const abs = cursorAbsRow(a, lc);
+            const target_row = if (up) abs -| steps else @min(abs + steps, total_rows - 1);
+            const hit = rowToLineSeg(a, target_row);
+            const new_cur = buf.lineColToByte(hit.line, sticky);
+            c.cursor = new_cur;
+            if (!shift) c.anchor = new_cur;
+            c.desired_col = sticky;
+        }
+        ed.normalizeCursors();
         return;
     }
-    const lc = a.workspace.buffer.byteToLineCol(p.cursor);
-    const cur = wrapSegOf(a, lc.line, lc.col);
-    const rel = lc.col - cur.start;
-    var target_line = lc.line;
-    var target_col: usize = 0;
-    if (cur.seg > 0) {
-        const prev = wrapSegOf(a, lc.line, cur.start -| 1); // a column inside the previous segment
-        target_col = prev.start + @min(rel, prev.seg_len);
-    } else if (lc.line > 0) {
-        target_line = lc.line - 1;
-        const last = wrapSegOf(a, target_line, std.math.maxInt(usize)); // last segment
-        target_col = last.start + @min(rel, last.seg_len);
-    } else {
-        return; // top of document
+
+    const total_lines = buf.lineCount();
+    for (ed.allCursorsMut()) |*c| {
+        if (!shift and !c.isEmpty()) {
+            const pos = if (up) c.start() else c.end();
+            c.cursor = pos;
+            c.anchor = pos;
+            c.desired_col = buf.byteToLineCol(pos).col;
+            continue;
+        }
+        const lc = buf.byteToLineCol(c.cursor);
+        const cur = wrapSegOf(a, lc.line, lc.col);
+        const rel = lc.col - cur.start;
+        var target_line = lc.line;
+        var target_col: usize = 0;
+        if (up) {
+            if (cur.seg > 0) {
+                const prev = wrapSegOf(a, lc.line, cur.start -| 1);
+                target_col = prev.start + @min(rel, prev.seg_len);
+            } else if (lc.line > 0) {
+                target_line = lc.line - 1;
+                const last = wrapSegOf(a, target_line, std.math.maxInt(usize));
+                target_col = last.start + @min(rel, last.seg_len);
+            } else continue;
+        } else {
+            if (cur.seg + 1 < cur.nsegs) {
+                const next = wrapSegOf(a, lc.line, cur.start + cur.seg_len + 1);
+                target_col = next.start + @min(rel, next.seg_len);
+            } else if (lc.line + 1 < total_lines) {
+                target_line = lc.line + 1;
+                const first = wrapSegOf(a, target_line, 0);
+                target_col = first.start + @min(rel, first.seg_len);
+            } else continue;
+        }
+        const new_cur = buf.lineColToByte(target_line, target_col);
+        c.cursor = new_cur;
+        if (!shift) c.anchor = new_cur;
+        c.desired_col = @max(c.desired_col, lc.col);
     }
-    const new_cur = a.workspace.buffer.lineColToByte(target_line, target_col);
-    ed.setPrimaryAt(new_cur, if (!shift) new_cur else p.anchor, p.desired_col);
+    ed.normalizeCursors();
+}
+
+pub fn moveUpVisual(a: *App, shift: bool) void {
+    moveVisualSteps(a, 1, true, shift);
 }
 
 pub fn moveDownVisual(a: *App, shift: bool) void {
-    const ed = a.workspace.editor;
-    const p = ed.primary();
-    if (!shift and !p.isEmpty()) {
-        const e = p.end();
-        ed.setPrimaryAt(e, e, p.desired_col);
-        return;
-    }
-    const lc = a.workspace.buffer.byteToLineCol(p.cursor);
-    const cur = wrapSegOf(a, lc.line, lc.col);
-    const rel = lc.col - cur.start;
-    var target_line = lc.line;
-    var target_col: usize = 0;
-    if (cur.seg + 1 < cur.nsegs) {
-        const next = wrapSegOf(a, lc.line, cur.start + cur.seg_len + 1); // a column inside the next segment
-        target_col = next.start + @min(rel, next.seg_len);
-    } else if (lc.line + 1 < a.workspace.buffer.lineCount()) {
-        target_line = lc.line + 1;
-        const first = wrapSegOf(a, target_line, 0);
-        target_col = first.start + @min(rel, first.seg_len);
-    } else {
-        return; // bottom of document
-    }
-    const new_cur = a.workspace.buffer.lineColToByte(target_line, target_col);
-    ed.setPrimaryAt(new_cur, if (!shift) new_cur else p.anchor, p.desired_col);
+    moveVisualSteps(a, 1, false, shift);
 }
 
 pub fn ensureCursorVisible(a: *App) void {

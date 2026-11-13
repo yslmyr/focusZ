@@ -309,90 +309,55 @@ pub fn deleteForwardMulti(self: *Editor) !void {
     return self.deleteAtAllCursors(.right);
 }
 
-/// Move every cursor vertically by delta lines (per-cursor desired col).
+/// Move every cursor vertically by one line.
 pub fn moveAllVertical(self: *Editor, up: bool) void {
-    const src = self.allCursors();
-    const out = self.allocator.dupe(CursorPos, src) catch return;
-    defer self.allocator.free(out);
-    for (out) |*cp| {
-        const lc = self.buffer.byteToLineCol(cp.cursor);
-        var target_line = lc.line;
-        if (up) {
-            if (lc.line == 0) {
-                cp.cursor = self.buffer.lineColToByte(0, 0);
-                cp.anchor = cp.cursor;
-                cp.desired_col = 0;
-                continue;
-            }
-            target_line -= 1;
+    self.moveVerticalSteps(1, up, false);
+}
+
+fn isWordCharClass(buf: *const Buffer, pos: usize) bool {
+    const cp = buf.codepointAt(pos) orelse return false;
+    return (ed.charClass(cp) & ed.CharClass.word) != 0;
+}
+
+fn isWholeWordMatch(buf: *const Buffer, start: usize, end: usize) bool {
+    if (start > 0) {
+        const p = buf.prevChar(start);
+        if (isWordCharClass(buf, p)) return false;
+    }
+    if (end < buf.len and isWordCharClass(buf, end)) return false;
+    return true;
+}
+
+fn overlapsOtherCursor(all: []const CursorPos, start: usize, end: usize, skip_idx: ?usize) bool {
+    for (all, 0..) |cp, i| {
+        if (skip_idx) |si| if (si == i) continue;
+        const cs = cp.start();
+        const ce = cp.end();
+        if (cs == ce) {
+            if (cs >= start and cs < end) return true;
         } else {
-            if (lc.line + 1 >= self.buffer.lineCount()) continue;
-            target_line += 1;
+            if (!(end <= cs or start >= ce)) return true;
         }
-        cp.cursor = self.buffer.lineColToByte(target_line, cp.desired_col);
-        cp.anchor = cp.cursor;
     }
-    self.setCursors(out, self.primary_index, self.focus_index) catch {};
+    return false;
 }
 
-/// Ctrl-D: select word, or add the next occurrence as another cursor.
-pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
-    if (!self.hasSelection()) {
-        // select word under the primary cursor
-        if (ed.selectWordAt(buf, self.primary().cursor)) |r| {
-            self.setSingleSelection(r.start, r.end);
-        }
-        return;
-    }
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const sel = self.selection();
-    const text = self.copyRangeBig(buf, sel.start, sel.end, &tmp, &heap);
-    if (text.len == 0) return;
-    // continue from the FARTHEST selection end among all cursors
-    var from_pos = sel.end;
-    for (self.allCursors()) |cp| {
-        if (cp.anchor != cp.cursor) {
-            const e = cp.end();
-            if (e > from_pos) from_pos = e;
-        }
-    }
-    var at: ?usize = self.nextOccurrence(buf, text, from_pos);
-    if (at == null) at = self.nextOccurrence(buf, text, 0); // wrap
-    if (at) |pos| {
-        // skip occurrences already covered by a cursor's selection
-        var dup = false;
-        for (self.allCursors()) |cp| {
-            if (cp.start() == pos) dup = true;
-        }
-        if (!dup) {
-            self.addCursor(.{
-                .cursor = pos + text.len,
-                .anchor = pos,
-            }, true) catch {};
-        }
-    }
-}
+/// Search [range_start, range_end) for exact byte sequence `text`.
+fn scanRangeNextMatch(self: *const Editor, buf: *const Buffer, text: []const u8, range_start: usize, range_end: usize) ?usize {
+    if (text.len == 0 or range_end <= range_start or range_end - range_start < text.len) return null;
+    if (std.mem.indexOfScalar(u8, text, '\n') == null) {
+        var line_buf: [16384]u8 = undefined;
+        var heap: ?[]u8 = null;
+        var heap_cap: usize = 0;
+        defer if (heap) |h| self.allocator.free(h);
 
-/// Scan for the next occurrence of text at/after from_pos (wraps once).
-pub fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_pos: usize) ?usize {
-    var line_buf: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    var heap_cap: usize = 0;
-    defer if (heap) |h| self.allocator.free(h);
-    const start_line = buf.byteToLineCol(from_pos).line;
-    var pass: usize = 0;
-    while (pass < 2) : (pass += 1) {
-        var line_i = if (pass == 0) start_line else 0;
-        const end_line = if (pass == 0) buf.lineCount() else start_line;
-        while (line_i < end_line) : (line_i += 1) {
-            const content = if (buf.lineLenNoNewline(line_i) + 1 > line_buf.len) blk: {
-                // long line: heap, grown to fit EACH line - reusing the
-                // first allocation for a longer line sliced it past its
-                // capacity and the copy overflowed the heap (adversarial
-                // review r2, P0-8).
-                const need = buf.lineLenNoNewline(line_i) + 1;
+        const start_line = buf.byteToLineCol(range_start).line;
+        const end_line = buf.byteToLineCol(range_end - 1).line;
+        var line_i = start_line;
+        while (line_i <= end_line) : (line_i += 1) {
+            const lstart = buf.lineColToByte(line_i, 0);
+            const need = buf.lineLenNoNewline(line_i) + 1;
+            const content = if (need > line_buf.len) blk: {
                 if (need > heap_cap) {
                     if (heap) |h| self.allocator.free(h);
                     heap = self.allocator.alloc(u8, need) catch break :blk buf.lineSlice(line_i, &line_buf);
@@ -400,55 +365,231 @@ pub fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_
                 }
                 break :blk buf.lineSlice(line_i, heap.?[0..need]);
             } else buf.lineSlice(line_i, &line_buf);
-            const from_col = if (pass == 0 and line_i == start_line)
-                buf.byteToLineCol(from_pos).col
-            else
-                0;
-            if (from_col > content.len) continue;
-            if (std.mem.indexOf(u8, content[from_col..], text)) |idx| {
-                return buf.lineColToByte(line_i, 0) + from_col + idx;
+
+            const lo = if (line_i == start_line) range_start - lstart else 0;
+            const hi = if (line_i == end_line) @min(content.len, range_end - lstart) else content.len;
+            if (lo >= hi or hi - lo < text.len) continue;
+            if (std.mem.indexOf(u8, content[lo..hi], text)) |idx| {
+                return lstart + lo + idx;
             }
+        }
+        return null;
+    }
+
+    // Multi-line search: scan byte-by-byte over [range_start .. range_end - text.len + 1).
+    const limit = range_end - text.len + 1;
+    var p = range_start;
+    while (p < limit) : (p += 1) {
+        if (buf.atByte(p) != text[0]) continue;
+        var k: usize = 1;
+        while (k < text.len and buf.atByte(p + k) == text[k]) : (k += 1) {}
+        if (k == text.len) return p;
+    }
+    return null;
+}
+
+fn findValidOccurrence(
+    self: *const Editor,
+    buf: *const Buffer,
+    text: []const u8,
+    from_pos: usize,
+    whole_word: bool,
+    skip_idx: ?usize,
+) ?usize {
+    const all = self.allCursors();
+    const pass_starts = [2]usize{ @min(from_pos, buf.len), 0 };
+    const pass_ends = [2]usize{ buf.len, @min(from_pos + text.len -| 1, buf.len) };
+    for (0..2) |pass| {
+        var pos = pass_starts[pass];
+        const limit = pass_ends[pass];
+        while (scanRangeNextMatch(self, buf, text, pos, limit)) |m| {
+            if ((!whole_word or isWholeWordMatch(buf, m, m + text.len)) and
+                !overlapsOtherCursor(all, m, m + text.len, skip_idx))
+            {
+                return m;
+            }
+            pos = m + 1;
+            if (pos >= limit) break;
         }
     }
     return null;
 }
 
-/// Alt-Shift-I: add a cursor at the end of every spanned line.
+/// Ctrl-D: select word under empty caret(s), or add the next occurrence (wrapping around).
+pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
+    self.col_sel = null;
+    self.pushCursorHistory();
+    var any_empty = false;
+    for (self.allCursors()) |cp| {
+        if (cp.isEmpty()) {
+            any_empty = true;
+            break;
+        }
+    }
+    if (any_empty) {
+        var any_expanded = false;
+        var all_word = true;
+        for (self.allCursorsMut()) |*c| {
+            if (!c.isEmpty()) continue;
+            if (ed.selectWordAt(buf, c.cursor)) |r| {
+                const cp0 = buf.codepointAt(r.start) orelse 0;
+                const cls = ed.charClass(cp0);
+                if ((cls & ed.CharClass.space) != 0) continue;
+                if ((cls & ed.CharClass.word) == 0) all_word = false;
+                c.anchor = r.start;
+                c.cursor = r.end;
+                c.desired_col = buf.byteToLineCol(r.end).col;
+                any_expanded = true;
+            }
+        }
+        if (any_expanded) {
+            self.word_match_whole = all_word;
+            self.normalizeCursors();
+        } else {
+            self.word_match_whole = false;
+        }
+        return;
+    }
+
+    const fc = self.focusCursor();
+    var tmp: [16384]u8 = undefined;
+    var heap: ?[]u8 = null;
+    defer if (heap) |h| self.allocator.free(h);
+    const text = self.copyRangeBig(buf, fc.start(), fc.end(), &tmp, &heap);
+    if (text.len == 0) return;
+
+    if (self.word_match_whole == null) self.word_match_whole = false;
+    if (self.cursorCount() >= ed.max_cursors) {
+        self.cursor_limit_hit = true;
+        return;
+    }
+    if (findValidOccurrence(self, buf, text, fc.end(), self.word_match_whole.?, null)) |pos| {
+        const end_pos = pos + text.len;
+        const new_cp: CursorPos = if (fc.isReversed())
+            .{ .cursor = pos, .anchor = end_pos, .desired_col = buf.byteToLineCol(pos).col }
+        else
+            .{ .cursor = end_pos, .anchor = pos, .desired_col = buf.byteToLineCol(end_pos).col };
+        self.addCursor(new_cp, true) catch |err| {
+            if (err == error.TooManyCursors) self.cursor_limit_hit = true;
+        };
+    }
+}
+
+/// Scan for the next occurrence of text at/after from_pos (wraps once across same line too).
+pub fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_pos: usize) ?usize {
+    if (text.len == 0) return null;
+    if (scanRangeNextMatch(self, buf, text, @min(from_pos, buf.len), buf.len)) |m| return m;
+    return scanRangeNextMatch(self, buf, text, 0, @min(from_pos + text.len -| 1, buf.len));
+}
+
+fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) void {
+    self.col_sel = null;
+    self.pushCursorHistory();
+    const spans = @import("linops.zig").collectMergedLineSpans(self, buf, self.allocator) catch return;
+    defer self.allocator.free(spans);
+
+    var out: std.ArrayListUnmanaged(CursorPos) = .empty;
+    defer out.deinit(self.allocator);
+    for (spans) |sp| {
+        var ln = sp.l1;
+        while (ln <= sp.l2) : (ln += 1) {
+            if (out.items.len >= ed.max_cursors) {
+                self.cursor_limit_hit = true;
+                break;
+            }
+            const lstart = buf.lineColToByte(ln, 0);
+            var pos = if (to_end) lstart + buf.lineLenNoNewline(ln) else lstart;
+            if (to_end and pos > lstart and pos < buf.len and buf.atByte(pos - 1) == '\r' and buf.atByte(pos) == '\n') {
+                pos -= 1;
+            }
+            out.append(self.allocator, .{
+                .cursor = pos,
+                .anchor = pos,
+                .desired_col = buf.byteToLineCol(pos).col,
+                .seq = 0,
+            }) catch break;
+        }
+        if (out.items.len >= ed.max_cursors) break;
+    }
+    if (out.items.len == 0) return;
+    self.setCursors(out.items, 0, out.items.len - 1) catch {};
+}
+
+/// Alt-Shift-I: replace selection/cursors with one caret at EOL of each spanned line.
 pub fn addCursorsToLineEnds(self: *Editor, buf: *const Buffer) void {
-    const span = self.selectionLineSpan(buf);
-    var ln = span.l1;
-    while (ln <= span.l2) : (ln += 1) {
-        const end = buf.lineColToByte(ln, std.math.maxInt(usize));
-        self.addCursor(.{ .cursor = end, .anchor = end }, true) catch break;
-    }
+    addCursorsToLineBoundary(self, buf, true);
 }
 
-/// Ctrl-Shift-Up/Down: add another cursor one line above/below.
+/// Ctrl-Alt-Up/Down: advance every cursor to the adjacent line preserving sticky desired_col.
 pub fn createCursorRelative(self: *Editor, buf: *const Buffer, up: bool) void {
-    const f = self.focusCursor();
-    const lc = buf.byteToLineCol(f.cursor);
-    var target = lc.line;
-    if (up) {
-        if (lc.line == 0) return;
-        target -= 1;
-    } else {
-        if (lc.line + 1 >= buf.lineCount()) return;
-        target += 1;
+    self.col_sel = null;
+    const lc_total = buf.lineCount();
+    if (lc_total <= 1) return;
+    self.pushCursorHistory();
+
+    const orig_prim_seq = self.primary().seq;
+    const orig_foc_seq = self.focusCursor().seq;
+    const src = self.allCursors();
+    var next_list: std.ArrayListUnmanaged(CursorPos) = .empty;
+    defer next_list.deinit(self.allocator);
+    next_list.ensureTotalCapacity(self.allocator, @min(ed.max_cursors, src.len * 2)) catch return;
+    for (src) |cp| next_list.appendAssumeCapacity(cp);
+
+    var frontier_seq: u64 = orig_foc_seq;
+    var frontier_pos: usize = if (up) std.math.maxInt(usize) else 0;
+    var added_any = false;
+
+    for (src) |cp| {
+        const lc = buf.byteToLineCol(cp.cursor);
+        if (up and lc.line == 0) continue;
+        if (!up and lc.line + 1 >= lc_total) continue;
+        const target = if (up) lc.line - 1 else lc.line + 1;
+        const sticky = @max(cp.desired_col, lc.col);
+        const lstart = buf.lineColToByte(target, 0);
+        var pos = buf.lineColToByte(target, sticky);
+        if (pos > lstart and pos < buf.len and buf.atByte(pos - 1) == '\r' and buf.atByte(pos) == '\n') {
+            pos -= 1;
+        }
+        if (next_list.items.len >= ed.max_cursors) {
+            self.cursor_limit_hit = true;
+            break;
+        }
+        const seq = self.nextSeq();
+        next_list.appendAssumeCapacity(.{
+            .cursor = pos,
+            .anchor = pos,
+            .desired_col = sticky,
+            .seq = seq,
+        });
+        if (!added_any or (up and pos < frontier_pos) or (!up and pos > frontier_pos)) {
+            frontier_pos = pos;
+            frontier_seq = seq;
+            added_any = true;
+        }
     }
-    const pos = buf.lineColToByte(target, f.desired_col);
-    self.addCursor(.{ .cursor = pos, .anchor = pos, .desired_col = f.desired_col }, true) catch return;
+    if (!added_any) return;
+    self.setCursors(next_list.items, self.primary_index, self.focus_index) catch return;
+    const all = self.allCursors();
+    self.primary_index = findIndexBySeq(all, orig_prim_seq);
+    self.focus_index = findIndexBySeq(all, frontier_seq);
 }
 
-/// swap_selections: caret and anchor exchange places.
+/// swap_selections: exchange cursor and anchor across ALL cursors.
 pub fn swapSelections(self: *Editor) void {
-    const p = self.primary();
-    self.setPrimaryAt(p.anchor, p.cursor, p.desired_col);
+    self.col_sel = null;
+    for (self.allCursorsMut()) |*c| {
+        const tmp = c.cursor;
+        c.cursor = c.anchor;
+        c.anchor = tmp;
+        c.desired_col = self.buffer.byteToLineCol(c.cursor).col;
+    }
 }
 
-/// revert_select_word_or_create_another_cursor: drop the most recent
-/// extra cursor (undoes one Ctrl+D).
+/// revert_select_word_or_create_another_cursor: drop the highest-seq extra cursor.
 pub fn removeLastExtraCursor(self: *Editor) void {
+    self.col_sel = null;
     if (!self.isMultiCursor()) return;
+    self.pushCursorHistory();
     const all = self.allCursors();
     var max_i: usize = 0;
     var max_seq: u64 = 0;
@@ -482,42 +623,110 @@ pub fn removeLastExtraCursor(self: *Editor) void {
     }
 }
 
-/// move_selection_to_next_word: move the primary selection to the next
-/// occurrence of the selected word (Ctrl+Y in focus).
+/// move_selection_to_next_word: replace highest-seq cursor with next valid occurrence (Ctrl+Y).
 pub fn moveSelectionToNextWord(self: *Editor, buf: *const Buffer) !void {
-    if (!self.hasSelection()) return;
+    self.col_sel = null;
+    const all = self.allCursors();
+    var hi_i: usize = 0;
+    var hi_seq: u64 = 0;
+    for (all, 0..) |cp, i| {
+        if (cp.seq >= hi_seq) {
+            hi_seq = cp.seq;
+            hi_i = i;
+        }
+    }
+    const hi_cp = all[hi_i];
+    if (hi_cp.isEmpty()) {
+        try selectWordOrAddCursor(self, buf);
+        return;
+    }
+    self.pushCursorHistory();
     var tmp: [16384]u8 = undefined;
     var heap: ?[]u8 = null;
     defer if (heap) |h| self.allocator.free(h);
-    const sel = self.selection();
-    const text = self.copyRangeBig(buf, sel.start, sel.end, &tmp, &heap);
+    const text = self.copyRangeBig(buf, hi_cp.start(), hi_cp.end(), &tmp, &heap);
     if (text.len == 0) return;
-    var at: ?usize = self.nextOccurrence(buf, text, sel.end);
-    if (at == null) at = self.nextOccurrence(buf, text, 0);
-    if (at) |pos| {
-        self.setPrimaryAt(pos + text.len, pos, buf.byteToLineCol(pos + text.len).col);
+
+    if (self.word_match_whole == null) self.word_match_whole = false;
+    if (findValidOccurrence(self, buf, text, hi_cp.end(), self.word_match_whole.?, hi_i)) |pos| {
+        const end_pos = pos + text.len;
+        const mut_cs = self.allCursorsMut();
+        const new_seq = self.nextSeq();
+        const reversed = hi_cp.isReversed();
+        const new_cur = if (reversed) pos else end_pos;
+        const new_anc = if (reversed) end_pos else pos;
+        mut_cs[hi_i] = .{
+            .cursor = new_cur,
+            .anchor = new_anc,
+            .desired_col = buf.byteToLineCol(new_cur).col,
+            .seq = new_seq,
+        };
+        const orig_prim_seq = if (hi_i == self.primary_index) new_seq else self.primary().seq;
+        self.normalizeCursors();
+        self.primary_index = findIndexBySeq(self.allCursors(), orig_prim_seq);
+        self.focus_index = findIndexBySeq(self.allCursors(), new_seq);
     }
 }
 
-/// select_all_occurrences: add a selection over every occurrence of the
-/// primary selection's text (focus Ctrl+Shift+A).
+/// select_all_occurrences: select all occurrences of focus selection (or token at empty caret).
 pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
-    if (!self.hasSelection()) return;
+    self.col_sel = null;
+    self.pushCursorHistory();
+    var fc = self.focusCursor();
+    const orig_prim_start = self.primary().start();
+    var whole = self.word_match_whole orelse false;
+    var pat_start = fc.start();
+    var pat_end = fc.end();
+    if (fc.isEmpty()) {
+        const r = ed.selectWordAt(buf, fc.cursor) orelse return;
+        const cp0 = buf.codepointAt(r.start) orelse 0;
+        const cls = ed.charClass(cp0);
+        if ((cls & ed.CharClass.space) != 0) return;
+        whole = (cls & ed.CharClass.word) != 0;
+        self.word_match_whole = whole;
+        pat_start = r.start;
+        pat_end = r.end;
+    } else if (self.word_match_whole == null) {
+        self.word_match_whole = false;
+    }
+
     var tmp: [16384]u8 = undefined;
     var heap: ?[]u8 = null;
     defer if (heap) |h| self.allocator.free(h);
-    const sel = self.selection();
-    const text = self.copyRangeBig(buf, sel.start, sel.end, &tmp, &heap);
+    const text = self.copyRangeBig(buf, pat_start, pat_end, &tmp, &heap);
     if (text.len == 0) return;
-    self.clearExtraCursors();
+
+    var matches: std.ArrayListUnmanaged(CursorPos) = .empty;
+    defer matches.deinit(self.allocator);
+    var prim_idx: usize = 0;
     var from: usize = 0;
-    while (self.nextOccurrence(buf, text, from)) |pos| {
-        if (pos != sel.start) {
-            self.addCursor(.{ .cursor = pos + text.len, .anchor = pos }, false) catch break;
+    const reversed = fc.isReversed();
+    while (scanRangeNextMatch(self, buf, text, from, buf.len)) |pos| {
+        const end_pos = pos + text.len;
+        if (!whole or isWholeWordMatch(buf, pos, end_pos)) {
+            if (matches.items.len >= ed.max_cursors) {
+                self.cursor_limit_hit = true;
+                break;
+            }
+            if (pos == orig_prim_start or (pos <= orig_prim_start and orig_prim_start < end_pos)) {
+                prim_idx = matches.items.len;
+            }
+            const cur_p = if (reversed) pos else end_pos;
+            const anc_p = if (reversed) end_pos else pos;
+            try matches.append(self.allocator, .{
+                .cursor = cur_p,
+                .anchor = anc_p,
+                .desired_col = buf.byteToLineCol(cur_p).col,
+                .seq = 0,
+            });
+            from = end_pos;
+        } else {
+            from = pos + 1;
         }
-        from = pos + text.len;
         if (from >= buf.len) break;
     }
+    if (matches.items.len == 0) return;
+    try self.setCursors(matches.items, prim_idx, matches.items.len - 1);
 }
 
 /// align_cursors (focus Alt-A): pad each cursor's line so the cursors line up in the same column.
@@ -568,10 +777,5 @@ pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
 
 /// add_cursors_to_line_starts (focus Alt-Shift-Ctrl-I).
 pub fn addCursorsToLineStarts(self: *Editor, buf: *const Buffer) void {
-    const span = self.selectionLineSpan(buf);
-    var ln = span.l1;
-    while (ln <= span.l2) : (ln += 1) {
-        const start = buf.lineColToByte(ln, 0);
-        self.addCursor(.{ .cursor = start, .anchor = start }, true) catch break;
-    }
+    addCursorsToLineBoundary(self, buf, false);
 }

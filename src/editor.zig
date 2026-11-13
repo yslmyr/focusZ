@@ -155,8 +155,11 @@ pub const Editor = struct {
     pub const moveRight = @import("editor/motion.zig").moveRight;
     pub const moveUp = @import("editor/motion.zig").moveUp;
     pub const moveDown = @import("editor/motion.zig").moveDown;
+    pub const moveVerticalSteps = @import("editor/motion.zig").moveVerticalSteps;
     pub const moveHome = @import("editor/motion.zig").moveHome;
     pub const moveEnd = @import("editor/motion.zig").moveEnd;
+    pub const moveByWord = @import("editor/motion.zig").moveByWord;
+    pub const moveToFileEdge = @import("editor/motion.zig").moveToFileEdge;
     pub const selectAll = @import("editor/motion.zig").selectAll;
     pub const swapSelections = @import("editor/multicursor.zig").swapSelections;
     pub const removeLastExtraCursor = @import("editor/multicursor.zig").removeLastExtraCursor;
@@ -291,7 +294,13 @@ pub const Editor = struct {
         }
     }
 
+    pub fn allCursorsMut(self: *Editor) []CursorPos {
+        if (self.cursors_buf.items.len > 0) return self.cursors_buf.items;
+        return self.inline_primary[0..1];
+    }
+
     pub fn clearExtraCursors(self: *Editor) void {
+        if (self.isMultiCursor()) self.pushCursorHistory();
         const p = self.primary();
         self.setSingle(p.cursor, p.anchor, p.desired_col);
         self.col_sel = null;

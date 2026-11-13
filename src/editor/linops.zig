@@ -806,11 +806,27 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
     try self.applyEditAcrossCursors(buf, plans);
 }
 
-/// Ctrl-L : select the spanned lines.
+/// Ctrl-L : expand selection downward by one full line across all cursors.
 pub fn selectLine(self: *Editor, buf: *const Buffer) void {
-    const lc = buf.byteToLineCol(self.primary().cursor);
-    const s = buf.lineColToByte(lc.line, 0);
-    self.setSingleSelection(s, s + buf.lineLenNoNewline(lc.line));
+    self.col_sel = null;
+    self.pushCursorHistory();
+    const total_lines = buf.lineCount();
+    if (total_lines == 0) return;
+    for (self.allCursorsMut()) |*c| {
+        const s = c.start();
+        const e = c.end();
+        const s_lc = buf.byteToLineCol(s);
+        const e_lc = buf.byteToLineCol(e);
+        const lstart = buf.lineColToByte(s_lc.line, 0);
+        const target_end = if (e_lc.line + 1 < total_lines)
+            buf.lineColToByte(e_lc.line + 1, 0)
+        else
+            buf.len;
+        c.anchor = lstart;
+        c.cursor = target_end;
+        c.desired_col = buf.byteToLineCol(target_end).col;
+    }
+    self.normalizeCursors();
 }
 
 fn deleteLineSide(self: *Editor, buf: *const Buffer, to_end: bool) !void {

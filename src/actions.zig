@@ -288,19 +288,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .move_up_fast => a.workspace.editor.moveUp(shift), // fast == page in this port
         .move_up_one_page => {
-            // focus: PageUp moves the cursor up a page while the viewport
-            // glides after it (same relative row). Wrap-aware: pages move in
-            // VISUAL rows and the target row maps back to a logical line
-            // (was logical-line math + desired_col here while the legacy
-            // switch did visual rows — the behavior depended on which path
-            // the key arrived through; architecture review 2026-09-26, A4).
             const rows = viewport.visibleRows(a);
-            const p0 = a.workspace.editor.primary();
-            const lc0 = a.workspace.buffer.byteToLineCol(p0.cursor);
-            const nl_row = viewport.cursorAbsRow(a, lc0) -| rows;
-            const hit = viewport.rowToLineSeg(a, nl_row);
-            const new_pos = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
-            a.workspace.editor.setPrimaryAt(new_pos, if (!shift) new_pos else p0.anchor, p0.desired_col);
+            if (a.layout.line_wrap) {
+                viewport.moveVisualSteps(a, rows, true, shift);
+            } else {
+                a.workspace.editor.moveVerticalSteps(rows, true, shift);
+            }
             viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
             paint.invalidate(a, hwnd);
         },
@@ -312,57 +305,25 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .move_down_fast => a.workspace.editor.moveDown(shift),
         .move_down_one_page => {
-            // Visual-row paging, mirroring .move_up_one_page (A4).
             const rows = viewport.visibleRows(a);
-            const p0 = a.workspace.editor.primary();
-            const lc0 = a.workspace.buffer.byteToLineCol(p0.cursor);
-            const nl_row = @min(viewport.cursorAbsRow(a, lc0) + rows, viewport.totalVisualRows(a) - 1);
-            const hit = viewport.rowToLineSeg(a, nl_row);
-            const new_pos = a.workspace.buffer.lineColToByte(hit.line, lc0.col);
-            a.workspace.editor.setPrimaryAt(new_pos, if (!shift) new_pos else p0.anchor, p0.desired_col);
+            if (a.layout.line_wrap) {
+                viewport.moveVisualSteps(a, rows, false, shift);
+            } else {
+                a.workspace.editor.moveVerticalSteps(rows, false, shift);
+            }
             viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
             paint.invalidate(a, hwnd);
         },
         .move_left => a.workspace.editor.moveLeft(shift),
-        .move_left_by_character_type, .move_left_by_character_type_fast, .move_left_through_word_throttled, .move_left_through_word => {
-            // word-left: to the start of the previous word
-            const p0 = a.workspace.editor.primary();
-            var pos = p0.cursor;
-            const prev = a.workspace.buffer.prevChar(pos);
-            if (prev == pos) return;
-            pos = prev;
-            // skip whitespace back, then non-word back
-            while (pos > 0) {
-                const p2 = a.workspace.buffer.prevChar(pos);
-                if (!search.isWordChar(a.workspace.buffer.atByte(p2))) break;
-                pos = p2;
-            }
-            while (pos > 0) {
-                const p2 = a.workspace.buffer.prevChar(pos);
-                if (search.isWordChar(a.workspace.buffer.atByte(p2))) break;
-                pos = p2;
-            }
-            a.workspace.editor.setPrimaryAt(pos, if (!shift) pos else p0.anchor, p0.desired_col);
-        },
+        .move_left_by_character_type, .move_left_by_character_type_fast => a.workspace.editor.moveByWord(a.workspace.buffer, false, false, shift),
+        .move_left_through_word_throttled, .move_left_through_word => a.workspace.editor.moveByWord(a.workspace.buffer, false, true, shift),
         .move_right => a.workspace.editor.moveRight(shift),
-        .move_right_by_character_type, .move_right_by_character_type_fast, .move_right_through_word_throttled, .move_right_through_word => {
-            const p0 = a.workspace.editor.primary();
-            var pos = p0.cursor;
-            while (pos < a.workspace.buffer.len and !search.isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
-            while (pos < a.workspace.buffer.len and search.isWordChar(a.workspace.buffer.atByte(pos))) pos = a.workspace.buffer.nextChar(pos);
-            a.workspace.editor.setPrimaryAt(pos, if (!shift) pos else p0.anchor, p0.desired_col);
-        },
+        .move_right_by_character_type, .move_right_by_character_type_fast => a.workspace.editor.moveByWord(a.workspace.buffer, true, false, shift),
+        .move_right_through_word_throttled, .move_right_through_word => a.workspace.editor.moveByWord(a.workspace.buffer, true, true, shift),
         .jump_to_line_start => a.workspace.editor.moveHome(shift),
         .jump_to_line_end => a.workspace.editor.moveEnd(shift),
-        .jump_to_file_start => {
-            const p0 = a.workspace.editor.primary();
-            a.workspace.editor.setPrimaryAt(0, if (!shift) 0 else p0.anchor, 0);
-        },
-        .jump_to_file_end => {
-            const p0 = a.workspace.editor.primary();
-            const len = a.workspace.buffer.len;
-            a.workspace.editor.setPrimaryAt(len, if (!shift) len else p0.anchor, a.workspace.buffer.byteToLineCol(len).col);
-        },
+        .jump_to_file_start => a.workspace.editor.moveToFileEdge(false, shift),
+        .jump_to_file_end => a.workspace.editor.moveToFileEdge(true, shift),
         .jump_to_matching_bracket => {
             @import("history.zig").pushCurrentBeforeJump(a);
             a.workspace.editor.jumpToMatchingBracket(a.workspace.buffer);

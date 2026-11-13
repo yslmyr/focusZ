@@ -1971,3 +1971,179 @@ test "duplicateLinesBelow, moveLines, deleteLine, newLineBelow/Above handle dedu
         try std.testing.expectEqual(@as(usize, 15), ed.allCursors()[1].cursor);
     }
 }
+
+test "createCursorRelative repeats 5x downward and retains desired_col across blank line" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "abcdef\n\nab\nabcdef\nabcdef");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+
+    ed.setSingle(4, 4, 4); // line 0, col 4 ("abcd|ef")
+    ed.createCursorRelative(&buffer, false);
+    ed.createCursorRelative(&buffer, false);
+    ed.createCursorRelative(&buffer, false);
+    ed.createCursorRelative(&buffer, false);
+
+    try std.testing.expectEqual(@as(usize, 5), ed.cursorCount());
+    const cs = ed.allCursors();
+    try std.testing.expectEqual(@as(usize, 4), cs[0].cursor); // line 0 col 4
+    try std.testing.expectEqual(@as(usize, 7), cs[1].cursor); // line 1 empty (col 0), desired_col 4
+    try std.testing.expectEqual(@as(usize, 4), cs[1].desired_col);
+    try std.testing.expectEqual(@as(usize, 10), cs[2].cursor); // line 2 "ab|" (col 2), desired_col 4
+    try std.testing.expectEqual(@as(usize, 4), cs[2].desired_col);
+    try std.testing.expectEqual(@as(usize, 15), cs[3].cursor); // line 3 col 4 ("abcd|ef")
+    try std.testing.expectEqual(@as(usize, 22), cs[4].cursor); // line 4 col 4 ("abcd|ef")
+    try std.testing.expectEqual(@as(usize, 0), ed.primary_index);
+    try std.testing.expectEqual(@as(usize, 4), ed.focus_index);
+
+    // Ctrl+U steps back cursor spawn cleanly
+    try ed.cursorUndo(&buffer);
+    try std.testing.expectEqual(@as(usize, 4), ed.cursorCount());
+}
+
+test "selectLine extends downward incrementally across repeat presses" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "a\nb\nc\n");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+
+    ed.setSinglePos(0);
+    ed.selectLine(&buffer);
+    try std.testing.expectEqual(@as(usize, 0), ed.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 2), ed.primary().cursor);
+
+    ed.selectLine(&buffer);
+    try std.testing.expectEqual(@as(usize, 0), ed.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 4), ed.primary().cursor);
+}
+
+test "Ctrl+D supports CJK whole-word match, wrap-around, skip last, and adjacent non-merge" {
+    const alloc = std.testing.allocator;
+    // CJK whole-word: "中文" selected from caret skips "中文x", finds second "中文", wraps back cleanly
+    {
+        var buffer = try Buffer.init(alloc, "中文x 中文 y 中文");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        // Put caret inside the last "中文" ("中文" at end, bytes 14..20)
+        const last_pos = std.mem.lastIndexOf(u8, "中文x 中文 y 中文", "中文").?;
+        const mid_pos = std.mem.indexOf(u8, "中文x 中文 y 中文", " y ").? - 6;
+        ed.setSinglePos(last_pos);
+        try ed.selectWordOrAddCursor(&buffer); // expands to last "中文" with word_match_whole = true
+        try std.testing.expectEqual(@as(?bool, true), ed.word_match_whole);
+        try ed.selectWordOrAddCursor(&buffer); // wraps around: skips "中文x", matches middle "中文"!
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try std.testing.expectEqual(mid_pos, ed.allCursors()[0].start());
+        try std.testing.expectEqual(last_pos, ed.allCursors()[1].start());
+
+        // Add another -> no other whole "中文", stays 2 cursors
+        try ed.selectWordOrAddCursor(&buffer);
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+    }
+    // Adjacent matches on "abab" remain 2 cursors without merging, and moveSelectionToNextWord skips highest-seq
+    {
+        var buffer = try Buffer.init(alloc, "ab ab ab");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        ed.setSingleSelection(0, 2); // first "ab" (manual selection -> substring match)
+        try ed.selectWordOrAddCursor(&buffer); // adds [3, 5)
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try ed.moveSelectionToNextWord(&buffer); // moves [3, 5) -> [6, 8)
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try std.testing.expectEqual(@as(usize, 0), ed.allCursors()[0].start());
+        try std.testing.expectEqual(@as(usize, 6), ed.allCursors()[1].start());
+
+        var b2 = try Buffer.init(alloc, "abab");
+        defer b2.deinit();
+        var ed2 = Editor.init(alloc, &b2);
+        defer ed2.deinit();
+        ed2.setSingleSelection(0, 2);
+        try ed2.selectWordOrAddCursor(&b2);
+        try std.testing.expectEqual(@as(usize, 2), ed2.cursorCount());
+        try std.testing.expectEqual(@as(usize, 0), ed2.allCursors()[0].start());
+        try std.testing.expectEqual(@as(usize, 2), ed2.allCursors()[0].end());
+        try std.testing.expectEqual(@as(usize, 2), ed2.allCursors()[1].start());
+        try std.testing.expectEqual(@as(usize, 4), ed2.allCursors()[1].end());
+    }
+    // selectAllOccurrences works with CJK whole-word from empty caret
+    {
+        var buffer = try Buffer.init(alloc, "中文 中文x 中文");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        ed.setSinglePos(0);
+        try ed.selectAllOccurrences(&buffer);
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+    }
+}
+
+test "addCursorsToLineEnds replaces multi-line selection without stray original primary" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "aaa\nbbb\nccc\n");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+
+    ed.setSingleSelection(0, buffer.len); // 3 whole lines ending at col 0 of trailing empty line
+    ed.addCursorsToLineEnds(&buffer);
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 3), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 7), ed.allCursors()[1].cursor);
+    try std.testing.expectEqual(@as(usize, 11), ed.allCursors()[2].cursor);
+}
+
+test "all navigation commands transform all cursors and preserve primary on Esc" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "  one two\n  中文 three");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 6, .anchor = 6, .seq = 1 }, // "  one |two"
+        .{ .cursor = 20, .anchor = 20, .seq = 2 }, // "  中文 th|ree"
+    };
+    try ed.setCursors(&cs, 1, 1); // primary is index 1
+
+    // Multi-cursor smart Home toggles both cursors to first non-ws, then col 0
+    ed.moveHome(false);
+    try std.testing.expectEqual(@as(usize, 2), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 12), ed.allCursors()[1].cursor);
+    ed.moveHome(false);
+    try std.testing.expectEqual(@as(usize, 0), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 10), ed.allCursors()[1].cursor);
+
+    // Multi-cursor End with Shift selects full lines on both cursors
+    ed.moveEnd(true);
+    try std.testing.expectEqual(@as(usize, 0), ed.allCursors()[0].anchor);
+    try std.testing.expectEqual(@as(usize, 9), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 10), ed.allCursors()[1].anchor);
+    try std.testing.expectEqual(@as(usize, buffer.len), ed.allCursors()[1].cursor);
+
+    // swapSelections flips cursor and anchor on ALL cursors
+    ed.swapSelections();
+    try std.testing.expectEqual(@as(usize, 9), ed.allCursors()[0].anchor);
+    try std.testing.expectEqual(@as(usize, 0), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(buffer.len, ed.allCursors()[1].anchor);
+    try std.testing.expectEqual(@as(usize, 10), ed.allCursors()[1].cursor);
+
+    // moveByWord forward selects next word across both cursors (incl CJK)
+    ed.moveByWord(&buffer, true, false, true);
+    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 18), ed.allCursors()[1].cursor); // end of "  中文"
+
+    // Esc collapses cleanly to original primary_index (index 1!)
+    ed.clearExtraCursors();
+    try std.testing.expectEqual(@as(usize, 1), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 18), ed.primary().cursor);
+
+    // moveToFileEdge with vs without Shift
+    try ed.setCursors(&cs, 0, 1);
+    ed.moveToFileEdge(false, true); // both extend to 0 -> merges cleanly into [0, 20]
+    try std.testing.expectEqual(@as(usize, 1), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 20), ed.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 0), ed.primary().cursor);
+}
