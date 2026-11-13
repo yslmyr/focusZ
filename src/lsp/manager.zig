@@ -529,15 +529,16 @@ fn isWordChar(c: u8) bool {
 /// (caller frees); empty when the caret is not in/after a word.
 fn currentWordPrefix(a: *App) []const u8 {
     const buf = a.workspace.buffer;
-    var start = a.workspace.editor.cursor;
+    const cur = a.workspace.editor.focusCursor().cursor;
+    var start = cur;
     while (start > 0) {
         const prev = buf.at(start - 1);
         if (!isWordChar(prev)) break;
         start -= 1;
     }
-    if (start >= a.workspace.editor.cursor) return &.{};
+    if (start >= cur) return &.{};
     var out: [128]u8 = undefined;
-    const n = @min(a.workspace.editor.cursor - start, out.len);
+    const n = @min(cur - start, out.len);
     _ = buf.copyRange(start, start + n, &out);
     return a.allocator.dupe(u8, out[0..n]) catch &.{};
 }
@@ -556,7 +557,7 @@ fn fireCompletion(a: *App) void {
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
-    const lc = buf.byteToLineCol(a.workspace.editor.cursor);
+    const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
     defer if (lb_heap) |h| a.allocator.free(h);
@@ -592,7 +593,7 @@ pub fn requestCompletion(a: *App) void {
     a.compl_retries = 2; // fresh USER trigger: up to two empty-answer retries
 }
 
-/// Accept the selected label: replace the word prefix at the caret.
+/// Accept the selected label: replace the word prefix across every cursor.
 pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
     if (!a.compl_open or a.compl_sel >= a.compl_count) return;
     var ab: [2048]u8 = undefined;
@@ -602,16 +603,36 @@ pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
     }
     const label = a.compl_labels[a.compl_sel];
     const buf = a.workspace.buffer;
-    var start = a.workspace.editor.cursor;
-    while (start > 0) {
-        const prev = buf.at(start - 1);
-        if (!isWordChar(prev)) break;
-        start -= 1;
+    const ed = a.workspace.editor;
+    const all = ed.allCursors();
+    const n = all.len;
+    const CursorEditPlan = @import("../editor.zig").CursorEditPlan;
+    var plans_stack: [64]CursorEditPlan = undefined;
+    var plans_heap: ?[]CursorEditPlan = null;
+    defer if (plans_heap) |h| ed.allocator.free(h);
+    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = ed.allocator.alloc(CursorEditPlan, n) catch {
+            closeCompletion(a, hwnd);
+            return;
+        };
+        break :blk plans_heap.?;
+    };
+    for (all, 0..) |cp, i| {
+        var start = cp.start();
+        while (start > 0) {
+            const prev = buf.at(start - 1);
+            if (!isWordChar(prev)) break;
+            start -= 1;
+        }
+        plans[i] = .{
+            .del_start = start,
+            .del_end = cp.end(),
+            .insert = label,
+            .new_cursor = start + label.len,
+            .new_anchor = start + label.len,
+        };
     }
-    if (start < a.workspace.editor.cursor) {
-        a.workspace.editor.deleteRangeRecorded(start, a.workspace.editor.cursor) catch {};
-    }
-    a.workspace.editor.insertText(label) catch {};
+    ed.applyEditAcrossCursors(buf, plans) catch {};
     closeCompletion(a, hwnd);
     editor_manager.afterEdit(a, hwnd);
 }
@@ -649,7 +670,7 @@ pub fn requestDefinition(a: *App) void {
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
-    const lc = buf.byteToLineCol(a.workspace.editor.cursor);
+    const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
     defer if (lb_heap) |h| a.allocator.free(h);
@@ -676,9 +697,7 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
     // ASCII lines but lands mid-multibyte-character on CJK/emoji lines.
     // utf16UnitsToByte clamps past-EOL columns itself.
     const col_byte = protocol.utf16UnitsToByte(content[0..@min(line_len, content.len)], col16);
-    a.workspace.editor.clearExtraCursors();
-    a.workspace.editor.cursor = line_start + col_byte;
-    a.workspace.editor.anchor = a.workspace.editor.cursor;
+    a.workspace.editor.setSinglePos(line_start + col_byte);
     @import("../viewport.zig").jumpToLineNoAnchor(a, target_line);
     if (a.window.hwnd) |h| {
         editor_manager.updateTitle(a, h);
