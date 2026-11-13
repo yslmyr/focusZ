@@ -178,12 +178,22 @@ fn bufferText(a: *App, buf: *Buffer) ?[]u8 {
     return text;
 }
 
+/// Root-key buffer (UI thread only — rootFor's result must outlive the
+/// call because Server.matches compares against it lazily).
+var root_key_buf: [2048]u8 = undefined;
+
 /// Root for a file under `def`: the explicit project root when set, else
 /// the file's directory (per-language root markers are v2 — the explicit
-/// root + file-dir cover the E2E'd cases).
+/// root + file-dir cover the E2E'd cases). The key is ABSOLUTE (review
+/// P1-5): dirname of a relative slot path ("gui-test") used to key a
+/// different server than the absolute project root that appears after the
+/// session restore re-runs loadConfig — two live servers for one file,
+/// diagnostics racing between them (seen live: two node children of one
+/// editor process).
 fn rootFor(a: *App, path: []const u8) ?[]const u8 {
     if (a.layout.project_root) |pr| return pr;
-    return std.fs.path.dirname(path);
+    const dir = std.fs.path.dirname(path) orelse return null;
+    return client_mod.absPathInto(dir, &root_key_buf) orelse dir;
 }
 
 /// Find a running server for (def, root), else lazily start one. Null =
