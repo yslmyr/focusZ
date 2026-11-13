@@ -117,6 +117,11 @@ const VK_OEM_COMMA: u32 = 0xBC;
 /// REAL focus-loss path (main.zig "losing the focus leaves the viewport...").
 pub fn onKillFocus(a: *App) void {
     a.window.ime_composing = false;
+    a.window.mouse_dragging = false;
+    a.window.drag_mode = .none;
+    a.viewport.sb_dragging = false;
+    a.viewport.splitter_dragging = false;
+    _ = platform.releaseCapture();
 }
 
 /// Viewport/focus diagnostics (FOCUSZ_TRACE, a no-op unless the variable is

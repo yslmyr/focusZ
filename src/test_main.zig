@@ -2496,6 +2496,29 @@ test "Task 8: Alt+Click add/toggle, Alt+Drag, Alt+DoubleClick, Shift+Click, Midd
     try std.testing.expectEqual(@as(usize, 3), editor.allCursors()[0].cursor);
     try std.testing.expectEqual(@as(usize, 12), editor.allCursors()[3].anchor);
     try std.testing.expectEqual(@as(usize, 14), editor.allCursors()[3].cursor);
+
+    // 8. Window focus loss mid-drag clears drag_mode/mouse_dragging cleanly
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .mouse_button, .button = .mouse_middle, .pressed = true, .x = mb0.x, .y = mb0.y });
+    drainInputFrame(a);
+    try std.testing.expect(a.window.mouse_dragging);
+    try std.testing.expectEqual(app_mod.DragMode.column_box, a.window.drag_mode);
+    onKillFocus(a);
+    try std.testing.expect(!a.window.mouse_dragging);
+    try std.testing.expectEqual(app_mod.DragMode.none, a.window.drag_mode);
+}
+
+test "deleteLine on final non-newline-terminated line strips CRLF cleanly" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "abc\r\ndef");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    ed.setSinglePos(6); // line 1 ("def")
+    try ed.deleteLine(&buf);
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("abc", buf.copyRange(0, buf.len, &out));
 }
 
 test "Task 8: status bar formats 1 cursor, selection count, and N cursors" {

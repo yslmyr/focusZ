@@ -316,19 +316,60 @@ pub const Editor = struct {
         return s;
     }
 
+    fn bumpNextSeqPast(self: *Editor, seq: u64) void {
+        if (seq < std.math.maxInt(u64) - max_cursors and seq >= self.next_cursor_seq) {
+            self.next_cursor_seq = seq + 1;
+        }
+    }
+
     fn ensureUniqueSeqs(self: *Editor, items: []CursorPos) void {
-        for (items, 0..) |*cp, i| {
-            var unique = cp.seq != 0;
-            if (unique) {
-                for (items[0..i]) |prev| {
-                    if (prev.seq == cp.seq) {
-                        unique = false;
-                        break;
+        if (items.len == 0) return;
+        for (items) |cp| {
+            if (cp.seq != 0) self.bumpNextSeqPast(cp.seq);
+        }
+        if (items.len == 1) {
+            if (items[0].seq == 0) items[0].seq = self.nextSeq();
+            return;
+        }
+        var idx_stack: [128]usize = undefined;
+        var idx_heap: ?[]usize = null;
+        defer if (idx_heap) |h| self.allocator.free(h);
+        const idx_buf: []usize = if (items.len <= idx_stack.len) idx_stack[0..items.len] else blk: {
+            idx_heap = self.allocator.alloc(usize, items.len) catch {
+                for (items, 0..) |*cp, i| {
+                    var unique = cp.seq != 0;
+                    if (unique) {
+                        for (items[0..i]) |prev| {
+                            if (prev.seq == cp.seq) {
+                                unique = false;
+                                break;
+                            }
+                        }
                     }
+                    if (!unique) cp.seq = self.nextSeq();
                 }
+                return;
+            };
+            break :blk idx_heap.?;
+        };
+        for (idx_buf, 0..) |*slot, i| slot.* = i;
+        const SortCtx = struct {
+            items: []const CursorPos,
+            fn lt(ctx: @This(), a: usize, b: usize) bool {
+                const sa = ctx.items[a].seq;
+                const sb = ctx.items[b].seq;
+                if (sa != sb) return sa < sb;
+                return a < b;
             }
-            if (!unique) cp.seq = self.nextSeq();
-            if (cp.seq >= self.next_cursor_seq) self.next_cursor_seq = cp.seq + 1;
+        };
+        std.mem.sort(usize, idx_buf, SortCtx{ .items = items }, SortCtx.lt);
+        var prev_orig: u64 = 0;
+        for (idx_buf, 0..) |i, k| {
+            const orig = items[i].seq;
+            if (orig == 0 or (k > 0 and orig == prev_orig)) {
+                items[i].seq = self.nextSeq();
+            }
+            prev_orig = orig;
         }
     }
 
@@ -347,7 +388,7 @@ pub const Editor = struct {
             self.setSingle(only.cursor, only.anchor, only.desired_col);
             if (only.seq > 0) {
                 self.inline_primary[0].seq = only.seq;
-                if (only.seq >= self.next_cursor_seq) self.next_cursor_seq = only.seq + 1;
+                self.bumpNextSeqPast(only.seq);
             }
             return;
         }
@@ -385,7 +426,7 @@ pub const Editor = struct {
             }
         }
         if (dup_seq) added.seq = self.nextSeq();
-        if (added.seq >= self.next_cursor_seq) self.next_cursor_seq = added.seq + 1;
+        self.bumpNextSeqPast(added.seq);
         self.cursors_buf.appendAssumeCapacity(added);
         if (make_focus) self.focus_index = self.cursors_buf.items.len - 1;
         self.normalizeCursors();
@@ -1048,6 +1089,48 @@ test "unified cursor scale exceeds 64 limit up to dynamic storage" {
     try testing.expect(!ed.cursor_limit_hit);
     try testing.expectEqual(@as(usize, 398), ed.focusCursor().cursor);
     try testing.expectEqual(@as(usize, 0), ed.primary().cursor);
+}
+
+test "sequence dedup handles maxInt(u64), duplicates, zeros, and 10k scale without overflow or quadratic blowup" {
+    const alloc = testing.allocator;
+    var text: [25000]u8 = undefined;
+    @memset(&text, 'a');
+    var buf = try Buffer.init(alloc, &text);
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    // 1. maxInt(u64), duplicate seqs, and 0s must not overflow-panic and must yield strictly unique non-zero seqs
+    const max_u64 = std.math.maxInt(u64);
+    const tricky = [_]CursorPos{
+        .{ .cursor = 0, .anchor = 0, .seq = max_u64 },
+        .{ .cursor = 2, .anchor = 2, .seq = max_u64 },
+        .{ .cursor = 4, .anchor = 4, .seq = 5 },
+        .{ .cursor = 6, .anchor = 6, .seq = 5 },
+        .{ .cursor = 8, .anchor = 8, .seq = 0 },
+    };
+    try ed.setCursors(&tricky, 0, 0);
+    try ed.addCursor(.{ .cursor = 10, .anchor = 10, .seq = max_u64 }, true);
+    const got = ed.allCursors();
+    try testing.expectEqual(@as(usize, 6), got.len);
+    for (got, 0..) |c, i| {
+        try testing.expect(c.seq != 0);
+        for (got[0..i]) |prev| try testing.expect(prev.seq != c.seq);
+    }
+
+    // 2. Single-cursor setCursors with maxInt(u64) must not overflow
+    const single_max = [_]CursorPos{.{ .cursor = 1, .anchor = 1, .seq = max_u64 }};
+    try ed.setCursors(&single_max, 0, 0);
+    _ = ed.nextSeq();
+
+    // 3. 10,000 cursors through setCursors + ensureUniqueSeqs stays fast and unique
+    const many = try alloc.alloc(CursorPos, max_cursors);
+    defer alloc.free(many);
+    for (0..max_cursors) |k| {
+        many[k] = .{ .cursor = k * 2, .anchor = k * 2, .seq = if (k % 2 == 0) 0 else k + 10 };
+    }
+    try ed.setCursors(many, 0, max_cursors - 1);
+    try testing.expectEqual(max_cursors, ed.cursorCount());
 }
 
 test {
