@@ -79,148 +79,731 @@ pub fn insertAt(self: *Editor, pos: usize, text: []const u8) !void {
     self.dirty = true;
 }
 
-/// Proper duplicate: insert a copy of the line block right after it.
-pub fn duplicateLinesBelow(self: *Editor, buf: *const Buffer) !void {
-    const span = self.selectionLineSpan(buf);
-    const r = lineBlockRange(buf, span.l1, span.l2);
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, r.start, r.end, &tmp, &heap);
-    if (text.len == 0) return;
-    self.beginUndoGroup();
-    defer self.endUndoGroup();
-    try self.insertAt(r.end, text);
-    self.setSingleSelection(r.end, r.end + text.len); // select the duplicate
+pub const LineSpan = struct {
+    l1: usize,
+    l2: usize,
+};
+
+fn cursorLineSpan(buf: *const Buffer, cp: ed.CursorPos) LineSpan {
+    const s = cp.start();
+    const e = cp.end();
+    const l1 = buf.byteToLineCol(s).line;
+    var l2 = buf.byteToLineCol(e).line;
+    if (e > s and l2 > l1 and e == buf.lineColToByte(l2, 0)) {
+        l2 -= 1;
+    }
+    return .{ .l1 = l1, .l2 = l2 };
 }
 
-/// Alt-Up / Alt-Down: move the spanned lines up/down one line.
-pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
-    const span = self.selectionLineSpan(buf);
-    const r = lineBlockRange(buf, span.l1, span.l2);
+pub fn collectMergedLineSpans(ed_ptr: *const Editor, buf: *const Buffer, alloc: std.mem.Allocator) ![]LineSpan {
+    const all = ed_ptr.allCursors();
+    var spans: std.ArrayListUnmanaged(LineSpan) = .empty;
+    errdefer spans.deinit(alloc);
+    try spans.ensureTotalCapacity(alloc, all.len);
+    for (all) |cp| {
+        const sp = cursorLineSpan(buf, cp);
+        if (spans.items.len > 0 and sp.l1 <= spans.items[spans.items.len - 1].l2 + 1) {
+            if (sp.l2 > spans.items[spans.items.len - 1].l2) {
+                spans.items[spans.items.len - 1].l2 = sp.l2;
+            }
+        } else {
+            try spans.append(alloc, sp);
+        }
+    }
+    return spans.toOwnedSlice(alloc);
+}
+
+fn cloneCursors(self: *const Editor, stack: []ed.CursorPos, heap: *?[]ed.CursorPos) ![]ed.CursorPos {
+    const all = self.allCursors();
+    const out: []ed.CursorPos = if (all.len <= stack.len) stack[0..all.len] else blk: {
+        heap.* = try self.allocator.alloc(ed.CursorPos, all.len);
+        break :blk heap.*.?;
+    };
+    @memcpy(out, all);
+    return out;
+}
+
+fn shiftEndpointDel(p: usize, pos: usize, del: usize) usize {
+    if (p >= pos + del) return p - del;
+    if (p > pos) return pos;
+    return p;
+}
+
+/// Proper duplicate: insert a copy of each merged line block right after it.
+pub fn duplicateLinesBelow(self: *Editor, buf: *const Buffer) !void {
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
+    var line_stack: [64]usize = undefined;
+    var line_heap: ?[]usize = null;
+    defer if (line_heap) |h| self.allocator.free(h);
+    const c_lines: []usize = if (cs.len <= 64) line_stack[0..cs.len] else blk: {
+        line_heap = try self.allocator.alloc(usize, cs.len);
+        break :blk line_heap.?;
+    };
+    for (cs, 0..) |c, i| {
+        c_lines[i] = buf.byteToLineCol(c.start()).line;
+    }
+
     self.beginUndoGroup();
     defer self.endUndoGroup();
-    if (up) {
-        if (span.l1 == 0) return;
-        const prev_start = buf.lineColToByte(span.l1 - 1, 0);
+
+    var si = spans.len;
+    while (si > 0) {
+        si -= 1;
+        const sp = spans[si];
+        const block_start = buf.lineColToByte(sp.l1, 0);
+        const has_trailing_nl = (sp.l2 + 1 < buf.lineCount());
+        const block_end = if (has_trailing_nl) buf.lineColToByte(sp.l2 + 1, 0) else buf.len;
+        const need_leading_nl: usize = if (has_trailing_nl) 0 else 1;
+
         var tmp: [16384]u8 = undefined;
         var heap: ?[]u8 = null;
         defer if (heap) |h| self.allocator.free(h);
-        const text = self.copyRangeBig(buf, r.start, r.end, &tmp, &heap);
-        try self.deleteRangeRecorded(r.start, r.end);
-        try self.insertAt(prev_start, text);
-        self.setSingleSelection(prev_start, prev_start + text.len);
-    } else {
-        if (span.l2 + 1 >= buf.lineCount()) return;
-        const next_r = lineBlockRange(buf, span.l2 + 1, span.l2 + 1);
-        var tmp: [16384]u8 = undefined;
-        var tmp2: [16384]u8 = undefined;
-        var heap1: ?[]u8 = null;
-        var heap2: ?[]u8 = null;
-        defer if (heap1) |h| self.allocator.free(h);
-        defer if (heap2) |h| self.allocator.free(h);
-        const cur_text = self.copyRangeBig(buf, r.start, r.end, &tmp, &heap1);
-        const next_text = self.copyRangeBig(buf, r.end, next_r.end, &tmp2, &heap2);
-        try self.deleteRangeRecorded(r.start, next_r.end);
-        try self.insertAt(r.start, next_text);
-        try self.insertAt(r.start + next_text.len, cur_text);
-        self.setSingleSelection(r.start + next_text.len, r.start + next_text.len + cur_text.len);
+        const text = self.copyRangeBig(buf, block_start, block_end, &tmp, &heap);
+        if (text.len == 0 and !has_trailing_nl) continue;
+
+        if (need_leading_nl == 1) try self.insertAt(block_end, "\n");
+        if (text.len > 0) try self.insertAt(block_end + need_leading_nl, text);
+        const delta = text.len + need_leading_nl;
+
+        for (cs, 0..) |*c, i| {
+            const cl = c_lines[i];
+            if (cl >= sp.l1 and cl <= sp.l2) {
+                c.cursor += delta;
+                c.anchor += delta;
+            } else if (cl > sp.l2) {
+                c.cursor += delta;
+                c.anchor += delta;
+            }
+        }
     }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
 }
 
-/// Ctrl-J: join the current line with the next (drop newline + indent).
-pub fn joinLines(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.primary().cursor);
-    if (lc.line + 1 >= buf.lineCount()) return;
-    const nl_pos = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-    const next_start = nl_pos + 1;
-    var tmp: [8192]u8 = undefined;
-    const next_line = buf.lineSlice(lc.line + 1, &tmp);
-    var ws: usize = 0;
-    while (ws < next_line.len and (next_line[ws] == ' ' or next_line[ws] == '\t')) ws += 1;
-    const del_end = if (next_start + ws < buf.len) next_start + ws else buf.len;
-    if (del_end > nl_pos) try self.deleteRangeRecorded(nl_pos, del_end);
-    self.setSinglePos(nl_pos);
-}
+/// Alt-Up / Alt-Down: move spanned line blocks up/down one line.
+pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+    if (spans.len == 0) return;
 
-/// Ctrl-] : indent the spanned lines by one unit.
-pub fn indentLines(self: *Editor, buf: *const Buffer) !void {
-    const span = self.selectionLineSpan(buf);
-    self.beginUndoGroup(); // whole-block indent = one undo step
-    defer self.endUndoGroup();
-    var ln = span.l1;
-    while (ln <= span.l2) : (ln += 1) {
-        const pos = buf.lineColToByte(ln, 0);
-        try self.insertAt(pos, indent_unit);
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
+    var line_stack: [64]usize = undefined;
+    var line_heap: ?[]usize = null;
+    defer if (line_heap) |h| self.allocator.free(h);
+    const c_lines: []usize = if (cs.len <= 64) line_stack[0..cs.len] else blk: {
+        line_heap = try self.allocator.alloc(usize, cs.len);
+        break :blk line_heap.?;
+    };
+    for (cs, 0..) |c, i| {
+        c_lines[i] = buf.byteToLineCol(c.start()).line;
     }
-}
 
-/// Ctrl-[ : unindent the spanned lines by up to one unit.
-pub fn unindentLines(self: *Editor, buf: *const Buffer) !void {
-    const span = self.selectionLineSpan(buf);
     self.beginUndoGroup();
     defer self.endUndoGroup();
-    var ln = span.l1;
-    while (ln <= span.l2) : (ln += 1) {
-        var tmp: [8192]u8 = undefined;
-        const content = buf.lineSlice(ln, &tmp);
-        var n: usize = 0;
-        var width: usize = 0;
-        while (n < content.len and width < indent_unit.len) {
-            if (content[n] == ' ') {
-                width += 1;
-                n += 1;
-            } else if (content[n] == '\t') {
-                width = indent_unit.len; // a tab consumes the whole unit
-                n += 1;
-                break;
-            } else break;
+
+    if (up) {
+        for (spans) |sp| {
+            if (sp.l1 == 0) continue;
+            const a_start = buf.lineColToByte(sp.l1 - 1, 0);
+            const b_start = buf.lineColToByte(sp.l1, 0);
+            const has_trailing_nl = (sp.l2 + 1 < buf.lineCount());
+            const b_end = if (has_trailing_nl) buf.lineColToByte(sp.l2 + 1, 0) else buf.len;
+            const a_len_with_nl = b_start - a_start;
+
+            var tmp_b: [16384]u8 = undefined;
+            var heap_b: ?[]u8 = null;
+            defer if (heap_b) |h| self.allocator.free(h);
+            const b_text = self.copyRangeBig(buf, b_start, b_end, &tmp_b, &heap_b);
+
+            if (has_trailing_nl) {
+                const owned_b = try self.allocator.dupe(u8, b_text);
+                defer self.allocator.free(owned_b);
+                try self.deleteRangeRecorded(b_start, b_end);
+                try self.insertAt(a_start, owned_b);
+            } else {
+                var tmp_a: [16384]u8 = undefined;
+                var heap_a: ?[]u8 = null;
+                defer if (heap_a) |h| self.allocator.free(h);
+                const a_no_nl_end = if (b_start > a_start) b_start - 1 else a_start;
+                const a_text = self.copyRangeBig(buf, a_start, a_no_nl_end, &tmp_a, &heap_a);
+                const owned_b = try self.allocator.dupe(u8, b_text);
+                defer self.allocator.free(owned_b);
+                const owned_a = try self.allocator.dupe(u8, a_text);
+                defer self.allocator.free(owned_a);
+                try self.deleteRangeRecorded(a_start, b_end);
+                try self.insertAt(a_start, owned_b);
+                try self.insertAt(a_start + owned_b.len, "\n");
+                try self.insertAt(a_start + owned_b.len + 1, owned_a);
+            }
+
+            for (cs, 0..) |*c, i| {
+                const cl = c_lines[i];
+                if (cl >= sp.l1 and cl <= sp.l2) {
+                    c.cursor -|= a_len_with_nl;
+                    c.anchor -|= a_len_with_nl;
+                }
+            }
         }
-        if (n > 0) {
-            const pos = buf.lineColToByte(ln, 0);
-            try self.deleteRangeRecorded(pos, pos + n);
+    } else {
+        var si = spans.len;
+        while (si > 0) {
+            si -= 1;
+            const sp = spans[si];
+            if (sp.l2 + 1 >= buf.lineCount()) continue;
+            const b_start = buf.lineColToByte(sp.l1, 0);
+            const c_start = buf.lineColToByte(sp.l2 + 1, 0);
+            const has_c_nl = (sp.l2 + 2 < buf.lineCount());
+            const c_end = if (has_c_nl) buf.lineColToByte(sp.l2 + 2, 0) else buf.len;
+            const c_len = c_end - c_start;
+
+            var tmp_c: [16384]u8 = undefined;
+            var heap_c: ?[]u8 = null;
+            defer if (heap_c) |h| self.allocator.free(h);
+            const c_text = self.copyRangeBig(buf, c_start, c_end, &tmp_c, &heap_c);
+            const owned_c = try self.allocator.dupe(u8, c_text);
+            defer self.allocator.free(owned_c);
+
+            const delta: usize = if (has_c_nl) c_len else (c_len + 1);
+            if (has_c_nl) {
+                try self.deleteRangeRecorded(c_start, c_end);
+                try self.insertAt(b_start, owned_c);
+            } else {
+                var tmp_b: [16384]u8 = undefined;
+                var heap_b: ?[]u8 = null;
+                defer if (heap_b) |h| self.allocator.free(h);
+                const b_no_nl_end = if (c_start > b_start) c_start - 1 else b_start;
+                const b_text = self.copyRangeBig(buf, b_start, b_no_nl_end, &tmp_b, &heap_b);
+                const owned_b = try self.allocator.dupe(u8, b_text);
+                defer self.allocator.free(owned_b);
+                try self.deleteRangeRecorded(b_start, c_end);
+                try self.insertAt(b_start, owned_c);
+                try self.insertAt(b_start + owned_c.len, "\n");
+                try self.insertAt(b_start + owned_c.len + 1, owned_b);
+            }
+
+            const new_block_limit = buf.len;
+            for (cs, 0..) |*c, i| {
+                const cl = c_lines[i];
+                if (cl >= sp.l1 and cl <= sp.l2) {
+                    c.cursor = @min(c.cursor + delta, new_block_limit);
+                    c.anchor = @min(c.anchor + delta, new_block_limit);
+                }
+            }
         }
     }
+
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
 }
 
-/// Ctrl-/ : toggle line comments (//) over the spanned lines.
+/// Ctrl-J: join the spanned lines (or current + next line) across all cursors.
+pub fn joinLines(self: *Editor, buf: *const Buffer) !void {
+    return joinLinesImpl(self, buf, true);
+}
+
+fn joinLinesImpl(self: *Editor, buf: *const Buffer, spaces_between: bool) !void {
+    const all = self.allCursors();
+    if (buf.lineCount() <= 1) return;
+
+    var joins: std.ArrayListUnmanaged(usize) = .empty;
+    defer joins.deinit(self.allocator);
+
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
+    var single_join_stack: [64]?usize = undefined;
+    var single_join_heap: ?[]?usize = null;
+    defer if (single_join_heap) |h| self.allocator.free(h);
+    const single_join: []?usize = if (cs.len <= 64) single_join_stack[0..cs.len] else blk: {
+        single_join_heap = try self.allocator.alloc(?usize, cs.len);
+        break :blk single_join_heap.?;
+    };
+
+    for (all, 0..) |cp, i| {
+        const s = cp.start();
+        const e = cp.end();
+        const s_lc = buf.byteToLineCol(s);
+        const e_lc = buf.byteToLineCol(e);
+        if (e > s and e_lc.line > s_lc.line) {
+            single_join[i] = null;
+            const end_line = if (e_lc.line - s_lc.line >= 2 and e == buf.lineColToByte(e_lc.line, 0)) e_lc.line - 1 else e_lc.line;
+            var ln = s_lc.line;
+            while (ln < end_line) : (ln += 1) {
+                try joins.append(self.allocator, ln);
+            }
+        } else if (s_lc.line + 1 < buf.lineCount()) {
+            single_join[i] = s_lc.line;
+            try joins.append(self.allocator, s_lc.line);
+        } else {
+            single_join[i] = null;
+        }
+    }
+
+    if (joins.items.len == 0) return;
+    std.mem.sort(usize, joins.items, {}, comptime std.sort.asc(usize));
+    var write_idx: usize = 0;
+    for (joins.items) |ln| {
+        if (write_idx == 0 or joins.items[write_idx - 1] != ln) {
+            joins.items[write_idx] = ln;
+            write_idx += 1;
+        }
+    }
+    const unique_joins = joins.items[0..write_idx];
+
+    self.beginUndoGroup();
+    defer self.endUndoGroup();
+
+    var j = unique_joins.len;
+    while (j > 0) {
+        j -= 1;
+        const ln = unique_joins[j];
+        const lstart = buf.lineColToByte(ln, 0);
+        var nl_pos = buf.lineColToByte(ln, std.math.maxInt(usize));
+        const raw_nl = nl_pos;
+        if (nl_pos > lstart and buf.atByte(nl_pos - 1) == '\r') {
+            nl_pos -= 1;
+        }
+        const next_start = raw_nl + 1;
+        var next_tmp: [8192]u8 = undefined;
+        const next_line = buf.lineSlice(ln + 1, &next_tmp);
+        var ws: usize = 0;
+        if (spaces_between) {
+            while (ws < next_line.len and (next_line[ws] == ' ' or next_line[ws] == '\t')) ws += 1;
+        }
+        const del_end = @min(next_start + ws, buf.len);
+        const prev_has_non_empty = nl_pos > lstart;
+        const prev_ends_ws = prev_has_non_empty and (buf.atByte(nl_pos - 1) == ' ' or buf.atByte(nl_pos - 1) == '\t');
+        const next_has_content = ws < next_line.len;
+        const need_space = spaces_between and prev_has_non_empty and !prev_ends_ws and next_has_content;
+
+        if (del_end > nl_pos) try self.deleteRangeRecorded(nl_pos, del_end);
+        if (need_space) try self.insertAt(nl_pos, " ");
+
+        const del_len = del_end - nl_pos;
+        const ins_len: usize = if (need_space) 1 else 0;
+        for (cs, 0..) |*c, ci| {
+            if (single_join[ci]) |sl| {
+                if (sl == ln and c.isEmpty()) {
+                    c.cursor = nl_pos;
+                    c.anchor = nl_pos;
+                    c.desired_col = 0;
+                    continue;
+                }
+            }
+            if (c.cursor >= del_end) {
+                c.cursor = c.cursor + ins_len - del_len;
+            } else if (c.cursor > nl_pos) {
+                c.cursor = nl_pos + ins_len;
+            }
+            if (c.anchor >= del_end) {
+                c.anchor = c.anchor + ins_len - del_len;
+            } else if (c.anchor > nl_pos) {
+                c.anchor = nl_pos + ins_len;
+            }
+        }
+    }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
+}
+
+/// Indent spanned lines across all cursors by `raw_width` spaces.
+pub fn indentLinesWithWidth(self: *Editor, buf: *const Buffer, raw_width: usize) !void {
+    const width = std.math.clamp(raw_width, 1, 64);
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
+    var spaces: [64]u8 = @splat(' ');
+    const indent_str = spaces[0..width];
+
+    self.beginUndoGroup();
+    defer self.endUndoGroup();
+
+    var si = spans.len;
+    while (si > 0) {
+        si -= 1;
+        var ln = spans[si].l2 + 1;
+        while (ln > spans[si].l1) {
+            ln -= 1;
+            const pos = buf.lineColToByte(ln, 0);
+            try self.insertAt(pos, indent_str);
+            for (cs) |*c| {
+                const keep_start_col0 = !c.isEmpty() and c.start() == pos;
+                if (c.cursor > pos or (c.cursor == pos and !keep_start_col0)) {
+                    c.cursor += width;
+                }
+                if (c.anchor > pos or (c.anchor == pos and !keep_start_col0)) {
+                    c.anchor += width;
+                }
+            }
+        }
+    }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
+}
+
+/// Tab: multi-line cursor indents spanned lines; single-line cursors advance to next `tab_size` stop.
+pub fn indentOrNextTabstop(self: *Editor, buf: *const Buffer, raw_tab_size: usize) !void {
+    const ts = std.math.clamp(raw_tab_size, 1, 64);
+    const all = self.allCursors();
+    for (all) |cp| {
+        if (buf.byteToLineCol(cp.start()).line != buf.byteToLineCol(cp.end()).line) {
+            return indentLinesWithWidth(self, buf, ts);
+        }
+    }
+    var plans_stack: [64]ed.CursorEditPlan = undefined;
+    var plans_heap: ?[]ed.CursorEditPlan = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    const plans: []ed.CursorEditPlan = if (all.len <= 64) plans_stack[0..all.len] else blk: {
+        plans_heap = try self.allocator.alloc(ed.CursorEditPlan, all.len);
+        break :blk plans_heap.?;
+    };
+    var spaces: [64]u8 = @splat(' ');
+    for (all, 0..) |cp, i| {
+        const s = cp.start();
+        const lstart = buf.lineColToByte(buf.byteToLineCol(s).line, 0);
+        var col: usize = 0;
+        var p = lstart;
+        while (p < s) {
+            if (buf.atByte(p) == '\t') {
+                col += ts - (col % ts);
+                p += 1;
+            } else {
+                col += 1;
+                p = buf.nextChar(p);
+            }
+        }
+        const n = ts - (col % ts);
+        plans[i] = .{
+            .del_start = s,
+            .del_end = cp.end(),
+            .insert = spaces[0..n],
+            .new_cursor = s + n,
+            .new_anchor = s + n,
+            .new_desired_col = 0,
+        };
+    }
+    try self.applyEditAcrossCursors(buf, plans);
+}
+
+/// Ctrl-] : indent the spanned lines by one default unit.
+pub fn indentLines(self: *Editor, buf: *const Buffer) !void {
+    return indentLinesWithWidth(self, buf, indent_unit.len);
+}
+
+/// Unindent spanned lines across all cursors by up to `raw_width` columns.
+pub fn unindentLinesWithWidth(self: *Editor, buf: *const Buffer, raw_width: usize) !void {
+    const target_width = std.math.clamp(raw_width, 1, 64);
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
+    self.beginUndoGroup();
+    defer self.endUndoGroup();
+
+    var si = spans.len;
+    while (si > 0) {
+        si -= 1;
+        var ln = spans[si].l2 + 1;
+        while (ln > spans[si].l1) {
+            ln -= 1;
+            var tmp: [8192]u8 = undefined;
+            const content = buf.lineSlice(ln, &tmp);
+            var n: usize = 0;
+            var width: usize = 0;
+            while (n < content.len and width < target_width) {
+                if (content[n] == ' ') {
+                    width += 1;
+                    n += 1;
+                } else if (content[n] == '\t') {
+                    width = target_width;
+                    n += 1;
+                    break;
+                } else break;
+            }
+            if (n > 0) {
+                const pos = buf.lineColToByte(ln, 0);
+                try self.deleteRangeRecorded(pos, pos + n);
+                for (cs) |*c| {
+                    c.cursor = shiftEndpointDel(c.cursor, pos, n);
+                    c.anchor = shiftEndpointDel(c.anchor, pos, n);
+                }
+            }
+        }
+    }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
+}
+
+/// Ctrl-[ : unindent the spanned lines by up to one default unit.
+pub fn unindentLines(self: *Editor, buf: *const Buffer) !void {
+    return unindentLinesWithWidth(self, buf, indent_unit.len);
+}
+
+/// Ctrl-/ : toggle line comments (//) across all cursors cleanly aligned at each span's min indent.
 pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
-    const span = self.selectionLineSpan(buf);
-    // are all non-empty lines commented?
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+
+    var min_indents_stack: [64]usize = undefined;
+    var min_indents_heap: ?[]usize = null;
+    defer if (min_indents_heap) |h| self.allocator.free(h);
+    const min_indents: []usize = if (spans.len <= 64) min_indents_stack[0..spans.len] else blk: {
+        min_indents_heap = try self.allocator.alloc(usize, spans.len);
+        break :blk min_indents_heap.?;
+    };
+
     var all_commented = true;
     var any_nonempty = false;
-    {
-        var ln = span.l1;
-        while (ln <= span.l2) : (ln += 1) {
+    for (spans, 0..) |sp, si| {
+        var span_min: usize = std.math.maxInt(usize);
+        var ln = sp.l1;
+        while (ln <= sp.l2) : (ln += 1) {
             var tmp: [8192]u8 = undefined;
             const content = buf.lineSlice(ln, &tmp);
             var i: usize = 0;
             while (i < content.len and (content[i] == ' ' or content[i] == '\t')) i += 1;
-            if (i >= content.len) continue; // blank line: ignore
+            if (i >= content.len) continue;
             any_nonempty = true;
-            if (i + 1 < content.len and content[i] == '/' and content[i + 1] == '/') continue;
-            all_commented = false;
+            if (i < span_min) span_min = i;
+            if (!(i + 1 < content.len and content[i] == '/' and content[i + 1] == '/')) {
+                all_commented = false;
+            }
         }
+        min_indents[si] = if (span_min == std.math.maxInt(usize)) 0 else span_min;
     }
     if (!any_nonempty) return;
+
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
     self.beginUndoGroup();
     defer self.endUndoGroup();
-    var ln = span.l1;
-    while (ln <= span.l2) : (ln += 1) {
-        var tmp: [8192]u8 = undefined;
-        const content = buf.lineSlice(ln, &tmp);
-        var i: usize = 0;
-        while (i < content.len and (content[i] == ' ' or content[i] == '\t')) i += 1;
-        if (i >= content.len) continue;
-        const pos = buf.lineColToByte(ln, i);
-        if (all_commented) {
-            // remove "// " or "//"
-            const del: usize = if (i + 2 < content.len and content[i + 2] == ' ') 3 else 2;
-            try self.deleteRangeRecorded(pos, pos + del);
-        } else {
-            try self.insertAt(pos, "// ");
+
+    var si = spans.len;
+    while (si > 0) {
+        si -= 1;
+        const sp = spans[si];
+        var ln = sp.l2 + 1;
+        while (ln > sp.l1) {
+            ln -= 1;
+            var tmp: [8192]u8 = undefined;
+            const content = buf.lineSlice(ln, &tmp);
+            var i: usize = 0;
+            while (i < content.len and (content[i] == ' ' or content[i] == '\t')) i += 1;
+            if (i >= content.len) continue;
+
+            if (all_commented) {
+                const pos = buf.lineColToByte(ln, i);
+                const del: usize = if (i + 2 < content.len and content[i + 2] == ' ') 3 else 2;
+                try self.deleteRangeRecorded(pos, pos + del);
+                for (cs) |*c| {
+                    c.cursor = shiftEndpointDel(c.cursor, pos, del);
+                    c.anchor = shiftEndpointDel(c.anchor, pos, del);
+                }
+            } else {
+                const lstart = buf.lineColToByte(ln, 0);
+                const pos = buf.lineColToByte(ln, min_indents[si]);
+                try self.insertAt(pos, "// ");
+                for (cs) |*c| {
+                    const keep_col0 = !c.isEmpty() and pos == lstart and c.start() == lstart and buf.byteToLineCol(c.end()).line > ln;
+                    if (c.cursor > pos or (c.cursor == pos and !keep_col0)) {
+                        c.cursor += 3;
+                    }
+                    if (c.anchor > pos or (c.anchor == pos and !keep_col0)) {
+                        c.anchor += 3;
+                    }
+                }
+            }
         }
     }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
+}
+
+/// Shift+Alt+A : toggle /* ... */ block comments around every cursor/selection.
+pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
+    const src = self.allCursors();
+    const n = src.len;
+    const Span = struct { off: usize, len: usize };
+    var plans_stack: [64]ed.CursorEditPlan = undefined;
+    var spans_stack: [64]Span = undefined;
+    var plans_heap: ?[]ed.CursorEditPlan = null;
+    var spans_heap: ?[]Span = null;
+    defer if (plans_heap) |h| self.allocator.free(h);
+    defer if (spans_heap) |h| self.allocator.free(h);
+    const plans: []ed.CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try self.allocator.alloc(ed.CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+    const spans: []Span = if (n <= 64) spans_stack[0..n] else blk: {
+        spans_heap = try self.allocator.alloc(Span, n);
+        break :blk spans_heap.?;
+    };
+
+    var pool: std.ArrayListUnmanaged(u8) = .empty;
+    defer pool.deinit(self.allocator);
+    var tmp: [16384]u8 = undefined;
+    var tmp_heap: ?[]u8 = null;
+    defer if (tmp_heap) |h| self.allocator.free(h);
+
+    var min_allowed_del: usize = 0;
+    for (src, 0..) |cp, i| {
+        if (!cp.isEmpty()) {
+            const s = cp.start();
+            const e = cp.end();
+            const text = self.copyRangeBig(buf, s, e, &tmp, &tmp_heap);
+            const has_inner_pair = text.len >= 4 and std.mem.startsWith(u8, text, "/*") and std.mem.endsWith(u8, text, "*/");
+            const has_outer_pair = !has_inner_pair and s >= min_allowed_del + 2 and e + 2 <= buf.len and
+                buf.atByte(s - 2) == '/' and buf.atByte(s - 1) == '*' and
+                buf.atByte(e) == '*' and buf.atByte(e + 1) == '/';
+
+            if (has_inner_pair) {
+                const off = pool.items.len;
+                const inner = text[2 .. text.len - 2];
+                try pool.appendSlice(self.allocator, inner);
+                spans[i] = .{ .off = off, .len = inner.len };
+                plans[i] = .{
+                    .del_start = s,
+                    .del_end = e,
+                    .new_cursor = if (cp.isReversed()) s else s + inner.len,
+                    .new_anchor = if (cp.isReversed()) s + inner.len else s,
+                    .new_desired_col = cp.desired_col,
+                };
+                min_allowed_del = e;
+            } else if (has_outer_pair) {
+                const off = pool.items.len;
+                try pool.appendSlice(self.allocator, text);
+                spans[i] = .{ .off = off, .len = text.len };
+                const ns = s - 2;
+                const ne = ns + text.len;
+                plans[i] = .{
+                    .del_start = ns,
+                    .del_end = e + 2,
+                    .new_cursor = if (cp.isReversed()) ns else ne,
+                    .new_anchor = if (cp.isReversed()) ne else ns,
+                    .new_desired_col = cp.desired_col,
+                };
+                min_allowed_del = e + 2;
+            } else {
+                const off = pool.items.len;
+                try pool.ensureUnusedCapacity(self.allocator, text.len + 4);
+                try pool.appendSlice(self.allocator, "/*");
+                try pool.appendSlice(self.allocator, text);
+                try pool.appendSlice(self.allocator, "*/");
+                spans[i] = .{ .off = off, .len = text.len + 4 };
+                const inner_s = s + 2;
+                const inner_e = inner_s + text.len;
+                plans[i] = .{
+                    .del_start = s,
+                    .del_end = e,
+                    .new_cursor = if (cp.isReversed()) inner_s else inner_e,
+                    .new_anchor = if (cp.isReversed()) inner_e else inner_s,
+                    .new_desired_col = cp.desired_col,
+                };
+                min_allowed_del = e;
+            }
+        } else {
+            // Empty caret: if inside /*...*/ on current line unwrap, else insert /**/ at caret.
+            const lc = buf.byteToLineCol(cp.cursor);
+            const lstart = buf.lineColToByte(lc.line, 0);
+            const lend = buf.lineColToByte(lc.line, std.math.maxInt(usize));
+            var found_open: ?usize = null;
+            var found_close: ?usize = null;
+            if (cp.cursor >= lstart + 2) {
+                var p = cp.cursor - 2;
+                while (true) {
+                    if (buf.atByte(p) == '/' and buf.atByte(p + 1) == '*') {
+                        found_open = p;
+                        break;
+                    }
+                    if (buf.atByte(p) == '*' and buf.atByte(p + 1) == '/') break;
+                    if (p == lstart) break;
+                    p -= 1;
+                }
+            }
+            if (found_open != null and cp.cursor + 2 <= lend) {
+                var q = cp.cursor;
+                while (q + 2 <= lend) : (q += 1) {
+                    if (buf.atByte(q) == '*' and buf.atByte(q + 1) == '/') {
+                        found_close = q;
+                        break;
+                    }
+                    if (buf.atByte(q) == '/' and buf.atByte(q + 1) == '*') break;
+                }
+            }
+            if (found_open != null and found_close != null and found_open.? >= min_allowed_del) {
+                const op = found_open.?;
+                const cl = found_close.?;
+                const inner_s = op + 2;
+                const inner_len = cl - inner_s;
+                const inner_text = self.copyRangeBig(buf, inner_s, cl, &tmp, &tmp_heap);
+                const off = pool.items.len;
+                try pool.appendSlice(self.allocator, inner_text);
+                spans[i] = .{ .off = off, .len = inner_len };
+                const caret_off = op + (cp.cursor - inner_s);
+                plans[i] = .{
+                    .del_start = op,
+                    .del_end = cl + 2,
+                    .new_cursor = caret_off,
+                    .new_anchor = caret_off,
+                    .new_desired_col = cp.desired_col,
+                };
+                min_allowed_del = cl + 2;
+            } else {
+                const off = pool.items.len;
+                try pool.appendSlice(self.allocator, "/**/");
+                spans[i] = .{ .off = off, .len = 4 };
+                plans[i] = .{
+                    .del_start = cp.cursor,
+                    .del_end = cp.cursor,
+                    .new_cursor = cp.cursor + 2,
+                    .new_anchor = cp.cursor + 2,
+                    .new_desired_col = cp.desired_col,
+                };
+                min_allowed_del = cp.cursor;
+            }
+        }
+    }
+    for (spans, 0..) |sp, i| {
+        if (sp.len > 0) plans[i].insert = pool.items[sp.off .. sp.off + sp.len];
+    }
+    try self.applyEditAcrossCursors(buf, plans);
 }
 
 /// Ctrl-L : select the spanned lines.
@@ -382,99 +965,237 @@ pub fn changeCaseCycle(self: *Editor, buf: *const Buffer) !void {
     return applyCaseTransform(self, buf, null);
 }
 
-/// Ctrl-Enter : new line below without breaking the current one.
-pub fn newLineBelow(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.primary().cursor);
-    const line_end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-    self.setSinglePos(line_end);
-    try self.insertNewlineAutoIndent(buf);
-}
-
-/// sort_lines: sort the spanned lines lexicographically.
-pub fn sortLines(self: *Editor, buf: *const Buffer) !void {
-    const span = self.selectionLineSpan(buf);
-    const r = lineBlockRange(buf, span.l1, span.l2);
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, r.start, r.end, &tmp, &heap);
-    if (text.len == 0) return;
-    var lines = std.ArrayList([]const u8).empty;
-    defer lines.deinit(self.allocator);
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |ln| try lines.append(self.allocator, ln);
-    if (lines.items.len == 0) return;
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
+fn newLineImpl(self: *Editor, buf: *const Buffer, below: bool) !void {
+    const all = self.allCursors();
+    var lines_stack: [64]usize = undefined;
+    var lines_heap: ?[]usize = null;
+    defer if (lines_heap) |h| self.allocator.free(h);
+    const lines: []usize = if (all.len <= 64) lines_stack[0..all.len] else blk: {
+        lines_heap = try self.allocator.alloc(usize, all.len);
+        break :blk lines_heap.?;
+    };
+    var unique_count: usize = 0;
+    var prim_u: usize = 0;
+    var foc_u: usize = 0;
+    for (all, 0..) |cp, i| {
+        const ln = buf.byteToLineCol(cp.cursor).line;
+        if (unique_count == 0 or lines[unique_count - 1] != ln) {
+            lines[unique_count] = ln;
+            unique_count += 1;
         }
-    }.lt);
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(self.allocator);
-    for (lines.items, 0..) |ln, i| {
-        try out.appendSlice(self.allocator, ln);
-        if (i + 1 < lines.items.len) try out.append(self.allocator, '\n');
+        if (i == self.primary_index) prim_u = unique_count - 1;
+        if (i == self.focus_index) foc_u = unique_count - 1;
     }
+    const unique_lines = lines[0..unique_count];
+
+    var out_stack: [64]ed.CursorPos = undefined;
+    var out_heap: ?[]ed.CursorPos = null;
+    defer if (out_heap) |h| self.allocator.free(h);
+    const out_cs: []ed.CursorPos = if (unique_count <= 64) out_stack[0..unique_count] else blk: {
+        out_heap = try self.allocator.alloc(ed.CursorPos, unique_count);
+        break :blk out_heap.?;
+    };
+
     self.beginUndoGroup();
     defer self.endUndoGroup();
-    try self.deleteRangeRecorded(r.start, r.end);
-    try self.insertAt(r.start, out.items);
-    self.setSingleSelection(r.start, r.start + out.items.len);
+
+    var k = unique_count;
+    while (k > 0) {
+        k -= 1;
+        const ln = unique_lines[k];
+        var indent_tmp: [8192]u8 = undefined;
+        const content = buf.lineSlice(ln, &indent_tmp);
+        var indent_len: usize = 0;
+        while (indent_len < content.len and (content[indent_len] == ' ' or content[indent_len] == '\t')) indent_len += 1;
+        const prefix = try self.allocator.dupe(u8, content[0..indent_len]);
+        defer self.allocator.free(prefix);
+
+        var delta: usize = 1 + prefix.len;
+        var new_pos: usize = 0;
+        if (below) {
+            var ins_pos = buf.lineColToByte(ln, std.math.maxInt(usize));
+            if (ins_pos > 0 and ins_pos < buf.len and buf.atByte(ins_pos - 1) == '\r' and buf.atByte(ins_pos) == '\n') {
+                ins_pos -= 1;
+            }
+            try self.insertAt(ins_pos, "\n");
+            if (prefix.len > 0) try self.insertAt(ins_pos + 1, prefix);
+            new_pos = ins_pos + 1 + prefix.len;
+        } else {
+            const ins_pos = buf.lineColToByte(ln, 0);
+            if (prefix.len > 0) try self.insertAt(ins_pos, prefix);
+            try self.insertAt(ins_pos + prefix.len, "\n");
+            new_pos = ins_pos + prefix.len;
+            delta = prefix.len + 1;
+        }
+        for (out_cs[k + 1 ..]) |*c| {
+            c.cursor += delta;
+            c.anchor += delta;
+        }
+        out_cs[k] = .{
+            .cursor = new_pos,
+            .anchor = new_pos,
+            .desired_col = prefix.len,
+            .seq = 0,
+        };
+    }
+    for (out_cs) |*c| c.seq = self.nextSeq();
+    try self.setCursors(out_cs, prim_u, foc_u);
+    self.normalizeCursors();
 }
 
-/// delete_line: remove the spanned lines entirely.
+/// Ctrl-Enter : new line below without breaking the current one across all cursors.
+pub fn newLineBelow(self: *Editor, buf: *const Buffer) !void {
+    return newLineImpl(self, buf, true);
+}
+
+/// sort_lines: sort the spanned lines lexicographically across all cursor blocks.
+pub fn sortLines(self: *Editor, buf: *const Buffer) !void {
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
+    self.beginUndoGroup();
+    defer self.endUndoGroup();
+
+    var si = spans.len;
+    while (si > 0) {
+        si -= 1;
+        const sp = spans[si];
+        if (sp.l2 <= sp.l1) continue;
+        const block_start = buf.lineColToByte(sp.l1, 0);
+        const block_end = buf.lineColToByte(sp.l2, std.math.maxInt(usize));
+        var tmp: [16384]u8 = undefined;
+        var heap: ?[]u8 = null;
+        defer if (heap) |h| self.allocator.free(h);
+        const text = self.copyRangeBig(buf, block_start, block_end, &tmp, &heap);
+        if (text.len == 0) continue;
+
+        var lines = std.ArrayList([]const u8).empty;
+        defer lines.deinit(self.allocator);
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |ln| try lines.append(self.allocator, ln);
+        if (lines.items.len <= 1) continue;
+        std.mem.sort([]const u8, lines.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(self.allocator);
+        for (lines.items, 0..) |ln, i| {
+            try out.appendSlice(self.allocator, ln);
+            if (i + 1 < lines.items.len) try out.append(self.allocator, '\n');
+        }
+        try self.deleteRangeRecorded(block_start, block_end);
+        try self.insertAt(block_start, out.items);
+    }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
+}
+
+fn deleteLineImpl(self: *Editor, buf: *const Buffer, go_up: bool) !void {
+    const spans = try collectMergedLineSpans(self, buf, self.allocator);
+    defer self.allocator.free(spans);
+    if (spans.len == 0) return;
+
+    const all = self.allCursors();
+    var col_stack: [64]usize = undefined;
+    var col_heap: ?[]usize = null;
+    defer if (col_heap) |h| self.allocator.free(h);
+    const cols: []usize = if (spans.len <= 64) col_stack[0..spans.len] else blk: {
+        col_heap = try self.allocator.alloc(usize, spans.len);
+        break :blk col_heap.?;
+    };
+    var out_stack: [64]ed.CursorPos = undefined;
+    var out_heap: ?[]ed.CursorPos = null;
+    defer if (out_heap) |h| self.allocator.free(h);
+    const out_cs: []ed.CursorPos = if (spans.len <= 64) out_stack[0..spans.len] else blk: {
+        out_heap = try self.allocator.alloc(ed.CursorPos, spans.len);
+        break :blk out_heap.?;
+    };
+
+    var prim_block: usize = 0;
+    var foc_block: usize = 0;
+    for (spans, 0..) |sp, k| {
+        var chosen_col: usize = 0;
+        var found = false;
+        for (all, 0..) |cp, ci| {
+            const ln = buf.byteToLineCol(cp.start()).line;
+            if (ln >= sp.l1 and ln <= sp.l2) {
+                if (!found) {
+                    chosen_col = @max(cp.desired_col, buf.byteToLineCol(cp.cursor).col);
+                    found = true;
+                }
+                if (ci == self.primary_index) {
+                    chosen_col = @max(cp.desired_col, buf.byteToLineCol(cp.cursor).col);
+                    prim_block = k;
+                }
+                if (ci == self.focus_index) foc_block = k;
+            }
+        }
+        cols[k] = chosen_col;
+    }
+
+    self.beginUndoGroup();
+    defer self.endUndoGroup();
+
+    var k = spans.len;
+    while (k > 0) {
+        k -= 1;
+        const sp = spans[k];
+        const r = lineBlockRange(buf, sp.l1, sp.l2);
+        if (r.end > r.start) try self.deleteRangeRecorded(r.start, r.end);
+        const del = r.end - r.start;
+        const new_pos: usize = if (go_up) blk: {
+            if (r.start > 0) {
+                break :blk buf.lineColToByte(buf.byteToLineCol(r.start - 1).line, std.math.maxInt(usize));
+            }
+            break :blk 0;
+        } else blk: {
+            const lc = buf.lineCount();
+            const target_line = if (lc == 0) 0 else @min(sp.l1, lc - 1);
+            break :blk buf.lineColToByte(target_line, cols[k]);
+        };
+        for (out_cs[k + 1 ..]) |*c| {
+            c.cursor -|= del;
+            c.anchor -|= del;
+        }
+        out_cs[k] = .{
+            .cursor = new_pos,
+            .anchor = new_pos,
+            .desired_col = if (go_up) 0 else cols[k],
+            .seq = 0,
+        };
+    }
+    for (out_cs) |*c| c.seq = self.nextSeq();
+    try self.setCursors(out_cs, prim_block, foc_block);
+    self.normalizeCursors();
+}
+
+/// delete_line: remove spanned line blocks across all cursors.
 pub fn deleteLine(self: *Editor, buf: *const Buffer) !void {
-    const span = self.selectionLineSpan(buf);
-    const r = lineBlockRange(buf, span.l1, span.l2);
-    if (r.end > r.start) try self.deleteRangeRecorded(r.start, r.end);
+    return deleteLineImpl(self, buf, false);
 }
 
-/// delete_line_and_go_up: like deleteLine but the caret moves to the end
-/// of the previous line.
+/// delete_line_and_go_up: remove spanned line blocks and move cursors to previous line ends.
 pub fn deleteLineAndGoUp(self: *Editor, buf: *const Buffer) !void {
-    // Wrapped in a group so the parked caret below is SNAPSHOTTED as the
-    // after-state at close: the op deletes as one record then moves the
-    // caret OUTSIDE it — without the group the stored after is missing and
-    // the heuristic (deletion start) never matches, forcing every Ctrl+Z
-    // into the re-arm phase first (adversarial review of step #3, P2-2 —
-    // the replaceAll lesson).
-    self.beginUndoGroup();
-    defer self.endUndoGroup();
-    const span = self.selectionLineSpan(buf);
-    const r = lineBlockRange(buf, span.l1, span.l2);
-    if (r.end > r.start) try self.deleteRangeRecorded(r.start, r.end);
-    if (r.start > 0) {
-        const prev_pos = buf.lineColToByte(buf.byteToLineCol(r.start - 1).line, std.math.maxInt(usize));
-        self.setSinglePos(prev_pos);
-    } else {
-        self.setSinglePos(0);
-    }
+    return deleteLineImpl(self, buf, true);
 }
 
-/// new_line_above_without_breaking (focus Ctrl+Shift+Enter).
+/// new_line_above_without_breaking (focus Ctrl+Shift+Enter) across all cursors.
 pub fn newLineAbove(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.primary().cursor);
-    const line_start = buf.lineColToByte(lc.line, 0);
-    self.setSinglePos(line_start);
-    var indent_copy: [8192]u8 = undefined;
-    const lc2 = buf.byteToLineCol(self.primary().cursor);
-    const content = buf.lineSlice(lc2.line, &indent_copy);
-    var indent_len: usize = 0;
-    while (indent_len < content.len and (content[indent_len] == ' ' or content[indent_len] == '\t')) indent_len += 1;
-    const prefix = try self.allocator.dupe(u8, content[0..indent_len]);
-    defer self.allocator.free(prefix);
-    try self.insertText("\n");
-    try self.insertText(prefix);
+    return newLineImpl(self, buf, false);
 }
 
-/// join_lines_no_spaces_in_between (focus Ctrl+Shift+J).
+/// join_lines_no_spaces_in_between (focus Ctrl+Shift+J) across all cursors.
 pub fn joinLinesTight(self: *Editor, buf: *const Buffer) !void {
-    const lc = buf.byteToLineCol(self.primary().cursor);
-    if (lc.line + 1 >= buf.lineCount()) return;
-    const nl_pos = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-    const next_start = nl_pos + 1;
-    if (next_start <= buf.len) try self.deleteRangeRecorded(nl_pos, next_start);
-    self.setSinglePos(nl_pos);
+    return joinLinesImpl(self, buf, false);
 }
 
 /// change_case_to_upper / lower / caps over all selections.
@@ -488,30 +1209,58 @@ pub fn changeCase(self: *Editor, buf: *const Buffer, mode: enum { upper, lower, 
 }
 
 /// strip_trailing_whitespace over the spanned lines (or whole buffer when
-/// nothing is selected, like focus).
+/// no selection is active, like focus).
 pub fn stripTrailingWhitespace(self: *Editor, buf: *const Buffer) !void {
-    var l1: usize = 0;
-    var l2: usize = buf.lineCount() -| 1;
-    if (self.hasSelection()) {
-        const span = self.selectionLineSpan(buf);
-        l1 = span.l1;
-        l2 = span.l2;
-    }
+    var cs_stack: [64]ed.CursorPos = undefined;
+    var cs_heap: ?[]ed.CursorPos = null;
+    defer if (cs_heap) |h| self.allocator.free(h);
+    const cs = try cloneCursors(self, &cs_stack, &cs_heap);
+    const orig_primary = self.primary_index;
+    const orig_focus = self.focus_index;
+
     self.beginUndoGroup();
     defer self.endUndoGroup();
-    var ln = l2 + 1;
-    while (ln > l1) {
-        ln -= 1;
-        var tmp: [8192]u8 = undefined;
-        const content = buf.lineSlice(ln, &tmp);
-        var ws: usize = 0;
-        while (ws < content.len and (content[content.len - 1 - ws] == ' ' or content[content.len - 1 - ws] == '\t')) ws += 1;
-        if (ws > 0) {
-            const start = buf.lineColToByte(ln, 0);
-            const line_end = start + content.len;
-            try self.deleteRangeRecorded(line_end - ws, line_end);
+
+    const stripLine = struct {
+        fn go(ed_ptr: *Editor, b: *const Buffer, cur_cs: []ed.CursorPos, ln: usize) !void {
+            var tmp: [8192]u8 = undefined;
+            const content = b.lineSlice(ln, &tmp);
+            var ws: usize = 0;
+            while (ws < content.len and (content[content.len - 1 - ws] == ' ' or content[content.len - 1 - ws] == '\t')) ws += 1;
+            if (ws > 0) {
+                const start = b.lineColToByte(ln, 0);
+                const line_end = start + content.len;
+                const pos = line_end - ws;
+                try ed_ptr.deleteRangeRecorded(pos, line_end);
+                for (cur_cs) |*c| {
+                    c.cursor = shiftEndpointDel(c.cursor, pos, ws);
+                    c.anchor = shiftEndpointDel(c.anchor, pos, ws);
+                }
+            }
+        }
+    }.go;
+
+    if (self.hasAnySelection()) {
+        const spans = try collectMergedLineSpans(self, buf, self.allocator);
+        defer self.allocator.free(spans);
+        var si = spans.len;
+        while (si > 0) {
+            si -= 1;
+            var ln = spans[si].l2 + 1;
+            while (ln > spans[si].l1) {
+                ln -= 1;
+                try stripLine(self, buf, cs, ln);
+            }
+        }
+    } else {
+        var ln = buf.lineCount();
+        while (ln > 0) {
+            ln -= 1;
+            try stripLine(self, buf, cs, ln);
         }
     }
+    try self.setCursors(cs, orig_primary, orig_focus);
+    self.normalizeCursors();
 }
 
 /// autoindent_region: recompute leading indentation for the spanned

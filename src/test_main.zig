@@ -1772,3 +1772,202 @@ test "single-cursor whole-line copy pastes above current line keeping column" {
     try std.testing.expectEqual(@as(usize, 10), ed.primary().cursor);
     try std.testing.expectEqual(@as(usize, 2), ed.primary().desired_col);
 }
+
+test "Tab indents multi-line selection keeping col-0 anchor; Shift+Tab unindents without affecting trailing col-0 line" {
+    const alloc = std.testing.allocator;
+    // Multi-line selection ending at col 0 of line 2 -> Tab indents ONLY lines 0 and 1, keeps anchor == 0
+    {
+        var buffer = try Buffer.init(alloc, "aa\nbb\ncc");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        ed.setSingleSelection(0, 6); // "aa\nbb\n" -> ends at col 0 of line 2
+        try ed.indentOrNextTabstop(&buffer, 2);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("  aa\n  bb\ncc", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 0), ed.primary().anchor);
+        try std.testing.expectEqual(@as(usize, 10), ed.primary().cursor);
+
+        // Shift+Tab with arbitrary tab_size (e.g. 5) unindents back cleanly without touching line 2
+        try ed.unindentLinesWithWidth(&buffer, 5);
+        try std.testing.expectEqualStrings("aa\nbb\ncc", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 0), ed.primary().anchor);
+        try std.testing.expectEqual(@as(usize, 6), ed.primary().cursor);
+    }
+    // Single-line multi-cursor Tab advances each cursor to next tab_size=5 stop
+    {
+        var buffer = try Buffer.init(alloc, "a\nxxx");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 1, .anchor = 1, .seq = 1 }, // col 1 -> needs 4 spaces for stop 5
+            .{ .cursor = 5, .anchor = 5, .seq = 2 }, // col 3 ("xxx") -> needs 2 spaces for stop 5
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.indentOrNextTabstop(&buffer, 5);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("a    \nxxx  ", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 11), ed.allCursors()[1].cursor);
+    }
+}
+
+test "toggleComment and toggleBlockComment work across multi-cursors" {
+    const alloc = std.testing.allocator;
+    // toggleComment: 2 cursors spanning disjoint lines align '// ' at minimum common indent
+    {
+        var buffer = try Buffer.init(alloc, "  aa\n    bb\ncc\n  dd");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 9, .anchor = 0, .seq = 1 }, // lines 0..1 (min indent 2)
+            .{ .cursor = 18, .anchor = 18, .seq = 2 }, // line 3 (min indent 2)
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.toggleComment(&buffer);
+        var out: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("  // aa\n  //   bb\ncc\n  // dd", buffer.copyRange(0, buffer.len, &out));
+
+        // Second toggleComment uncomments all covered lines
+        try ed.toggleComment(&buffer);
+        try std.testing.expectEqualStrings("  aa\n    bb\ncc\n  dd", buffer.copyRange(0, buffer.len, &out));
+    }
+    // toggleBlockComment: 2 inline selections wrap and unwrap /* ... */ inside 1 undo step
+    {
+        var buffer = try Buffer.init(alloc, "one two three");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 3, .anchor = 0, .seq = 1 }, // "one"
+            .{ .cursor = 13, .anchor = 8, .seq = 2 }, // "three"
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.toggleBlockComment(&buffer);
+        var out: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("/*one*/ two /*three*/", buffer.copyRange(0, buffer.len, &out));
+
+        // Inner text stays selected -> second press unwraps back
+        try ed.toggleBlockComment(&buffer);
+        try std.testing.expectEqualStrings("one two three", buffer.copyRange(0, buffer.len, &out));
+        try ed.undo();
+        try std.testing.expectEqualStrings("/*one*/ two /*three*/", buffer.copyRange(0, buffer.len, &out));
+    }
+}
+
+test "joinLines and joinLinesTight join full multi-line selection or L+L+1 across cursors" {
+    const alloc = std.testing.allocator;
+    // 3-line selection -> 1 line on joinLines (Ctrl+J)
+    {
+        var buffer = try Buffer.init(alloc, "  aa\n    bb\n  cc\nend");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        ed.setSingleSelection(0, 17); // "  aa\n    bb\n  cc\n" (spans 0..3 -> excludes trailing col 0 line 3!)
+        try ed.joinLines(&buffer);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("  aa bb cc\nend", buffer.copyRange(0, buffer.len, &out));
+    }
+    // 2 separate single-line cursors each join with their next line cleanly inside 1 undo step
+    {
+        var buffer = try Buffer.init(alloc, "a\n  b\nc\n  d");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 }, // line 0 -> joins with line 1
+            .{ .cursor = 6, .anchor = 6, .seq = 2 }, // line 2 -> joins with line 3
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.joinLines(&buffer);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("a b\nc d", buffer.copyRange(0, buffer.len, &out));
+        try ed.undo();
+        try std.testing.expectEqualStrings("a\n  b\nc\n  d", buffer.copyRange(0, buffer.len, &out));
+    }
+    // joinLinesTight across 2 cursors joins without adding space
+    {
+        var buffer = try Buffer.init(alloc, "a\nb\nc\nd");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 },
+            .{ .cursor = 4, .anchor = 4, .seq = 2 },
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.joinLinesTight(&buffer);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("ab\ncd", buffer.copyRange(0, buffer.len, &out));
+    }
+}
+
+test "duplicateLinesBelow, moveLines, deleteLine, newLineBelow/Above handle deduplicated multi-cursor blocks" {
+    const alloc = std.testing.allocator;
+    // 2 cursors on same line + 1 cursor on disjoint line don't double-delete or double-insert
+    {
+        var buffer = try Buffer.init(alloc, "aa\nbb\ncc\ndd");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 }, // line 0 ("aa")
+            .{ .cursor = 2, .anchor = 2, .seq = 2 }, // line 0 ("aa")
+            .{ .cursor = 6, .anchor = 6, .seq = 3 }, // line 2 ("cc")
+        };
+        try ed.setCursors(&cs, 0, 2);
+        try ed.duplicateLinesBelow(&buffer);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("aa\naa\nbb\ncc\ncc\ndd", buffer.copyRange(0, buffer.len, &out));
+
+        try ed.undo();
+        try ed.deleteLine(&buffer);
+        try std.testing.expectEqualStrings("bb\ndd", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+    }
+    // 2 cursors on disjoint lines move both blocks up/down accurately with preserved offsets
+    {
+        var buffer = try Buffer.init(alloc, "00\n11\n22\n33");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 4, .anchor = 4, .seq = 1 }, // line 1 col 1 ("1|1")
+            .{ .cursor = 10, .anchor = 10, .seq = 2 }, // line 3 col 1 ("3|3")
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.moveLines(&buffer, true);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("11\n00\n33\n22", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 1), ed.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 7), ed.allCursors()[1].cursor);
+    }
+    // newLineBelow and newLineAbove deduplicate same-line cursors and preserve per-line indent
+    {
+        var buffer = try Buffer.init(alloc, "  aa\nbb\n    cc");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 2, .anchor = 2, .seq = 1 }, // line 0 (2-space indent)
+            .{ .cursor = 4, .anchor = 4, .seq = 2 }, // line 0 same line
+            .{ .cursor = 12, .anchor = 12, .seq = 3 }, // line 2 (4-space indent)
+        };
+        try ed.setCursors(&cs, 0, 2);
+        try ed.newLineBelow(&buffer);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("  aa\n  \nbb\n    cc\n    ", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try std.testing.expectEqual(@as(usize, 7), ed.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 22), ed.allCursors()[1].cursor);
+
+        try ed.undo();
+        try ed.newLineAbove(&buffer);
+        try std.testing.expectEqualStrings("  \n  aa\nbb\n    \n    cc", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try std.testing.expectEqual(@as(usize, 2), ed.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 15), ed.allCursors()[1].cursor);
+    }
+}

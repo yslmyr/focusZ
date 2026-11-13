@@ -610,39 +610,17 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .join_lines => a.workspace.editor.joinLines(a.workspace.buffer) catch {},
         .join_lines_no_spaces_in_between => a.workspace.editor.joinLinesTight(a.workspace.buffer) catch {},
         .sort_lines => a.workspace.editor.sortLines(a.workspace.buffer) catch {},
-        .indent_or_go_to_next_tabstop => a.workspace.editor.insertText("    ") catch {},
+        .indent_or_go_to_next_tabstop => a.workspace.editor.indentOrNextTabstop(a.workspace.buffer, a.painter.tab_size) catch {},
         .unindent, .indent => {
-            const do_indent = action == .indent;
-            if (do_indent) {
-                a.workspace.editor.indentLines(a.workspace.buffer) catch {};
+            if (action == .indent) {
+                a.workspace.editor.indentLinesWithWidth(a.workspace.buffer, a.painter.tab_size) catch {};
             } else {
-                a.workspace.editor.unindentLines(a.workspace.buffer) catch {};
+                a.workspace.editor.unindentLinesWithWidth(a.workspace.buffer, a.painter.tab_size) catch {};
             }
         },
         .autoindent_region => a.workspace.editor.autoindentRegion(a.workspace.buffer) catch {},
         .toggle_comment => a.workspace.editor.toggleComment(a.workspace.buffer) catch {},
-        .toggle_block_comment => {
-            // wrap the selection (or word) in /* */ like focus. The scratch
-            // buffer caps at 32000 bytes of selection: a longer selection
-            // used to be TRUNCATED-copied, then insertText's deleteSelection
-            // removed the WHOLE selection and re-inserted only the prefix —
-            // everything past 32000 bytes silently vanished (fixes-recheck
-            // r5 P1-4, data-loss grade). Refuse + notify instead.
-            const sel = a.workspace.editor.selection();
-            if (sel.end - sel.start > 32000) {
-                a.notify.push(i18n.t(.n_block_big));
-                return;
-            }
-            var out_buf: [33000]u8 = undefined;
-            const text = a.workspace.buffer.copyRange(sel.start, sel.end, out_buf[2..]);
-            const total = 4 + text.len;
-            out_buf[0] = '/';
-            out_buf[1] = '*';
-            out_buf[2 + text.len] = '*';
-            out_buf[3 + text.len] = '/';
-            a.workspace.editor.setSingleSelection(sel.start, sel.end);
-            a.workspace.editor.insertText(out_buf[0..total]) catch {};
-        },
+        .toggle_block_comment => a.workspace.editor.toggleBlockComment(a.workspace.buffer) catch {},
         .select_line => a.workspace.editor.selectLine(a.workspace.buffer),
 
         // ---- viewport ----

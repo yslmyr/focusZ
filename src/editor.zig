@@ -128,12 +128,18 @@ pub const Editor = struct {
     pub const selectionLineSpan = @import("editor/linops.zig").selectionLineSpan;
     pub const lineBlockRange = @import("editor/linops.zig").lineBlockRange;
     pub const insertAt = @import("editor/linops.zig").insertAt;
+    pub const LineSpan = @import("editor/linops.zig").LineSpan;
+    pub const collectMergedLineSpans = @import("editor/linops.zig").collectMergedLineSpans;
     pub const duplicateLinesBelow = @import("editor/linops.zig").duplicateLinesBelow;
     pub const moveLines = @import("editor/linops.zig").moveLines;
     pub const joinLines = @import("editor/linops.zig").joinLines;
     pub const indentLines = @import("editor/linops.zig").indentLines;
+    pub const indentLinesWithWidth = @import("editor/linops.zig").indentLinesWithWidth;
+    pub const indentOrNextTabstop = @import("editor/linops.zig").indentOrNextTabstop;
     pub const unindentLines = @import("editor/linops.zig").unindentLines;
+    pub const unindentLinesWithWidth = @import("editor/linops.zig").unindentLinesWithWidth;
     pub const toggleComment = @import("editor/linops.zig").toggleComment;
+    pub const toggleBlockComment = @import("editor/linops.zig").toggleBlockComment;
     pub const selectLine = @import("editor/linops.zig").selectLine;
     pub const deleteToLineEnd = @import("editor/linops.zig").deleteToLineEnd;
     pub const deleteToLineStart = @import("editor/linops.zig").deleteToLineStart;
@@ -292,7 +298,7 @@ pub const Editor = struct {
         self.word_match_whole = null;
     }
 
-    fn nextSeq(self: *Editor) u64 {
+    pub fn nextSeq(self: *Editor) u64 {
         const s = self.next_cursor_seq;
         self.next_cursor_seq +%= 1;
         if (self.next_cursor_seq == 0) self.next_cursor_seq = 1;
