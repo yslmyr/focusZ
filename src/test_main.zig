@@ -1638,3 +1638,137 @@ test "lsp acceptCompletion replaces prefix across all cursors in 1 undo step" {
     try std.testing.expectEqualStrings("pr + pr + pr", buffer.copyRange(0, buffer.len, &out));
     try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
 }
+
+test "multi-cursor empty-caret copy deduplicates same-line cursors and cuts uniquely" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "aaa\nbbb\nccc\nddd");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer a.clipboard_meta.deinit(alloc);
+    defer a.deferred.deinit(alloc);
+    defer a.workspace.slots.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &ed });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &ed;
+
+    // 2 empty cursors on line 1 ("bbb": bytes 4..7) + 1 empty cursor on line 2 ("ccc": bytes 8..11)
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 5, .anchor = 5, .seq = 1 },
+        .{ .cursor = 7, .anchor = 7, .seq = 2 },
+        .{ .cursor = 9, .anchor = 9, .seq = 3 },
+    };
+    try ed.setCursors(&cs, 0, 2);
+
+    var payload = try editor_manager.computeCopyPayload(&ed, &buffer, alloc);
+    defer payload.deinit(alloc);
+    try std.testing.expect(payload.whole_line);
+    try std.testing.expectEqual(@as(usize, 2), payload.segments.len);
+    try std.testing.expectEqualStrings("bbb", payload.segments[0]);
+    try std.testing.expectEqualStrings("ccc", payload.segments[1]);
+    try std.testing.expectEqualStrings("bbb\nccc\n", payload.text);
+
+    editor_manager.doCut(a, null);
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("aaa\nddd", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expect(a.clipboard_meta.last_copy_whole_line);
+    try std.testing.expectEqual(@as(usize, 2), a.clipboard_meta.last_copy_segments.len);
+
+    try ed.undo();
+    try std.testing.expectEqualStrings("aaa\nbbb\nccc\nddd", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+}
+
+test "multi-cursor paste distributes 1:1 on matching line count including trailing CRLF" {
+    const alloc = std.testing.allocator;
+    // External 1:1 distribution with trailing CRLF (3 segments for 3 cursors)
+    {
+        var buffer = try Buffer.init(alloc, "[] [] []");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 1, .anchor = 1, .seq = 1 },
+            .{ .cursor = 4, .anchor = 4, .seq = 2 },
+            .{ .cursor = 7, .anchor = 7, .seq = 3 },
+        };
+        try ed.setCursors(&cs, 0, 2);
+        try editor_manager.applyPasteText(&ed, &buffer, "foo\r\nbar\r\nbaz\r\n", null);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("[foo] [bar] [baz]", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+    }
+    // Mismatched line count falls back to full paste at each cursor
+    {
+        var buffer = try Buffer.init(alloc, "a b c");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 },
+            .{ .cursor = 2, .anchor = 2, .seq = 2 },
+            .{ .cursor = 4, .anchor = 4, .seq = 3 },
+        };
+        try ed.setCursors(&cs, 0, 2);
+        try editor_manager.applyPasteText(&ed, &buffer, "X\nY", null);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("X\nYa X\nYb X\nYc", buffer.copyRange(0, buffer.len, &out));
+    }
+    // Internal multi-line segment match preserves segment boundaries over '\n' count
+    {
+        var buffer = try Buffer.init(alloc, "11 22");
+        defer buffer.deinit();
+        var ed = Editor.init(alloc, &buffer);
+        defer ed.deinit();
+        var meta: App.ClipboardMeta = .{};
+        defer meta.deinit(alloc);
+        meta.last_copy_text = try alloc.dupe(u8, "a\nb\nc");
+        meta.last_copy_segments = try alloc.alloc([]u8, 2);
+        meta.last_copy_segments[0] = try alloc.dupe(u8, "a\nb");
+        meta.last_copy_segments[1] = try alloc.dupe(u8, "c");
+        meta.last_copy_whole_line = false;
+
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 2, .anchor = 0, .seq = 1 },
+            .{ .cursor = 5, .anchor = 3, .seq = 2 },
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try editor_manager.applyPasteText(&ed, &buffer, "a\nb\nc", &meta);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("a\nb c", buffer.copyRange(0, buffer.len, &out));
+    }
+}
+
+test "single-cursor whole-line copy pastes above current line keeping column" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "abc\nxyz");
+    defer buffer.deinit();
+    var ed = Editor.init(alloc, &buffer);
+    defer ed.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer a.clipboard_meta.deinit(alloc);
+    defer a.deferred.deinit(alloc);
+    defer a.workspace.slots.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &ed });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &ed;
+
+    ed.setSinglePos(1); // line 0, col 1 ("a|bc\nxyz")
+    editor_manager.doCopy(a);
+    try std.testing.expect(a.clipboard_meta.last_copy_whole_line);
+    try std.testing.expectEqualStrings("abc\n", a.clipboard_meta.last_copy_text);
+
+    ed.setSinglePos(6); // line 1, col 2 ("xy|z")
+    try editor_manager.applyPasteText(&ed, &buffer, a.clipboard_meta.last_copy_text, &a.clipboard_meta);
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("abc\nabc\nxyz", buffer.copyRange(0, buffer.len, &out));
+    try std.testing.expectEqual(@as(usize, 10), ed.primary().cursor);
+    try std.testing.expectEqual(@as(usize, 2), ed.primary().desired_col);
+}

@@ -833,30 +833,144 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     } else |_| {}
 }
 
-// ---- copy/cut/paste (focus: no selection copies/cuts the whole line) ----
-/// Copy the selection — or, with no selection, the WHOLE current line (focus
-/// semantics) — to the clipboard, exactly sized. Returns the copied byte
-/// range so doCut can delete exactly what was copied (architecture review
-/// 2026-09-26, B5: doCopy/doCut shared front half).
-pub fn copyRangeToClipboard(a: *App) struct { start: usize, end: usize } {
-    var start: usize = undefined;
-    var end: usize = undefined;
-    if (a.workspace.editor.hasSelection()) {
-        const sel = a.workspace.editor.selection();
-        start = sel.start;
-        end = sel.end;
-    } else {
-        const lr = a.workspace.editor.currentLineRange(a.workspace.buffer);
-        start = lr.start;
-        end = lr.end;
+// ---- copy/cut/paste (VS Code multi-cursor + whole-line semantics) ----
+pub const CopyRange = struct { start: usize, end: usize };
+
+pub const CopyPayload = struct {
+    text: []u8,
+    segments: [][]u8,
+    ranges: []CopyRange,
+    whole_line: bool,
+
+    pub fn deinit(self: *CopyPayload, alloc: std.mem.Allocator) void {
+        if (self.text.len > 0) alloc.free(self.text);
+        for (self.segments) |seg| alloc.free(seg);
+        if (self.segments.len > 0) alloc.free(self.segments);
+        if (self.ranges.len > 0) alloc.free(self.ranges);
+        self.* = .{
+            .text = &.{},
+            .segments = &.{},
+            .ranges = &.{},
+            .whole_line = false,
+        };
     }
-    // Exact-size copy: the fixed 64KB stack buffer silently truncated
-    // bigger selections (adversarial review r2, P0-4).
-    const text = a.allocator.alloc(u8, end - start) catch return .{ .start = start, .end = start };
-    defer a.allocator.free(text);
-    const copied = a.workspace.buffer.copyRange(start, end, text);
-    clipboardCopy(a, copied);
-    return .{ .start = start, .end = end };
+};
+
+/// Build multi-cursor clipboard payload:
+/// - Any non-empty selection across cursors -> extract each cursor's range,
+///   joined by '\n' (`whole_line = false`).
+/// - All empty carets -> VS Code whole-line copy deduplicated by unique line
+///   (`whole_line = true`, `segments` hold line contents without EOL, `text`
+///   ends each line with '\n', `ranges` hold line byte spans including EOL).
+pub fn computeCopyPayload(ed: *const Editor, buf: *const Buffer, alloc: std.mem.Allocator) !CopyPayload {
+    const all = ed.allCursors();
+    if (ed.hasAnySelection()) {
+        const segments = try alloc.alloc([]u8, all.len);
+        var built: usize = 0;
+        errdefer {
+            for (segments[0..built]) |seg| alloc.free(seg);
+            alloc.free(segments);
+        }
+        const ranges = try alloc.alloc(CopyRange, all.len);
+        errdefer alloc.free(ranges);
+
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        defer joined.deinit(alloc);
+
+        for (all, 0..) |cp, i| {
+            const s = cp.start();
+            const e = cp.end();
+            ranges[i] = .{ .start = s, .end = e };
+            const seg = try alloc.alloc(u8, e - s);
+            _ = buf.copyRange(s, e, seg);
+            segments[i] = seg;
+            built += 1;
+            if (i > 0) try joined.append(alloc, '\n');
+            try joined.appendSlice(alloc, seg);
+        }
+        const text = try joined.toOwnedSlice(alloc);
+        return .{
+            .text = text,
+            .segments = segments,
+            .ranges = ranges,
+            .whole_line = false,
+        };
+    }
+
+    // All empty carets: deduplicate lines in ascending cursor order.
+    var line_indices_stack: [64]usize = undefined;
+    var line_indices_heap: ?[]usize = null;
+    defer if (line_indices_heap) |h| alloc.free(h);
+    const unique_lines_buf: []usize = if (all.len <= 64) line_indices_stack[0..all.len] else blk: {
+        line_indices_heap = try alloc.alloc(usize, all.len);
+        break :blk line_indices_heap.?;
+    };
+    var ulen: usize = 0;
+    for (all) |cp| {
+        const ln = buf.byteToLineCol(cp.cursor).line;
+        if (ulen == 0 or unique_lines_buf[ulen - 1] != ln) {
+            unique_lines_buf[ulen] = ln;
+            ulen += 1;
+        }
+    }
+
+    const unique_lines = unique_lines_buf[0..ulen];
+    const segments = try alloc.alloc([]u8, unique_lines.len);
+    var built: usize = 0;
+    errdefer {
+        for (segments[0..built]) |seg| alloc.free(seg);
+        alloc.free(segments);
+    }
+    const ranges = try alloc.alloc(CopyRange, unique_lines.len);
+    errdefer alloc.free(ranges);
+
+    var joined: std.ArrayListUnmanaged(u8) = .empty;
+    defer joined.deinit(alloc);
+
+    for (unique_lines, 0..) |ln, k| {
+        const lstart = buf.lineColToByte(ln, 0);
+        const no_nl = buf.lineLenNoNewline(ln);
+        const has_nl = (ln + 1 < buf.lineCount());
+        const lend = lstart + no_nl + @as(usize, if (has_nl) 1 else 0);
+        ranges[k] = .{ .start = lstart, .end = lend };
+        const seg = try alloc.alloc(u8, no_nl);
+        _ = buf.copyRange(lstart, lstart + no_nl, seg);
+        segments[k] = seg;
+        built += 1;
+        try joined.appendSlice(alloc, seg);
+        try joined.append(alloc, '\n');
+    }
+    const text = try joined.toOwnedSlice(alloc);
+    return .{
+        .text = text,
+        .segments = segments,
+        .ranges = ranges,
+        .whole_line = true,
+    };
+}
+
+fn storeCopyMeta(a: *App, payload: *CopyPayload) void {
+    a.clipboard_meta.deinit(a.allocator);
+    a.clipboard_meta = .{
+        .last_copy_text = payload.text,
+        .last_copy_segments = payload.segments,
+        .last_copy_whole_line = payload.whole_line,
+    };
+    if (payload.ranges.len > 0) a.allocator.free(payload.ranges);
+    payload.* = .{
+        .text = &.{},
+        .segments = &.{},
+        .ranges = &.{},
+        .whole_line = false,
+    };
+}
+
+pub fn copyRangeToClipboard(a: *App) CopyRange {
+    var payload = computeCopyPayload(a.workspace.editor, a.workspace.buffer, a.allocator) catch return .{ .start = 0, .end = 0 };
+    const ret = if (payload.ranges.len > 0) payload.ranges[0] else CopyRange{ .start = 0, .end = 0 };
+    clipboardCopy(a, payload.text);
+    storeCopyMeta(a, &payload);
+    return ret;
 }
 
 pub fn doCopy(a: *App) void {
@@ -864,23 +978,232 @@ pub fn doCopy(a: *App) void {
 }
 
 pub fn doCut(a: *App, hwnd: w.HWND) void {
-    const range = copyRangeToClipboard(a);
-    a.workspace.editor.deleteRangePublic(range.start, range.end) catch {};
+    var payload = computeCopyPayload(a.workspace.editor, a.workspace.buffer, a.allocator) catch return;
+    clipboardCopy(a, payload.text);
+    const ed = a.workspace.editor;
+    const buf = a.workspace.buffer;
+    const all = ed.allCursors();
+    var plans_stack: [64]Editor.CursorEditPlan = undefined;
+    var plans_heap: ?[]Editor.CursorEditPlan = null;
+    defer if (plans_heap) |h| ed.allocator.free(h);
+    const plans: ?[]Editor.CursorEditPlan = if (all.len <= 64) plans_stack[0..all.len] else blk: {
+        plans_heap = ed.allocator.alloc(Editor.CursorEditPlan, all.len) catch null;
+        break :blk plans_heap;
+    };
+    if (plans) |ps| {
+        if (!payload.whole_line) {
+            for (all, 0..) |cp, i| {
+                const s = cp.start();
+                ps[i] = .{ .del_start = s, .del_end = cp.end(), .new_cursor = s, .new_anchor = s };
+            }
+        } else {
+            for (all, 0..) |cp, i| {
+                const ln = buf.byteToLineCol(cp.cursor).line;
+                const lstart = buf.lineColToByte(ln, 0);
+                const last_on_line = (i + 1 == all.len) or (buf.byteToLineCol(all[i + 1].cursor).line != ln);
+                const lend = if (last_on_line) blk: {
+                    const no_nl = buf.lineLenNoNewline(ln);
+                    const has_nl = (ln + 1 < buf.lineCount());
+                    break :blk lstart + no_nl + @as(usize, if (has_nl) 1 else 0);
+                } else lstart;
+                ps[i] = .{ .del_start = lstart, .del_end = lend, .new_cursor = lstart, .new_anchor = lstart };
+            }
+        }
+        ed.applyEditAcrossCursors(buf, ps) catch {};
+    }
+    storeCopyMeta(a, &payload);
     afterEdit(a, hwnd);
+}
+
+pub fn doCutLineSide(a: *App, hwnd: w.HWND, to_end: bool) void {
+    const ed = a.workspace.editor;
+    const buf = a.workspace.buffer;
+    const all = ed.allCursors();
+    var segments = a.allocator.alloc([]u8, all.len) catch {
+        if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
+        afterEdit(a, hwnd);
+        return;
+    };
+    var built: usize = 0;
+    errdefer {
+        for (segments[0..built]) |seg| a.allocator.free(seg);
+        a.allocator.free(segments);
+    }
+    var joined: std.ArrayListUnmanaged(u8) = .empty;
+    defer joined.deinit(a.allocator);
+
+    for (all, 0..) |cp, i| {
+        var s: usize = cp.start();
+        var e: usize = cp.end();
+        if (s == e) {
+            const lc = buf.byteToLineCol(cp.cursor);
+            if (to_end) {
+                var lend = buf.lineColToByte(lc.line, std.math.maxInt(usize));
+                if (lend > 0 and lend < buf.len and buf.atByte(lend - 1) == '\r' and buf.atByte(lend) == '\n') {
+                    lend -= 1;
+                }
+                s = cp.cursor;
+                e = if (lend > cp.cursor) lend else cp.cursor;
+            } else {
+                const lstart = buf.lineColToByte(lc.line, 0);
+                s = if (lstart < cp.cursor) lstart else cp.cursor;
+                e = cp.cursor;
+            }
+        }
+        const seg = a.allocator.alloc(u8, e - s) catch {
+            for (segments[0..built]) |sg| a.allocator.free(sg);
+            a.allocator.free(segments);
+            if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
+            afterEdit(a, hwnd);
+            return;
+        };
+        _ = buf.copyRange(s, e, seg);
+        segments[i] = seg;
+        built += 1;
+        if (i > 0) joined.append(a.allocator, '\n') catch {};
+        joined.appendSlice(a.allocator, seg) catch {};
+    }
+    const text = joined.toOwnedSlice(a.allocator) catch {
+        for (segments[0..built]) |sg| a.allocator.free(sg);
+        a.allocator.free(segments);
+        if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
+        afterEdit(a, hwnd);
+        return;
+    };
+    clipboardCopy(a, text);
+    a.clipboard_meta.deinit(a.allocator);
+    a.clipboard_meta = .{
+        .last_copy_text = text,
+        .last_copy_segments = segments,
+        .last_copy_whole_line = false,
+    };
+    if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
+    afterEdit(a, hwnd);
+}
+
+/// Pure multi-cursor paste engine (LF-normalizes `\r\n`, then applies VS Code rules:
+/// internal segment match, external line-count 1:1 distribution incl. trailing EOL,
+/// single-cursor whole-line paste-above keeping column, or full-text broadcast).
+pub fn applyPasteText(
+    ed: *Editor,
+    buf: *const Buffer,
+    raw_text: []const u8,
+    meta: ?*const App.ClipboardMeta,
+) !void {
+    if (raw_text.len == 0) return;
+
+    var stripped_owned: ?[]u8 = null;
+    defer if (stripped_owned) |h| ed.allocator.free(h);
+    const text: []const u8 = if (std.mem.indexOfScalar(u8, raw_text, '\r') != null) blk: {
+        const copy = try ed.allocator.dupe(u8, raw_text);
+        stripped_owned = copy;
+        const r = stripCrlf(copy);
+        break :blk copy[0..r.len];
+    } else raw_text;
+    if (text.len == 0) return;
+
+    const all = ed.allCursors();
+    const n = all.len;
+    const internal_match = if (meta) |m|
+        m.last_copy_text.len > 0 and std.mem.eql(u8, text, m.last_copy_text)
+    else
+        false;
+
+    var plans_stack: [64]Editor.CursorEditPlan = undefined;
+    var plans_heap: ?[]Editor.CursorEditPlan = null;
+    defer if (plans_heap) |h| ed.allocator.free(h);
+    const plans: []Editor.CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
+        plans_heap = try ed.allocator.alloc(Editor.CursorEditPlan, n);
+        break :blk plans_heap.?;
+    };
+
+    // Case C: single empty cursor + internal whole-line copy -> paste above current line, keeping column.
+    if (n == 1 and all[0].isEmpty() and internal_match and meta.?.last_copy_whole_line) {
+        var extra_nl_buf: ?[]u8 = null;
+        defer if (extra_nl_buf) |h| ed.allocator.free(h);
+        const ins_line: []const u8 = if (text[text.len - 1] == '\n') text else blk: {
+            const b = try ed.allocator.alloc(u8, text.len + 1);
+            @memcpy(b[0..text.len], text);
+            b[text.len] = '\n';
+            extra_nl_buf = b;
+            break :blk b;
+        };
+        const lc = buf.byteToLineCol(all[0].cursor);
+        const lstart = buf.lineColToByte(lc.line, 0);
+        plans[0] = .{
+            .del_start = lstart,
+            .del_end = lstart,
+            .insert = ins_line,
+            .new_cursor = all[0].cursor + ins_line.len,
+            .new_anchor = all[0].cursor + ins_line.len,
+            .new_desired_col = lc.col,
+        };
+        try ed.applyEditAcrossCursors(buf, plans);
+        return;
+    }
+
+    // Case A: internal multi-cursor exact match.
+    if (n > 1 and internal_match and meta.?.last_copy_segments.len == n) {
+        for (all, 0..) |cp, i| {
+            const seg = meta.?.last_copy_segments[i];
+            const s = cp.start();
+            plans[i] = .{
+                .del_start = s,
+                .del_end = cp.end(),
+                .insert = seg,
+                .new_cursor = s + seg.len,
+                .new_anchor = s + seg.len,
+            };
+        }
+        try ed.applyEditAcrossCursors(buf, plans);
+        return;
+    }
+
+    // Case B: external line-count 1:1 distribution (ignoring one trailing EOL from Excel/whole-line copy).
+    if (n > 1) {
+        const effective = if (text.len > 0 and text[text.len - 1] == '\n') text[0 .. text.len - 1] else text;
+        var line_count: usize = 1;
+        for (effective) |ch| {
+            if (ch == '\n') line_count += 1;
+        }
+        if (line_count == n) {
+            var it = std.mem.splitScalar(u8, effective, '\n');
+            var i: usize = 0;
+            while (it.next()) |seg| : (i += 1) {
+                const s = all[i].start();
+                plans[i] = .{
+                    .del_start = s,
+                    .del_end = all[i].end(),
+                    .insert = seg,
+                    .new_cursor = s + seg.len,
+                    .new_anchor = s + seg.len,
+                };
+            }
+            try ed.applyEditAcrossCursors(buf, plans);
+            return;
+        }
+    }
+
+    // Case D: fallback broadcast full text to every cursor.
+    for (all, 0..) |cp, i| {
+        const s = cp.start();
+        plans[i] = .{
+            .del_start = s,
+            .del_end = cp.end(),
+            .insert = text,
+            .new_cursor = s + text.len,
+            .new_anchor = s + text.len,
+        };
+    }
+    try ed.applyEditAcrossCursors(buf, plans);
 }
 
 pub fn doPaste(a: *App, hwnd: w.HWND) void {
     const text0 = clipboardPaste(a, a.allocator) orelse return;
     defer a.allocator.free(text0);
     if (text0.len > 0) {
-        // Buffers are LF-normalized : collapse clipboard CRLF pairs so
-        // pasting can't reintroduce stray CR bytes into the buffer.
-        const r = stripCrlf(text0);
-        const text = text0[0..r.len];
-        if (text.len > 0) {
-            a.workspace.editor.insertText(text) catch {};
-            afterEdit(a, hwnd);
-        }
+        applyPasteText(a.workspace.editor, a.workspace.buffer, text0, &a.clipboard_meta) catch {};
+        afterEdit(a, hwnd);
     }
 }
 
@@ -1174,6 +1497,7 @@ pub fn cleanupGlobals(a: *App) void {
         alloc.free(@constCast(a.palette.project_list));
         a.palette.project_list = &.{};
     }
+    a.clipboard_meta.deinit(alloc);
 }
 
 /// Save-as dialog; returns a heap path the caller owns, or null.

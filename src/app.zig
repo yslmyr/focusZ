@@ -570,8 +570,22 @@ pub const App = struct {
     /// mouse_move so drawConfirmDialog can lift the hovered button - focus
     /// draw_button's is_hovering_over state.
     confirm_hover: usize = std.math.maxInt(usize),
-
+    /// QPC frequency is constant; cache it (avoids a syscall per frame).
     qpc_freq: u64 = 0,
+    clipboard_meta: ClipboardMeta = .{},
+
+    pub const ClipboardMeta = struct {
+        last_copy_text: []u8 = &.{},
+        last_copy_segments: [][]u8 = &.{},
+        last_copy_whole_line: bool = false,
+
+        pub fn deinit(self: *ClipboardMeta, alloc: std.mem.Allocator) void {
+            if (self.last_copy_text.len > 0) alloc.free(self.last_copy_text);
+            for (self.last_copy_segments) |seg| alloc.free(seg);
+            if (self.last_copy_segments.len > 0) alloc.free(self.last_copy_segments);
+            self.* = .{};
+        }
+    };
 
     pub fn tab_size_spaces(self: *const App) []const u8 {
         return switch (self.painter.tab_size) {
@@ -581,5 +595,5 @@ pub const App = struct {
             8 => "        ",
             else => "    ",
         };
-    } // QPC frequency is constant; cache it (avoids a syscall per frame)
+    }
 };

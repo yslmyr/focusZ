@@ -81,6 +81,7 @@ test "scroll frames match a clean repaint at fractional positions in both direct
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -240,6 +241,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -1422,6 +1424,7 @@ test "overlay and palette input fields accept clipboard paste" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -1563,6 +1566,7 @@ test "overlay input bar casts a shadow and border above the editor" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -1641,6 +1645,7 @@ test "copy never scrolls the viewport (half-visible caret line)" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -1703,6 +1708,7 @@ test "arrow-key cursor follow starts a tween that survives afterEdit" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -1805,6 +1811,7 @@ test "last line is fully visible at max scroll" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -1854,6 +1861,7 @@ test "replace all swaps every occurrence and is undoable" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }
@@ -3256,6 +3264,7 @@ test "armed save_conflict owns the keyboard like its siblings" {
     var app_local: App = .{};
     const a: *App = &app_local;
     defer {
+        app_local.clipboard_meta.deinit(app_local.allocator);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
     }

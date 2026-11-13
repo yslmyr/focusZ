@@ -381,16 +381,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .delete_to_start_of_line => a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {},
         .delete_to_end_of_line => a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {},
-        .cut_to_start_of_line => {
-            var buf: [64 * 1024]u8 = undefined;
-            const text = a.workspace.editor.cutToLineStart(a.workspace.buffer, &buf) catch return;
-            editor_manager.clipboardCopy(a, text);
-        },
-        .cut_to_end_of_line => {
-            var buf: [64 * 1024]u8 = undefined;
-            const text = a.workspace.editor.cutToLineEnd(a.workspace.buffer, &buf) catch return;
-            editor_manager.clipboardCopy(a, text);
-        },
+        .cut_to_start_of_line => editor_manager.doCutLineSide(a, hwnd, false),
+        .cut_to_end_of_line => editor_manager.doCutLineSide(a, hwnd, true),
 
         // ---- font ----
         .increase_font_size => {
