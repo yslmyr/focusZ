@@ -152,16 +152,16 @@ fn chordAction(prefix: ChordPrefix, key: KeyCode) ?commands.CommandId {
 /// The editors scope: focus's config/default.focus-config keymap. Order matters
 /// only for Shift+F8 (must beat the Shift-agnostic plain F8 row).
 pub const editors_defaults = [_]KeyMapping{
-    // Ctrl+Alt+Shift+Arrows: switch panes
-    ctrlAltShift(.arrow_left, .switch_to_left_pane),
-    ctrlAltShift(.arrow_right, .switch_to_right_pane),
-    ctrlAltShift(.arrow_up, .switch_to_top_pane),
-    ctrlAltShift(.arrow_down, .switch_to_bottom_pane),
-    // Ctrl+Alt: project / occurrences / viewport scroll / new instance
+    // Ctrl+Alt+Shift+Arrows: VS Code column box selection
+    ctrlAltShift(.arrow_left, .column_select_left),
+    ctrlAltShift(.arrow_right, .column_select_right),
+    ctrlAltShift(.arrow_up, .column_select_up),
+    ctrlAltShift(.arrow_down, .column_select_down),
+    // Ctrl+Alt: project / occurrences / multi-cursor / viewport scroll / new instance
     ctrlAlt(@as(KeyCode, @fromBackingInt(@intCast('P'))), .switch_to_project),
     ctrlAlt(@as(KeyCode, @fromBackingInt(@intCast('A'))), .select_all_occurrences),
-    ctrlAlt(.arrow_up, .scroll_viewport_up),
-    ctrlAlt(.arrow_down, .scroll_viewport_down),
+    ctrlAlt(.arrow_up, .create_cursor_above),
+    ctrlAlt(.arrow_down, .create_cursor_below),
     ctrlAlt(.arrow_left, .scroll_viewport_left),
     ctrlAlt(.arrow_right, .scroll_viewport_right),
     ctrlAlt(@as(KeyCode, @fromBackingInt(@intCast('N'))), .open_another_editor_instance),
@@ -171,11 +171,12 @@ pub const editors_defaults = [_]KeyMapping{
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('F'))), .search_in_project),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('D'))), .duplicate_lines),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('J'))), .join_lines_no_spaces_in_between),
+    ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('K'))), .delete_line),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('A'))), .select_all_occurrences),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('O'))), .navigate_to_file_from_root),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('P'))), .show_commands),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('W'))), .close_pane),
-    ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('L'))), .toggle_expand),
+    ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('L'))), .select_all_occurrences),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('T'))), .reopen_closed_editor),
     ctrlShift(@as(KeyCode, @fromBackingInt(@intCast('N'))), .create_new_file_in_side_pane),
     ctrlShift(.oem_comma, .duplicate_editor),
@@ -200,7 +201,7 @@ pub const editors_defaults = [_]KeyMapping{
     ctrl(@as(KeyCode, @fromBackingInt(@intCast('O'))), .navigate_to_file),
     ctrl(@as(KeyCode, @fromBackingInt(@intCast('N'))), .create_new_file),
     ctrl(@as(KeyCode, @fromBackingInt(@intCast('J'))), .join_lines),
-    ctrl(@as(KeyCode, @fromBackingInt(@intCast('U'))), .change_case_cycle),
+    ctrl(@as(KeyCode, @fromBackingInt(@intCast('U'))), .cursor_undo),
     ctrl(@as(KeyCode, @fromBackingInt(@intCast('L'))), .select_line),
     ctrl(@as(KeyCode, @fromBackingInt(@intCast('M'))), .jump_to_matching_bracket),
     ctrl(@as(KeyCode, @fromBackingInt(@intCast('B'))), .toggle_build_panel),
@@ -224,6 +225,7 @@ pub const editors_defaults = [_]KeyMapping{
     ctrl(.delete, .delete_right_by_character_type_fast),
     ctrl(.enter, .new_line_below_without_breaking),
     // Alt+Shift
+    altShift(@as(KeyCode, @fromBackingInt(@intCast('A'))), .toggle_block_comment),
     altShift(@as(KeyCode, @fromBackingInt(@intCast('I'))), .add_cursors_to_line_ends),
     altShift(@as(KeyCode, @fromBackingInt(@intCast('L'))), .toggle_line_numbers),
     altShift(.arrow_up, .create_cursor_above),
@@ -231,6 +233,8 @@ pub const editors_defaults = [_]KeyMapping{
     altShift(@as(KeyCode, @fromBackingInt(@intCast('W'))), .close_other_panes),
     altShift(@as(KeyCode, @fromBackingInt(@intCast('N'))), .open_another_editor_instance),
     // Alt
+    alt(.arrow_up, .move_selected_lines_up),
+    alt(.arrow_down, .move_selected_lines_down),
     alt(@as(KeyCode, @fromBackingInt(@intCast('X'))), .show_commands),
     alt(@as(KeyCode, @fromBackingInt(@intCast('F'))), .search_in_buffer_dropdown_mode),
     alt(.f4, .quit),
@@ -247,8 +251,9 @@ pub const editors_defaults = [_]KeyMapping{
     alt(.page_down, .scroll_viewport_down_fast),
     alt(.oem_minus, .cursor_go_back),
     alt(.oem_plus, .cursor_go_forward),
-    // no modifiers (Shift deliberately ignored, except Shift+F8 first)
+    // no modifiers (Shift deliberately ignored, except Shift+F8 / Shift+Tab first)
     .{ .combo = .{ .key = .f8, .shift = true }, .action = .go_to_previous_build_error },
+    .{ .combo = .{ .key = .tab, .shift = true }, .action = .unindent },
     plain(.f11, .toggle_fullscreen),
     plain(.f8, .go_to_next_build_error),
     // LSP: goto definition + manual completion trigger. commands.zig's
@@ -261,7 +266,7 @@ pub const editors_defaults = [_]KeyMapping{
     // newline path) while doing nothing outside the files overlay - the
     // editor could not break a line at all (adversarial review r2, 0.1).
     plain(.enter, .break_line),
-    plain(.tab, .focus_next_ui_element),
+    plain(.tab, .indent_or_go_to_next_tabstop),
     plain(.delete, .delete_right_char),
     // Plain arrows: the keymap never bound them, so they fell through to the
     // legacy VK switch — two dispatch paths for the same key, and the
@@ -578,4 +583,46 @@ test "build key bindings run build commands, palette and dialog scopes are separ
     // dialog scope: Esc cancels, Enter takes the default answer
     try t.expectEqual(commands.CommandId.escape, km.mapEventToAction(.dialog, press(.{}, .escape, .{})).action.?);
     try t.expectEqual(commands.CommandId.open_entry, km.mapEventToAction(.dialog, press(.{}, .enter, .{})).action.?);
+}
+
+test "Task 7: VS Code multi-cursor keybindings in editors scope" {
+    const t = std.testing;
+    var km = Keymap{};
+
+    // Tab / Shift+Tab in editors vs UI focus in palette/dialog
+    try t.expectEqual(commands.CommandId.indent_or_go_to_next_tabstop, km.mapEventToAction(.editors, press(.{}, .tab, .{})).action.?);
+    try t.expectEqual(commands.CommandId.unindent, km.mapEventToAction(.editors, press(.{}, .tab, .{ .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.switch_between_open_files, km.mapEventToAction(.editors, press(.{}, .tab, .{ .ctrl = true })).action.?);
+    try t.expectEqual(commands.CommandId.focus_previous_ui_element, km.mapEventToAction(.editors, press(.{}, .tab, .{ .ctrl = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.focus_next_ui_element, km.mapEventToAction(.palette, press(.{}, .tab, .{})).action.?);
+    try t.expectEqual(commands.CommandId.focus_next_ui_element, km.mapEventToAction(.dialog, press(.{}, .tab, .{})).action.?);
+
+    // Ctrl+Shift+L -> select_all_occurrences
+    try t.expectEqual(commands.CommandId.select_all_occurrences, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('L'), .{ .ctrl = true, .shift = true })).action.?);
+
+    // Ctrl+Alt+Up/Down & Alt+Shift+Up/Down & Ctrl+Shift+Up/Down -> multi-cursor add above/below
+    try t.expectEqual(commands.CommandId.create_cursor_above, km.mapEventToAction(.editors, press(.{}, .arrow_up, .{ .ctrl = true, .alt = true })).action.?);
+    try t.expectEqual(commands.CommandId.create_cursor_below, km.mapEventToAction(.editors, press(.{}, .arrow_down, .{ .ctrl = true, .alt = true })).action.?);
+    try t.expectEqual(commands.CommandId.create_cursor_above, km.mapEventToAction(.editors, press(.{}, .arrow_up, .{ .alt = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.create_cursor_below, km.mapEventToAction(.editors, press(.{}, .arrow_down, .{ .alt = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.create_cursor_above, km.mapEventToAction(.editors, press(.{}, .arrow_up, .{ .ctrl = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.create_cursor_below, km.mapEventToAction(.editors, press(.{}, .arrow_down, .{ .ctrl = true, .shift = true })).action.?);
+
+    // Ctrl+Alt+Shift+Arrows -> column_select_*
+    try t.expectEqual(commands.CommandId.column_select_up, km.mapEventToAction(.editors, press(.{}, .arrow_up, .{ .ctrl = true, .alt = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.column_select_down, km.mapEventToAction(.editors, press(.{}, .arrow_down, .{ .ctrl = true, .alt = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.column_select_left, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{ .ctrl = true, .alt = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.column_select_right, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{ .ctrl = true, .alt = true, .shift = true })).action.?);
+
+    // Ctrl+U -> cursor_undo, Ctrl+Shift+U -> change_case_cycle
+    try t.expectEqual(commands.CommandId.cursor_undo, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('U'), .{ .ctrl = true })).action.?);
+    try t.expectEqual(commands.CommandId.change_case_cycle, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('U'), .{ .ctrl = true, .shift = true })).action.?);
+
+    // Ctrl+Shift+K -> delete_line (Ctrl+K stays cut_to_end_of_line), Shift+Alt+A -> toggle_block_comment
+    try t.expectEqual(commands.CommandId.delete_line, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('K'), .{ .ctrl = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.cut_to_end_of_line, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('K'), .{ .ctrl = true })).action.?);
+    try t.expectEqual(commands.CommandId.toggle_block_comment, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('A'), .{ .alt = true, .shift = true })).action.?);
+
+    // Focus Ctrl+Y retained
+    try t.expectEqual(commands.CommandId.move_selection_to_next_word, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('Y'), .{ .ctrl = true })).action.?);
 }

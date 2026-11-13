@@ -70,19 +70,12 @@ const qpcFreqCached = viewport.qpcFreqCached;
 
 // ---- editors widget events ----------------
 
-/// TEXT_INPUT for the editor buffer: Tab inserts one indent unit, printable
-/// characters go through the auto-close/insert path (focus editors.jai).
+/// TEXT_INPUT for the editor buffer: printable characters go through the
+/// auto-close/insert path (focus editors.jai); Tab/Shift+Tab run via keymap
+/// on VK_TAB so Windows' 0x09 WM_CHAR echo is ignored here alongside 0x0D.
 pub fn handleText(a: *App, cp: u16) bool {
     const hwnd = a.window.hwnd;
-    // Tab inserts one indent unit (Tab used to be swallowed - Ctrl+Tab
-    // switched buffers, plain Tab did nothing at all).
-    if (cp == 0x09) {
-        a.workspace.editor.insertText(a.tab_size_spaces()) catch {};
-        editor_manager.afterEdit(a, hwnd);
-        return true;
-    }
-    // Ignore control chars except tab (handled above; backspace arrives as a
-    // key event).
+    // Ignore control chars (Tab 0x09, Enter 0x0D, Backspace 0x08 arrive as key events).
     if (cp >= 0x20 and cp != 0x7F) {
         var buf: [4]u8 = undefined;
         if (a.window.surrogate_combiner.feed(cp, &buf)) |s| {
@@ -228,23 +221,23 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
     const vk = ev.vk;
     if (ev.mods.alt and a.overlay.kind == .none) {
         switch (vk) {
-            'X' => {
+            'X' => if (!ev.mods.ctrl and !ev.mods.shift) {
                 a.palette.open(.commands);
                 return true;
             },
-            'D' => {
+            'D' => if (!ev.mods.ctrl and !ev.mods.shift) {
                 a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
                 editor_manager.afterEdit(a, hwnd);
                 return true;
             },
             'I' => {
-                if (ev.mods.shift) {
+                if (ev.mods.shift and !ev.mods.ctrl) {
                     a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer);
                     paint.invalidate(a, hwnd);
                     return true;
                 }
             },
-            'Z' => {
+            'Z' => if (!ev.mods.ctrl and !ev.mods.shift) {
                 a.layout.line_wrap = !a.layout.line_wrap;
                 a.painter.strip_salt +%= 0x9E3779B97F4A7C15; // wrap layout changed: new strip keys
                 clampScroll(
@@ -253,12 +246,12 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
                 paint.invalidate(a, hwnd);
                 return true;
             },
-            w.VK_UP => {
+            w.VK_UP => if (!ev.mods.ctrl and !ev.mods.shift) {
                 a.workspace.editor.moveLines(a.workspace.buffer, true) catch {};
                 editor_manager.afterEdit(a, hwnd);
                 return true;
             },
-            w.VK_DOWN => {
+            w.VK_DOWN => if (!ev.mods.ctrl and !ev.mods.shift) {
                 a.workspace.editor.moveLines(a.workspace.buffer, false) catch {};
                 editor_manager.afterEdit(a, hwnd);
                 return true;

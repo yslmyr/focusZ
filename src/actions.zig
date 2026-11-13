@@ -145,6 +145,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
     // dispatcher installs the triggering event's modifiers on a.input before
     // calling in, so a batched press/release pair cannot leak the wrong shift
     // state into the command.
+    // Non-column actions leave column box mode so a later Ctrl+Alt+Shift+Arrow
+    // starts from the updated caret instead of stale box bounds.
+    switch (action) {
+        .column_select_up, .column_select_down, .column_select_left, .column_select_right => {},
+        else => a.workspace.editor.col_sel = null,
+    }
     const shift = a.input.mods.shift;
     switch (action) {
 
@@ -274,6 +280,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .paste => editor_manager.doPaste(a, hwnd),
         .undo => a.workspace.editor.undo() catch {}, // flags surface in afterEdit (r6 P1-4)
         .redo => a.workspace.editor.redo() catch {},
+        .cursor_undo => a.workspace.editor.cursorUndo(a.workspace.buffer) catch {},
         .select_word => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
         .select_all => a.workspace.editor.selectAll(),
         .swap_selections => a.workspace.editor.swapSelections(),
@@ -560,6 +567,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .change_case_cycle => a.workspace.editor.changeCaseCycle(a.workspace.buffer) catch {},
         .add_cursors_to_line_ends => a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer),
         .add_cursors_to_line_starts => a.workspace.editor.addCursorsToLineStarts(a.workspace.buffer),
+        .column_select_up => viewport.columnSelectStep(a, .up),
+        .column_select_down => viewport.columnSelectStep(a, .down),
+        .column_select_left => viewport.columnSelectStep(a, .left),
+        .column_select_right => viewport.columnSelectStep(a, .right),
         .remove_additional_cursors => a.workspace.editor.clearExtraCursors(),
 
         // ---- line ops ----

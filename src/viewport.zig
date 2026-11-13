@@ -6,6 +6,7 @@ const std = @import("std");
 
 const render = @import("render.zig");
 const app_mod = @import("app.zig");
+const editor_mod = @import("editor.zig");
 
 const App = app_mod.App;
 const Pane = app_mod.Pane;
@@ -892,6 +893,249 @@ pub fn measurePrefixBytes(a: *App, line_start: usize, col: usize) f32 {
     };
     const n16 = render.toUtf16(slice, w16_dst);
     return a.renderer.measureUtf16(w16_dst, n16);
+}
+
+pub const ColumnDir = enum { up, down, left, right };
+
+fn hasMeasurer(a: *const App) bool {
+    if (a.renderer.backend == .d2d) return a.renderer.text_format != null;
+    return a.renderer.measure_graphics != null or a.renderer.graphics != null;
+}
+
+fn fallbackAdvance(a: *const App) f32 {
+    return if (a.viewport.char_advance > 0) a.viewport.char_advance else 8.0;
+}
+
+fn isWideFallbackCodepoint(cp: u21) bool {
+    return (cp >= 0x1100 and cp <= 0x115F) or
+        cp == 0x2329 or cp == 0x232A or
+        (cp >= 0x2E80 and cp <= 0xA4CF and cp != 0x303F) or
+        (cp >= 0xAC00 and cp <= 0xD7A3) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFE10 and cp <= 0xFE6F) or
+        (cp >= 0xFF00 and cp <= 0xFF60) or
+        (cp >= 0xFFE0 and cp <= 0xFFE6) or
+        (cp >= 0x1F300 and cp <= 0x1FAFF) or
+        (cp >= 0x20000 and cp <= 0x3FFFF);
+}
+
+fn fallbackCodepointWidth(adv: f32, cp: u21) f32 {
+    return if (isWideFallbackCodepoint(cp)) adv * 2.0 else adv;
+}
+
+fn snapUtf8Boundary(content: []const u8, byte_idx: usize) usize {
+    if (byte_idx >= content.len) return content.len;
+    var c = byte_idx;
+    while (c > 0 and (content[c] & 0xC0) == 0x80) : (c -= 1) {}
+    return c;
+}
+
+/// Measure horizontal pixel offset of `col_byte` from the start of `line`.
+pub fn lineByteToX(a: *App, line: usize, col_byte: usize) f32 {
+    const buf = a.workspace.buffer;
+    if (buf.lineCount() == 0) return 0.0;
+    const clamped_line = @min(line, buf.lineCount() - 1);
+    var line_buf: [8192]u8 = undefined;
+    var heap: ?[]u8 = null;
+    defer if (heap) |h| buf.allocator.free(h);
+    const content = buf.lineContentBig(clamped_line, &line_buf, &heap);
+    const col = snapUtf8Boundary(content, col_byte);
+    if (col == 0) return 0.0;
+    if (hasMeasurer(a)) {
+        const line_start = buf.lineColToByte(clamped_line, 0);
+        return measurePrefixBytes(a, line_start, col);
+    }
+    const adv = fallbackAdvance(a);
+    var px: f32 = 0.0;
+    var i: usize = 0;
+    while (i < col) {
+        const clen = std.unicode.utf8ByteSequenceLength(content[i]) catch 1;
+        const next_i = @min(col, i + clen);
+        const cp = std.unicode.utf8Decode(content[i..next_i]) catch 0xFFFD;
+        px += fallbackCodepointWidth(adv, cp);
+        i = next_i;
+    }
+    return px;
+}
+
+/// Inverse of `lineByteToX`: nearest UTF-8 boundary byte offset from `base_col` for horizontal `target_x`.
+pub fn xToLineByteFrom(a: *App, line: usize, base_col: usize, target_x: f32) usize {
+    const buf = a.workspace.buffer;
+    if (buf.lineCount() == 0) return 0;
+    const clamped_line = @min(line, buf.lineCount() - 1);
+    var line_buf: [8192]u8 = undefined;
+    var heap: ?[]u8 = null;
+    defer if (heap) |h| buf.allocator.free(h);
+    const content = buf.lineContentBig(clamped_line, &line_buf, &heap);
+    const base = snapUtf8Boundary(content, base_col);
+    if (target_x <= 0.0) return base;
+
+    if (hasMeasurer(a)) {
+        var w16: [8192]u16 = undefined;
+        var w16_heap: ?[]u16 = null;
+        defer if (w16_heap) |hh| a.allocator.free(hh);
+        const w16_dst: []u16 = if (content.len <= w16.len) w16[0..] else blk: {
+            const hh = a.allocator.alloc(u16, content.len) catch break :blk w16[0..];
+            w16_heap = hh;
+            break :blk hh;
+        };
+        const n16 = render.toUtf16(content, w16_dst);
+        var byte_pos: usize = base;
+        var i: usize = 0;
+        var byte_track: usize = 0;
+        while (i < n16 and byte_track < base) {
+            byte_track += render.utf16CodepointBytes(w16_dst, i);
+            i += render.utf16CodepointUnits(w16_dst, i);
+        }
+        var prev_end: f32 = 0.0;
+        while (i < n16) {
+            const units = render.utf16CodepointUnits(w16_dst, i);
+            const char_end = prev_end + a.renderer.measureUtf16(w16_dst[i..], units);
+            if (target_x < (prev_end + char_end) / 2.0) break;
+            byte_pos += render.utf16CodepointBytes(w16_dst, i);
+            prev_end = char_end;
+            i += units;
+        }
+        return byte_pos;
+    }
+
+    const adv = fallbackAdvance(a);
+    var prev_end: f32 = 0.0;
+    var byte_pos: usize = base;
+    while (byte_pos < content.len) {
+        const clen = std.unicode.utf8ByteSequenceLength(content[byte_pos]) catch 1;
+        const next_pos = @min(content.len, byte_pos + clen);
+        const cp = std.unicode.utf8Decode(content[byte_pos..next_pos]) catch 0xFFFD;
+        const cw = fallbackCodepointWidth(adv, cp);
+        if (target_x < prev_end + cw * 0.5) break;
+        prev_end += cw;
+        byte_pos = next_pos;
+    }
+    return byte_pos;
+}
+
+/// Nearest UTF-8 boundary byte offset from line start for horizontal `target_x`.
+pub fn xToLineByte(a: *App, line: usize, target_x: f32) usize {
+    return xToLineByteFrom(a, line, 0, target_x);
+}
+
+/// Project `ColumnBoxState` onto `[min_line..=max_line]` and update editor cursors.
+pub fn applyColumnBox(a: *App, st: editor_mod.ColumnBoxState) void {
+    const buf = a.workspace.buffer;
+    const ed = a.workspace.editor;
+    const max_line = buf.lineCount() -| 1;
+    const anc_line = @min(st.anchor_line, max_line);
+    const act_line = @min(st.active_line, max_line);
+    var l0 = @min(anc_line, act_line);
+    var l1 = @max(anc_line, act_line);
+    if (l1 - l0 + 1 > editor_mod.max_cursors) {
+        ed.cursor_limit_hit = true;
+        if (act_line >= anc_line) {
+            l1 = l0 + editor_mod.max_cursors - 1;
+        } else {
+            l0 = l1 - (editor_mod.max_cursors - 1);
+        }
+    }
+    const count = l1 - l0 + 1;
+    var stack: [64]editor_mod.CursorPos = undefined;
+    var heap: ?[]editor_mod.CursorPos = null;
+    defer if (heap) |h| a.allocator.free(h);
+    const out: []editor_mod.CursorPos = if (count <= stack.len) stack[0..count] else blk: {
+        heap = a.allocator.alloc(editor_mod.CursorPos, count) catch return;
+        break :blk heap.?;
+    };
+    for (0..count) |i| {
+        const ln = l0 + i;
+        const line_start = buf.lineColToByte(ln, 0);
+        const anc_col = xToLineByte(a, ln, st.anchor_px);
+        const act_col = xToLineByte(a, ln, st.active_px);
+        out[i] = .{
+            .cursor = line_start + act_col,
+            .anchor = line_start + anc_col,
+            .desired_col = act_col,
+            .seq = ed.nextSeq(),
+        };
+    }
+    const focus_idx: usize = if (act_line >= anc_line) count - 1 else 0;
+    ed.setCursors(out, 0, focus_idx) catch return;
+    ed.col_sel = .{
+        .anchor_line = anc_line,
+        .anchor_px = st.anchor_px,
+        .active_line = act_line,
+        .active_px = st.active_px,
+    };
+}
+
+/// VS Code Ctrl+Alt+Shift+Arrow column box step.
+pub fn columnSelectStep(a: *App, dir: ColumnDir) void {
+    const buf = a.workspace.buffer;
+    const ed = a.workspace.editor;
+    const max_line = buf.lineCount() -| 1;
+    var st: editor_mod.ColumnBoxState = ed.col_sel orelse blk: {
+        const foc = ed.focusCursor();
+        const alc = buf.byteToLineCol(foc.anchor);
+        const clc = buf.byteToLineCol(foc.cursor);
+        break :blk .{
+            .anchor_line = alc.line,
+            .anchor_px = lineByteToX(a, alc.line, alc.col),
+            .active_line = clc.line,
+            .active_px = lineByteToX(a, clc.line, clc.col),
+        };
+    };
+    const prev_st = st;
+    const adv = fallbackAdvance(a);
+    switch (dir) {
+        .up => {
+            if (st.active_line > 0) st.active_line -= 1;
+        },
+        .down => {
+            if (st.active_line < max_line) st.active_line += 1;
+        },
+        .left => {
+            const cur_col = xToLineByte(a, st.active_line, st.active_px);
+            var line_buf: [8192]u8 = undefined;
+            var heap: ?[]u8 = null;
+            defer if (heap) |h| buf.allocator.free(h);
+            const content = buf.lineContentBig(st.active_line, &line_buf, &heap);
+            const end_x = lineByteToX(a, st.active_line, content.len);
+            if (st.active_px > end_x + adv * 0.5) {
+                st.active_px = @max(0.0, st.active_px - adv);
+            } else if (cur_col > 0) {
+                const prev_col = snapUtf8Boundary(content, cur_col - 1);
+                st.active_px = lineByteToX(a, st.active_line, prev_col);
+            }
+        },
+        .right => {
+            const cur_col = xToLineByte(a, st.active_line, st.active_px);
+            var line_buf: [8192]u8 = undefined;
+            var heap: ?[]u8 = null;
+            defer if (heap) |h| buf.allocator.free(h);
+            const content = buf.lineContentBig(st.active_line, &line_buf, &heap);
+            if (cur_col < content.len) {
+                const clen = std.unicode.utf8ByteSequenceLength(content[cur_col]) catch 1;
+                const next_col = @min(content.len, cur_col + clen);
+                st.active_px = lineByteToX(a, st.active_line, next_col);
+            } else {
+                const l0 = @min(st.anchor_line, st.active_line);
+                const l1 = @max(st.anchor_line, st.active_line);
+                var box_max_x = lineByteToX(a, st.active_line, content.len);
+                var ln = l0;
+                while (ln <= l1) : (ln += 1) {
+                    var lb2: [8192]u8 = undefined;
+                    var hp2: ?[]u8 = null;
+                    defer if (hp2) |h| buf.allocator.free(h);
+                    const c2 = buf.lineContentBig(ln, &lb2, &hp2);
+                    box_max_x = @max(box_max_x, lineByteToX(a, ln, c2.len));
+                }
+                if (st.active_px + 0.5 < box_max_x) {
+                    st.active_px = @min(box_max_x, st.active_px + adv);
+                }
+            }
+        },
+    }
+    const changed = st.active_line != prev_st.active_line or @abs(st.active_px - prev_st.active_px) > 0.001;
+    if (changed) ed.pushCursorHistory();
+    applyColumnBox(a, st);
 }
 
 pub fn qpcFreqCached(a: *App) u64 {

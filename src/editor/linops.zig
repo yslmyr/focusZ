@@ -1165,7 +1165,10 @@ fn deleteLineImpl(self: *Editor, buf: *const Buffer, go_up: bool) !void {
     while (k > 0) {
         k -= 1;
         const sp = spans[k];
-        const r = lineBlockRange(buf, sp.l1, sp.l2);
+        var r = lineBlockRange(buf, sp.l1, sp.l2);
+        if (sp.l2 + 1 == buf.lineCount() and r.start > 0 and (r.end == buf.len or buf.atByte(r.end - 1) != '\n')) {
+            r.start -= 1;
+        }
         if (r.end > r.start) try self.deleteRangeRecorded(r.start, r.end);
         const del = r.end - r.start;
         const new_pos: usize = if (go_up) blk: {

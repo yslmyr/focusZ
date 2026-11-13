@@ -2147,3 +2147,214 @@ test "all navigation commands transform all cursors and preserve primary on Esc"
     try std.testing.expectEqual(@as(usize, 20), ed.primary().anchor);
     try std.testing.expectEqual(@as(usize, 0), ed.primary().cursor);
 }
+
+test "Task 7: WM_SYSKEYDOWN and Tab/Shift+Tab routing through drainInputFrame" {
+    const alloc = std.testing.allocator;
+    const w = @import("c.zig").w;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    app_local.window.client_w = 1000;
+    app_local.window.client_h = 600;
+    app_local.renderer.line_height = 24.0;
+    app_local.renderer.dpi_scale = 1.0;
+    app_local.viewport.char_advance = 8.0;
+    app_local.painter.tab_size = 4;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+
+    var buffer = try Buffer.init(alloc, "foo\nfoo\nbar\nfoo");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // Tab + Windows 0x09 WM_CHAR echo inserts ONLY ONE indent unit (never double-indents!)
+    editor.setSinglePos(0);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .tab, .vk = w.VK_TAB, .mods = .{} });
+    a.input.collect(w.WM_CHAR, 0x09, 0);
+    drainInputFrame(a);
+    {
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("    foo\nfoo\nbar\nfoo", buffer.copyRange(0, buffer.len, &out));
+    }
+
+    // Shift+Tab + Windows 0x09 WM_CHAR echo unindents cleanly without inserting spaces
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .tab, .vk = w.VK_TAB, .mods = .{ .shift = true } });
+    a.input.collect(w.WM_CHAR, 0x09, 0);
+    drainInputFrame(a);
+    {
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("foo\nfoo\nbar\nfoo", buffer.copyRange(0, buffer.len, &out));
+    }
+
+    // Ctrl+Alt+Down as WM_SYSKEYDOWN (.system = true) creates cursor below, NOT moveLines
+    editor.setSinglePos(1);
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = .arrow_down,
+        .vk = w.VK_DOWN,
+        .system = true,
+        .mods = .{ .ctrl = true, .alt = true },
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].cursor);
+
+    // Ctrl+U reverts cursor spawn cleanly
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('U'),
+        .vk = 'U',
+        .mods = .{ .ctrl = true },
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 1), editor.cursorCount());
+
+    // Ctrl+Shift+L selects all occurrences of "foo"
+    editor.setSinglePos(1);
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('L'),
+        .vk = 'L',
+        .mods = .{ .ctrl = true, .shift = true },
+    });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, 3), editor.cursorCount());
+
+    // Shift+Alt+A (.system = true) toggles block comment around each selection
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('A'),
+        .vk = 'A',
+        .system = true,
+        .mods = .{ .alt = true, .shift = true },
+    });
+    drainInputFrame(a);
+    {
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("/*foo*/\n/*foo*/\nbar\n/*foo*/", buffer.copyRange(0, buffer.len, &out));
+    }
+
+    // Ctrl+Shift+K deletes lines for cursors (leaving only "bar")
+    a.input.beginFrame();
+    a.input.push(.{
+        .kind = .keyboard,
+        .key = ev.KeyCode.fromAscii('K'),
+        .vk = 'K',
+        .mods = .{ .ctrl = true, .shift = true },
+    });
+    drainInputFrame(a);
+    {
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("bar", buffer.copyRange(0, buffer.len, &out));
+    }
+}
+
+test "Task 7: keyboard columnSelectStep ragged lines, UTF-8, direction flip, >64 lines, Ctrl+U and reset" {
+    const alloc = std.testing.allocator;
+    const w = @import("c.zig").w;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    app_local.window.client_w = 1000;
+    app_local.window.client_h = 800;
+    app_local.renderer.line_height = 24.0;
+    app_local.renderer.dpi_scale = 1.0;
+    app_local.viewport.char_advance = 8.0;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+
+    // Mix ASCII, blank line, short line, and CJK line
+    var buffer = try Buffer.init(alloc, "abcdef\n\nxy\nab中ef\n1234567");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    // lineByteToX / xToLineByte UTF-8 sanity
+    const x_mid = viewport.lineByteToX(a, 3, 5); // "ab中" -> byte 5 on line 3
+    try std.testing.expect(x_mid > 0);
+    try std.testing.expectEqual(@as(usize, 5), viewport.xToLineByte(a, 3, x_mid));
+    try std.testing.expectEqual(@as(usize, 0), viewport.xToLineByte(a, 1, x_mid)); // blank line clamps to 0
+
+    // Start on line 0 col 4 ("abcd|ef"), step right twice -> col 4..6 ("ef")
+    editor.setSinglePos(4);
+    viewport.columnSelectStep(a, .right);
+    viewport.columnSelectStep(a, .right);
+    try std.testing.expect(editor.col_sel != null);
+    try std.testing.expectEqual(@as(usize, 4), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 6), editor.primary().cursor);
+
+    // Step down across blank line 1, short line 2 ("xy"), CJK line 3 ("ab中ef"), and line 4 ("1234567")
+    viewport.columnSelectStep(a, .down); // line 1 (blank -> clamped caret at byte 7)
+    viewport.columnSelectStep(a, .down); // line 2 ("xy" -> clamped caret at EOL byte 10)
+    viewport.columnSelectStep(a, .down); // line 3 ("ab中ef" -> selects around CJK/e)
+    viewport.columnSelectStep(a, .down); // line 4 ("1234567" -> sticky horizontal box preserved across blank!)
+    try std.testing.expectEqual(@as(usize, 5), editor.cursorCount());
+    // Line 1 (start=7, len=0): empty caret at 7
+    try std.testing.expectEqual(@as(usize, 7), editor.allCursors()[1].anchor);
+    try std.testing.expectEqual(@as(usize, 7), editor.allCursors()[1].cursor);
+    // Line 2 (start=8, "xy"): empty caret clamped at EOL 10
+    try std.testing.expectEqual(@as(usize, 10), editor.allCursors()[2].anchor);
+    try std.testing.expectEqual(@as(usize, 10), editor.allCursors()[2].cursor);
+    // Line 4 (start=19, "1234567"): box col 4..6 => [23, 25], NOT collapsed to 0 by passing blank line!
+    try std.testing.expectEqual(@as(usize, 23), editor.allCursors()[4].anchor);
+    try std.testing.expectEqual(@as(usize, 25), editor.allCursors()[4].cursor);
+    try std.testing.expectEqual(@as(usize, 25), editor.focusCursor().cursor);
+
+    // Reverse direction: step Up twice -> active_line stops on line 2, focus moves accordingly;
+    // then Ctrl+U reverts one step and clears col_sel.
+    viewport.columnSelectStep(a, .up);
+    viewport.columnSelectStep(a, .up);
+    try std.testing.expectEqual(@as(usize, 3), editor.cursorCount());
+    try editor.cursorUndo(&buffer);
+    try std.testing.expectEqual(@as(usize, 4), editor.cursorCount());
+    try std.testing.expect(editor.col_sel == null);
+
+    // Non-column action resets col_sel so next Ctrl+Alt+Shift+Down starts from current caret
+    editor.setSinglePos(0);
+    viewport.columnSelectStep(a, .down);
+    try std.testing.expect(editor.col_sel != null);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .arrow_right, .vk = w.VK_RIGHT, .mods = .{} });
+    drainInputFrame(a);
+    try std.testing.expect(editor.col_sel == null);
+
+    // >64 line box stress test (75 lines)
+    var big_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer big_list.deinit(alloc);
+    for (0..75) |_| try big_list.appendSlice(alloc, "abcdef\n");
+    var big_buf = try Buffer.init(alloc, big_list.items);
+    defer big_buf.deinit();
+    var big_ed = Editor.init(alloc, &big_buf);
+    defer big_ed.deinit();
+    app_local.workspace.buffer = &big_buf;
+    app_local.workspace.editor = &big_ed;
+    big_ed.setSinglePos(2);
+    viewport.columnSelectStep(a, .right); // col 2..3
+    for (0..70) |_| viewport.columnSelectStep(a, .down);
+    try std.testing.expectEqual(@as(usize, 71), big_ed.cursorCount());
+}
