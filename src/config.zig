@@ -137,6 +137,14 @@ fn parseBool(v: []const u8) ?bool {
     return null;
 }
 
+fn freeLspDefCfg(alloc: Allocator, ld: *LspDefCfg) void {
+    if (ld.name.len > 0) alloc.free(ld.name);
+    if (ld.command.len > 0) alloc.free(ld.command);
+    if (ld.extensions.len > 0) alloc.free(ld.extensions);
+    if (ld.language_id.len > 0) alloc.free(ld.language_id);
+    ld.* = .{ .name = &.{}, .command = &.{}, .extensions = &.{}, .language_id = &.{} };
+}
+
 /// Parse a whole focus-config file into cfg (later files override settings;
 /// bindings accumulate — focus: first matching combination wins, so prepend
 /// would be ideal; v1 appends and scans newest-first at dispatch).
@@ -162,17 +170,24 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                 in_keymap_context = false;
             } else if (std.mem.startsWith(u8, line, "[[build commands]]")) {
                 section = .build;
-            } else if (std.mem.startsWith(u8, line, "[lsp.")) {
+            } else if (std.mem.startsWith(u8, line, "[lsp.") and line.len >= 6 and line[line.len - 1] == ']') {
                 section = .lsp;
                 const nm = std.mem.trim(u8, line[5 .. line.len - 1], " \t");
-                if (lsp_cur) |prev| {
+                if (lsp_cur) |*prev| {
                     // flush happens only when another [lsp.*] header arrives:
                     // non-lsp headers must not split the pending definition.
-                    cfg.lsp_defs.append(alloc, prev) catch {};
+                    cfg.lsp_defs.append(alloc, prev.*) catch freeLspDefCfg(alloc, prev);
                     lsp_cur = null;
                 }
                 if (nm.len > 0) {
-                    lsp_cur = .{ .name = alloc.dupe(u8, nm) catch continue, .command = alloc.dupe(u8, "") catch continue, .extensions = alloc.dupe(u8, "") catch continue, .language_id = alloc.dupe(u8, "") catch continue };
+                    if (alloc.dupe(u8, nm)) |name_owned| {
+                        lsp_cur = .{
+                            .name = name_owned,
+                            .command = &.{},
+                            .extensions = &.{},
+                            .language_id = &.{},
+                        };
+                    } else |_| {}
                 } else lsp_cur = null;
             } else if (section == .keymap and line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
                 in_keymap_context = true; // [global], [editors], ...
@@ -182,14 +197,19 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                 const nm = std.mem.trim(u8, line[1 .. line.len - 1], " \t");
                 if (nm.len == 0) continue;
                 const d = &cfg.build_defaults;
-                cfg.build_commands.append(alloc, .{
-                    .name = dupeNonEmpty(alloc, nm),
+                const cmd_name = dupeNonEmpty(alloc, nm);
+                if (cmd_name.len == 0) continue;
+                var cmd: build.BuildCommandCfg = .{
+                    .name = cmd_name,
                     .build_command = dupeNonEmpty(alloc, d.build_command),
                     .run_command = dupeNonEmpty(alloc, d.run_command),
                     .build_working_dir = dupeNonEmpty(alloc, d.build_working_dir),
                     .run_working_dir = dupeNonEmpty(alloc, d.run_working_dir),
                     .timeout_in_seconds = d.timeout_in_seconds,
-                }) catch {};
+                };
+                cfg.build_commands.append(alloc, cmd) catch {
+                    freeBuildCommandStrings(alloc, (&cmd)[0..1]);
+                };
             } else {
                 section = .other;
             }
@@ -204,12 +224,17 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                 const key = std.mem.trim(u8, line[0..eq], " \t");
                 const val = std.mem.trim(u8, line[eq + 1 ..], " \t\"");
                 if (val.len == 0) continue;
-                const owned = alloc.dupe(u8, val) catch continue;
                 if (std.mem.eql(u8, key, "command")) {
+                    const owned = alloc.dupe(u8, val) catch continue;
+                    if (cur.command.len > 0) alloc.free(cur.command);
                     cur.command = owned;
                 } else if (std.mem.eql(u8, key, "extensions")) {
+                    const owned = alloc.dupe(u8, val) catch continue;
+                    if (cur.extensions.len > 0) alloc.free(cur.extensions);
                     cur.extensions = owned;
                 } else if (std.mem.eql(u8, key, "language_id")) {
+                    const owned = alloc.dupe(u8, val) catch continue;
+                    if (cur.language_id.len > 0) alloc.free(cur.language_id);
                     cur.language_id = owned;
                 }
             },
@@ -273,7 +298,9 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
     // End-of-parse flush: the last [lsp.*] definition has no following
     // header to trigger it (this flush used to sit INSIDE the while loop,
     // so every non-'[' line flushed a copy — defs=3 for one section).
-    if (lsp_cur) |prev| cfg.lsp_defs.append(alloc, prev) catch {};
+    if (lsp_cur) |*prev| {
+        cfg.lsp_defs.append(alloc, prev.*) catch freeLspDefCfg(alloc, prev);
+    }
 }
 
 /// Free a build-command table INCLUDING its five heap strings per entry
@@ -286,6 +313,24 @@ fn freeBuildCommandStrings(alloc: Allocator, cmds: []build.BuildCommandCfg) void
             if (@field(cmd, f).len > 0) alloc.free(@field(cmd, f));
         }
     }
+}
+
+/// Stop any live config-backed LSP servers and release all `a.lsp_cfg_*`
+/// heap strings BEFORE zeroing `a.lsp_cfg_count` or overwriting `a.lsp_cfg_defs`.
+pub fn freeLspCfg(a: *App) void {
+    const alloc = a.allocator;
+    @import("lsp/manager.zig").stopConfigServers(a);
+    for (0..a.lsp_cfg_defs.len) |i| {
+        for (&a.lsp_cfg_owned[i]) |*o| {
+            if (o.*.len > 0) alloc.free(o.*);
+            o.* = &.{};
+        }
+        for (&a.lsp_cfg_exts[i]) |*e| {
+            if (e.*.len > 0) alloc.free(e.*);
+            e.* = &.{};
+        }
+    }
+    a.lsp_cfg_count = 0;
 }
 
 /// Load + merge config files (earlier entries = lower priority): the exe-dir
@@ -302,6 +347,7 @@ pub fn loadConfig(a: *App) void {
     var cfg = ParsedConfig{};
     defer cfg.bindings.deinit(alloc);
     defer cfg.build_commands.deinit(alloc);
+    defer freeBuildCommandStrings(alloc, cfg.build_commands.items);
     defer cfg.build_key_bindings.deinit(alloc);
     // heap strings in defaults; command entries were already moved into App
     defer freeDefaultsStrings(alloc, &cfg.build_defaults);
@@ -309,12 +355,7 @@ pub fn loadConfig(a: *App) void {
     // its OWN copies (lsp_cfg_owned), so free the parse-side strings here —
     // the old code never released this table, leaking on every reload.
     defer {
-        for (cfg.lsp_defs.items) |ld| {
-            if (ld.name.len > 0) alloc.free(ld.name);
-            if (ld.command.len > 0) alloc.free(ld.command);
-            if (ld.extensions.len > 0) alloc.free(ld.extensions);
-            if (ld.language_id.len > 0) alloc.free(ld.language_id);
-        }
+        for (cfg.lsp_defs.items) |*ld| freeLspDefCfg(alloc, ld);
         cfg.lsp_defs.deinit(alloc);
     }
 
@@ -393,6 +434,13 @@ pub fn loadConfig(a: *App) void {
     a.layout.line_wrap = false;
 
     if (!loaded_any) return;
+    applyParsedConfig(a, &cfg);
+}
+
+/// Swap a parsed configuration into `a`, stopping config-backed LSP servers
+/// and releasing previous heap strings before overwriting the App tables.
+pub fn applyParsedConfig(a: *App, cfg: *ParsedConfig) void {
+    const alloc = a.allocator;
 
     // SWAP point: a pass parsed successfully — release the previous tables
     // (deeply: each build command owns 5 heap strings; the outer-array-only
@@ -407,6 +455,10 @@ pub fn loadConfig(a: *App) void {
     }
     a.build_commands = &.{};
 
+    // Stop config-backed servers and free old lsp_cfg strings BEFORE zeroing
+    // lsp_cfg_count or overwriting a.lsp_cfg_defs.
+    freeLspCfg(a);
+
     // Value settings reset to focus DEFAULTS before each successful apply:
     // without this, a value the OLD project set persisted after switching to
     // one that does not set it (跨项目串味, rectification re-review
@@ -415,11 +467,6 @@ pub fn loadConfig(a: *App) void {
     a.window.show_indent_guides = false;
     a.painter.tab_size = 4;
     a.layout.line_wrap = false;
-    // LSP definitions (report: config-driven servers): reset then fill the
-    // fixed table. Strings stay owned by cfg's allocator (freed via
-    // cfg.lsp_defs deinit at parse scope end — the definitions only need
-    // them until the next reload, and parse's arena outlives that).
-    a.lsp_cfg_count = 0;
     if (cfg.show_line_numbers) |v| a.window.show_line_numbers = v;
     if (cfg.draw_indent_guides) |v| a.window.show_indent_guides = v;
     if (cfg.line_wrap_by_default) |v| a.layout.line_wrap = v;
@@ -430,79 +477,96 @@ pub fn loadConfig(a: *App) void {
     // [lsp.<name>] definitions into the fixed App table (report: config-
     // driven servers). extension strings split on ';'. language_id defaults
     // to the section name. Cap 8 = App table size; extras silently dropped.
-    // Ownership: the previous table's owned strings are freed first, and
-    // each def's ext slices point into per-App STORAGE (a loop-local stack
-    // array made them dangle — multi-language review P0).
-    {
-        for (a.lsp_cfg_owned[0..a.lsp_cfg_count]) |owned4| {
-            for (owned4) |o| {
-                if (o.len > 0) alloc.free(o);
-            }
-        }
-        for (a.lsp_cfg_exts[0..a.lsp_cfg_count]) |exts8| {
-            for (exts8) |e| {
-                if (e.len > 0) alloc.free(e);
-            }
-        }
-        a.lsp_cfg_count = 0;
-    }
     for (cfg.lsp_defs.items) |ld| {
         if (a.lsp_cfg_count >= a.lsp_cfg_defs.len or ld.command.len == 0) continue;
         const di = a.lsp_cfg_count;
-        const d = &a.lsp_cfg_defs[di];
-        // OWNED copies are the definition's strings now (review 2026-11-04
-        // P1): the old code pointed d.name/command/language_id straight at
-        // cfg.lsp_defs' strings AND never freed that table — a leak per
-        // reload, and the moment anyone "fixed" the free the pointers would
-        // dangle. cfg.lsp_defs is deep-freed at the end of loadConfig now.
         a.lsp_cfg_owned[di] = @splat(&.{});
-        a.lsp_cfg_owned[di][0] = alloc.dupe(u8, ld.name) catch &.{};
-        a.lsp_cfg_owned[di][1] = alloc.dupe(u8, ld.command) catch &.{};
-        if (ld.language_id.len > 0) {
-            a.lsp_cfg_owned[di][3] = alloc.dupe(u8, ld.language_id) catch &.{};
+        a.lsp_cfg_exts[di] = @splat(&.{});
+
+        var ok = true;
+        a.lsp_cfg_owned[di][0] = alloc.dupe(u8, ld.name) catch blk: {
+            ok = false;
+            break :blk &.{};
+        };
+        if (ok) {
+            a.lsp_cfg_owned[di][1] = alloc.dupe(u8, ld.command) catch blk: {
+                ok = false;
+                break :blk &.{};
+            };
         }
+        if (ok and ld.language_id.len > 0) {
+            a.lsp_cfg_owned[di][3] = alloc.dupe(u8, ld.language_id) catch blk: {
+                ok = false;
+                break :blk &.{};
+            };
+        }
+
+        var en: usize = 0;
+        if (ok) {
+            var it = std.mem.splitScalar(u8, ld.extensions, ';');
+            while (it.next()) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t");
+                if (trimmed.len == 0 or en >= a.lsp_cfg_exts[di].len) continue;
+                a.lsp_cfg_exts[di][en] = alloc.dupe(u8, trimmed) catch {
+                    ok = false;
+                    break;
+                };
+                en += 1;
+            }
+        }
+
+        if (!ok or en == 0) {
+            for (&a.lsp_cfg_owned[di]) |*o| {
+                if (o.*.len > 0) alloc.free(o.*);
+                o.* = &.{};
+            }
+            for (&a.lsp_cfg_exts[di]) |*e| {
+                if (e.*.len > 0) alloc.free(e.*);
+                e.* = &.{};
+            }
+            continue;
+        }
+
+        const d = &a.lsp_cfg_defs[di];
         d.* = .{
             .name = a.lsp_cfg_owned[di][0],
             .language_id = if (ld.language_id.len > 0) a.lsp_cfg_owned[di][3] else a.lsp_cfg_owned[di][0], // defaults to name (freed once, via [0])
             .command = a.lsp_cfg_owned[di][1],
-            .exts = &.{},
+            .exts = a.lsp_cfg_exts[di][0..en],
             .init_options_key = null,
         };
-        // Ext slices into per-App storage (STABLE — not the loop's stack).
-        var en: usize = 0;
-        var it = std.mem.splitScalar(u8, ld.extensions, ';');
-        while (it.next()) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t");
-            if (trimmed.len == 0 or en >= a.lsp_cfg_exts[di].len) continue;
-            a.lsp_cfg_exts[di][en] = alloc.dupe(u8, trimmed) catch continue;
-            en += 1;
-        }
-        d.exts = a.lsp_cfg_exts[di][0..en];
-        if (en > 0) a.lsp_cfg_count += 1;
+        a.lsp_cfg_count += 1;
     }
 
     // Build commands: named sections win; a defaults-only config synthesizes
     // command 0 from the defaults (focus: F5 runs the default build command).
     if (cfg.build_commands.items.len > 0) {
-        a.build_commands = cfg.build_commands.toOwnedSlice(alloc) catch &.{};
+        a.build_commands = cfg.build_commands.toOwnedSlice(alloc) catch blk: {
+            freeBuildCommandStrings(alloc, cfg.build_commands.items);
+            break :blk &.{};
+        };
     } else if (cfg.build_defaults.build_command.len > 0 or cfg.build_defaults.run_command.len > 0) {
         var synth: [1]build.BuildCommandCfg = .{cfg.build_defaults};
         // The name must be HEAP: exit cleanup and reload both free
         // cmd.name whenever len>0, and a .rodata literal here crashed the
         // exit path with an invalid free (rectification re-review #5).
-        synth[0].name = alloc.dupe(u8, "Build") catch "";
-        const cmds = alloc.dupe(build.BuildCommandCfg, &synth) catch {
-            if (synth[0].name.len > 0) alloc.free(synth[0].name);
+        if (alloc.dupe(u8, "Build")) |nm| {
+            synth[0].name = nm;
+            if (alloc.dupe(build.BuildCommandCfg, &synth)) |cmds| {
+                a.build_commands = cmds;
+                // the strings were MOVED into the synthesized command — stop cfg's
+                // cleanup from freeing them
+                cfg.build_defaults.build_command = "";
+                cfg.build_defaults.run_command = "";
+                cfg.build_defaults.build_working_dir = "";
+                cfg.build_defaults.run_working_dir = "";
+            } else |_| {
+                alloc.free(nm);
+                a.build_commands = &.{};
+            }
+        } else |_| {
             a.build_commands = &.{};
-            return;
-        };
-        a.build_commands = cmds;
-        // the strings were MOVED into the synthesized command — stop cfg's
-        // cleanup from freeing them
-        cfg.build_defaults.build_command = "";
-        cfg.build_defaults.run_command = "";
-        cfg.build_defaults.build_working_dir = "";
-        cfg.build_defaults.run_working_dir = "";
+        }
     }
     if (cfg.build_key_bindings.items.len > 0) {
         a.keymap.build = cfg.build_key_bindings.toOwnedSlice(alloc) catch &.{};
@@ -604,4 +668,160 @@ test "parse [[build commands]] with defaults inheritance and key_binding" {
     try std.testing.expectEqual(platform.keyNameToVk("F7").?, cfg.build_key_bindings.items[0].combo.vk);
     try std.testing.expect(cfg.build_key_bindings.items[0].combo.ctrl);
     try std.testing.expectEqual(@as(usize, 0), cfg.build_key_bindings.items[0].index);
+}
+
+test "lsp config parse handles duplicate keys, unknown keys, malformed header, and OOM without leaks" {
+    const alloc = std.testing.allocator;
+    const text =
+        \\[lsp.unclosed
+        \\command = ignored
+        \\[lsp.lua]
+        \\unknown = ignored_alloc
+        \\command = first-cmd
+        \\command = lua-language-server --stdio
+        \\extensions = .lua
+        \\extensions = .lua;.luau
+        \\language_id = lua
+        \\[lsp.empty_ext]
+        \\command = some-lsp --stdio
+        \\extensions =  ; ;
+        \\
+    ;
+
+    {
+        var cfg = ParsedConfig{};
+        defer {
+            for (cfg.lsp_defs.items) |*ld| freeLspDefCfg(alloc, ld);
+            cfg.lsp_defs.deinit(alloc);
+        }
+        parse(text, &cfg, alloc);
+        try std.testing.expectEqual(@as(usize, 2), cfg.lsp_defs.items.len);
+        try std.testing.expectEqualStrings("lua-language-server --stdio", cfg.lsp_defs.items[0].command);
+        try std.testing.expectEqualStrings(".lua;.luau", cfg.lsp_defs.items[0].extensions);
+    }
+
+    // Exercise OOM at every allocation point during parse.
+    for (0..30) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        var cfg = ParsedConfig{};
+        defer {
+            for (cfg.lsp_defs.items) |*ld| freeLspDefCfg(fa, ld);
+            cfg.lsp_defs.deinit(fa);
+        }
+        parse(text, &cfg, fa);
+    }
+}
+
+test "applyParsedConfig frees old lsp_cfg strings, skips empty extensions, handles OOM, and stops config servers on reload" {
+    const alloc = std.testing.allocator;
+    const lsp_mgr = @import("lsp/manager.zig");
+    const lsp_client = @import("lsp/client.zig");
+
+    var a: App = .{};
+    a.allocator = alloc;
+    defer {
+        freeLspCfg(&a);
+        lsp_mgr.shutdown(&a);
+        if (a.keymap.user.len > 0) alloc.free(@constCast(a.keymap.user));
+        if (a.keymap.build.len > 0) alloc.free(@constCast(a.keymap.build));
+        if (a.build_commands.len > 0) {
+            freeBuildCommandStrings(alloc, a.build_commands);
+            alloc.free(a.build_commands);
+        }
+    }
+
+    const cfg1_text =
+        \\[lsp.empty_ext]
+        \\command = bad-lsp --stdio
+        \\extensions =  ;  ;
+        \\[lsp.lua]
+        \\command = lua-lsp-1 --stdio
+        \\extensions = .lua;.luau
+        \\[lsp.zig]
+        \\command = zls-1
+        \\extensions = .zig
+        \\
+    ;
+    {
+        var cfg = ParsedConfig{};
+        defer {
+            for (cfg.lsp_defs.items) |*ld| freeLspDefCfg(alloc, ld);
+            cfg.lsp_defs.deinit(alloc);
+        }
+        parse(cfg1_text, &cfg, alloc);
+        applyParsedConfig(&a, &cfg);
+    }
+    try std.testing.expectEqual(@as(usize, 2), a.lsp_cfg_count);
+    try std.testing.expectEqualStrings("lua", a.lsp_cfg_defs[0].name);
+    try std.testing.expectEqualStrings("lua-lsp-1 --stdio", a.lsp_cfg_defs[0].command);
+    try std.testing.expectEqualStrings("zig", a.lsp_cfg_defs[1].name);
+
+    // Attach one config-backed server (&a.lsp_cfg_defs[0]) and one builtin server (&lsp_mgr.builtin_defs[0]).
+    const cfg_client = try alloc.create(lsp_client.Client);
+    cfg_client.* = lsp_client.Client.init(alloc);
+    try a.lsp_servers.append(alloc, .{ .def = &a.lsp_cfg_defs[0], .client = cfg_client });
+
+    const builtin_client = try alloc.create(lsp_client.Client);
+    builtin_client.* = lsp_client.Client.init(alloc);
+    try a.lsp_servers.append(alloc, .{ .def = &lsp_mgr.builtin_defs[0], .client = builtin_client });
+
+    // Reload config 2: old lsp_cfg strings must be freed AND config-backed server stopped/removed,
+    // while the builtin server survives with a valid pointer.
+    const cfg2_text =
+        \\[lsp.rust]
+        \\command = rust-analyzer
+        \\extensions = .rs
+        \\
+    ;
+    {
+        var cfg = ParsedConfig{};
+        defer {
+            for (cfg.lsp_defs.items) |*ld| freeLspDefCfg(alloc, ld);
+            cfg.lsp_defs.deinit(alloc);
+        }
+        parse(cfg2_text, &cfg, alloc);
+        applyParsedConfig(&a, &cfg);
+    }
+    try std.testing.expectEqual(@as(usize, 1), a.lsp_cfg_count);
+    try std.testing.expectEqualStrings("rust", a.lsp_cfg_defs[0].name);
+    try std.testing.expectEqual(@as(usize, 1), a.lsp_servers.items.len);
+    try std.testing.expectEqual(&lsp_mgr.builtin_defs[0], a.lsp_servers.items[0].def);
+
+    // OOM during applyParsedConfig must not leak partially duped lsp_cfg_* or build command strings.
+    for (0..25) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        var app_oom: App = .{};
+        app_oom.allocator = fa;
+        defer {
+            freeLspCfg(&app_oom);
+            if (app_oom.keymap.user.len > 0) fa.free(@constCast(app_oom.keymap.user));
+            if (app_oom.keymap.build.len > 0) fa.free(@constCast(app_oom.keymap.build));
+            if (app_oom.build_commands.len > 0) {
+                freeBuildCommandStrings(fa, app_oom.build_commands);
+                fa.free(app_oom.build_commands);
+            }
+        }
+        var cfg = ParsedConfig{};
+        defer cfg.bindings.deinit(alloc);
+        defer cfg.build_commands.deinit(alloc);
+        defer freeBuildCommandStrings(alloc, cfg.build_commands.items);
+        defer cfg.build_key_bindings.deinit(alloc);
+        defer freeDefaultsStrings(alloc, &cfg.build_defaults);
+        defer {
+            for (cfg.lsp_defs.items) |*ld| freeLspDefCfg(alloc, ld);
+            cfg.lsp_defs.deinit(alloc);
+        }
+        parse(
+            \\[lsp.go]
+            \\command = gopls
+            \\extensions = .go;.mod
+            \\language_id = go
+            \\[[build commands]]
+            \\build_command: zig build
+            \\
+        , &cfg, alloc);
+        applyParsedConfig(&app_oom, &cfg);
+    }
 }

@@ -281,6 +281,26 @@ pub fn serverForPathPublic(a: *App, path: []const u8) ?*Server {
     return serverForPath(a, path);
 }
 
+/// Stop and remove all config-backed servers (`def` pointing into
+/// `a.lsp_cfg_defs`) before `config.loadConfig` frees/overwrites the table.
+/// Builtin servers (`&builtin_defs[...]`) remain alive untouched.
+pub fn stopConfigServers(a: *App) void {
+    const base = @intFromPtr(&a.lsp_cfg_defs[0]);
+    const end = base + @sizeOf(@TypeOf(a.lsp_cfg_defs));
+    var i: usize = 0;
+    while (i < a.lsp_servers.items.len) {
+        const s = &a.lsp_servers.items[i];
+        const ptr = @intFromPtr(s.def);
+        if (ptr >= base and ptr < end) {
+            s.client.deinit();
+            a.allocator.destroy(s.client);
+            _ = a.lsp_servers.orderedRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Called from the 1s timer AND the WM notify: debounce flush, drain
 /// diagnostics into paintable state (lazy start happens in onOpen, which
 /// knows the language; the tick only flushes/serves already-seen languages).
@@ -311,8 +331,29 @@ pub fn tick(a: *App) void {
     if (a.lsp_pending_path_len > 0) {
         const now = viewport.qpcNow();
         const freq = viewport.qpcFreqCached(a);
-        const since_ms = if (now > a.lsp_pending_at) (now - a.lsp_pending_at) * 1000 / freq else 1 << 30;
+        const since_ms: u64 = if (freq == 0 or now <= a.lsp_pending_at)
+            0
+        else
+            @intCast(@min(@as(u128, now - a.lsp_pending_at) * 1000 / freq, std.math.maxInt(u64)));
         if (since_ms >= change_debounce_ms) flushDidChange(a);
+    }
+
+    // Cross-file guard (review P1): if the active tab changed since the
+    // request fired, consume-and-drop the answer from every server before
+    // resetting serial so no compl_arena leaks in any server.
+    if (a.compl_request_serial != 0) {
+        var gbuf: [2048]u8 = undefined;
+        if (!complBelongsToActive(a, &gbuf)) {
+            for (a.lsp_servers.items) |*s| {
+                var d_arena: []u8 = &.{};
+                var d_items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
+                if (s.client.takeCompletion(a.compl_request_serial, &d_arena, &d_items)) |_| {
+                    if (d_arena.len > 0) a.allocator.free(d_arena);
+                }
+            }
+            a.compl_request_serial = 0;
+            a.compl_retries = 0;
+        }
     }
 
     var drained_any = false;
@@ -330,21 +371,6 @@ pub fn tick(a: *App) void {
                 if (n > 0) a.notify.push(hbuf[0..n]);
             }
         }
-        // Cross-file guard (review P1): if the active tab changed since the
-        // request fired, consume-and-drop the answer instead of popping a
-        // popup in (or installing labels for) the wrong document.
-        if (a.compl_request_serial != 0) {
-            var gbuf: [2048]u8 = undefined;
-            if (!complBelongsToActive(a, &gbuf)) {
-                var d_arena: []u8 = &.{};
-                var d_items: [client_mod.max_compl_items]client_mod.ComplLabel = undefined;
-                if (s.client.takeCompletion(a.compl_request_serial, &d_arena, &d_items)) |_| {
-                    if (d_arena.len > 0) a.allocator.free(d_arena);
-                }
-                a.compl_request_serial = 0;
-                a.compl_retries = 0;
-            }
-        }
         // Completion harvest: null = answer still in flight; 0 = the server
         // answered EMPTY (tsserver semantic warmup) — a retryable state.
         // No live request → skip entirely (serial 0 must not be probed).
@@ -357,7 +383,8 @@ pub fn tick(a: *App) void {
                     // current word prefix.
                     if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
                     a.compl_arena = arena;
-                    const prefix = currentWordPrefix(a);
+                    var prefix_buf: [128]u8 = undefined;
+                    const prefix = currentWordPrefix(a, &prefix_buf);
                     var count: usize = 0;
                     for (items[0..n]) |item| {
                         if (count >= a.compl_labels.len) break;
@@ -366,12 +393,16 @@ pub fn tick(a: *App) void {
                         a.compl_labels[count] = label;
                         count += 1;
                     }
+                    if (count == 0) {
+                        if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
+                        a.compl_arena = &.{};
+                    }
                     a.compl_count = count;
                     a.compl_sel = 0;
                     a.compl_open = count > 0;
                     a.compl_request_serial = 0;
                     a.compl_retries = 0;
-                    app_mod.invalidate(a, a.window.hwnd);
+                    if (a.window.hwnd) |h| app_mod.invalidate(a, h);
                 } else {
                     // Empty answer: clear the serial so the retry gate above can
                     // re-fire, and arm the next retry while budget remains.
@@ -400,7 +431,9 @@ pub fn tick(a: *App) void {
             a.notify.push(@import("../i18n.zig").t(.n_lsp_no_definition));
         }
     }
-    if (drained_any) app_mod.invalidate(a, a.window.hwnd);
+    if (drained_any) {
+        if (a.window.hwnd) |h| app_mod.invalidate(a, h);
+    }
 }
 
 /// Absolute comparison key for diagnostics lookups (review 2026-11-04
@@ -481,8 +514,8 @@ pub fn onChange(a: *App, path: []const u8, buf: *Buffer) void {
     {
         flushDidChange(a);
     }
-    a.lsp_pending_buf.clearRetainingCapacity();
     a.lsp_pending_buf.ensureTotalCapacity(a.allocator, buf.len) catch return;
+    a.lsp_pending_buf.clearRetainingCapacity();
     a.lsp_pending_buf.items.len = buf.len;
     _ = buf.copyRange(0, buf.len, a.lsp_pending_buf.items);
     const n = @min(path.len, a.lsp_pending_path.len);
@@ -492,16 +525,25 @@ pub fn onChange(a: *App, path: []const u8, buf: *Buffer) void {
 }
 
 fn flushDidChange(a: *App) void {
+    if (a.lsp_pending_path_len == 0) return;
+    defer {
+        a.lsp_pending_path_len = 0;
+        a.lsp_pending_buf.clearRetainingCapacity();
+    }
     const path = a.lsp_pending_path[0..a.lsp_pending_path_len];
     const s = serverForPath(a, path) orelse return;
     s.client.documentChanged(path, a.lsp_pending_buf.items) catch {};
-    a.lsp_pending_path_len = 0;
-    a.lsp_pending_buf.clearRetainingCapacity();
 }
 
 /// editor_manager hook: buffer closed.
 pub fn onClose(a: *App, path: []const u8) void {
     if (definitionFor(a, path) == null) return;
+    if (a.lsp_pending_path_len > 0 and
+        std.ascii.eqlIgnoreCase(a.lsp_pending_path[0..a.lsp_pending_path_len], path))
+    {
+        a.lsp_pending_path_len = 0;
+        a.lsp_pending_buf.clearRetainingCapacity();
+    }
     const def = definitionFor(a, path).?;
     const root = rootFor(a, path);
     for (a.lsp_servers.items) |*s| {
@@ -536,9 +578,9 @@ fn isWordChar(c: u8) bool {
         (c >= '0' and c <= '9') or c == '_' or c == '$';
 }
 
-/// The word being typed at the caret (backwards scan). Result is HEAP
-/// (caller frees); empty when the caret is not in/after a word.
-fn currentWordPrefix(a: *App) []const u8 {
+/// The word being typed at the caret (backwards scan) into caller-supplied `out`.
+/// Empty when the caret is not in/after a word.
+fn currentWordPrefix(a: *App, out: []u8) []const u8 {
     const buf = a.workspace.buffer;
     const cur = a.workspace.editor.focusCursor().cursor;
     var start = cur;
@@ -548,10 +590,8 @@ fn currentWordPrefix(a: *App) []const u8 {
         start -= 1;
     }
     if (start >= cur) return &.{};
-    var out: [128]u8 = undefined;
     const n = @min(cur - start, out.len);
-    _ = buf.copyRange(start, start + n, &out);
-    return a.allocator.dupe(u8, out[0..n]) catch &.{};
+    return buf.copyRange(start, start + n, out);
 }
 
 fn matchesPrefix(label: []const u8, prefix: []const u8) bool {
@@ -565,13 +605,15 @@ fn matchesPrefix(label: []const u8, prefix: []const u8) bool {
 /// cap meaningless: warmup-empty answers retried forever, 1.5s apart
 /// (review 2026-11-04 P1).
 fn fireCompletion(a: *App) void {
+    if (a.workspace.active >= a.workspace.slots.items.len) return;
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    if (a.lsp_pending_path_len > 0) flushDidChange(a);
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
     const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
+    defer if (lb_heap) |h| buf.allocator.free(h);
     const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
     const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
     a.compl_request_serial = client_mod.nextComplSerial();
@@ -592,6 +634,7 @@ fn fireCompletion(a: *App) void {
 /// (no tab switch since it fired).
 fn complBelongsToActive(a: *App, buf: []u8) bool {
     if (a.compl_path_len == 0) return true; // no request context: tolerate
+    if (a.workspace.active >= a.workspace.slots.items.len) return false;
     const path = a.workspace.slots.items[a.workspace.active].path orelse return false;
     const key = client_mod.absPathInto(path, buf) orelse path;
     return std.ascii.eqlIgnoreCase(key, a.compl_path[0..a.compl_path_len]);
@@ -617,6 +660,10 @@ pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
     const ed = a.workspace.editor;
     const all = ed.allCursors();
     const n = all.len;
+    if (n == 0) {
+        closeCompletion(a, hwnd);
+        return;
+    }
     const CursorEditPlan = @import("../editor.zig").CursorEditPlan;
     var plans_stack: [64]CursorEditPlan = undefined;
     var plans_heap: ?[]CursorEditPlan = null;
@@ -628,20 +675,39 @@ pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
         };
         break :blk plans_heap.?;
     };
-    for (all, 0..) |cp, i| {
-        var start = cp.start();
-        while (start > 0) {
-            const prev = buf.at(start - 1);
-            if (!isWordChar(prev)) break;
-            start -= 1;
+    var g_start: usize = 0;
+    while (g_start < n) {
+        var cur_start = all[g_start].start();
+        while (cur_start > 0 and isWordChar(buf.at(cur_start - 1))) cur_start -= 1;
+        var cur_end = all[g_start].end();
+        var g_end = g_start + 1;
+        while (g_end < n) : (g_end += 1) {
+            var next_start = all[g_end].start();
+            while (next_start > 0 and isWordChar(buf.at(next_start - 1))) next_start -= 1;
+            const next_end = all[g_end].end();
+            const overlaps = (next_start < cur_end) or
+                (next_start == cur_end and (cur_start == cur_end or next_start == next_end));
+            if (!overlaps) break;
+            cur_start = @min(cur_start, next_start);
+            cur_end = @max(cur_end, next_end);
         }
-        plans[i] = .{
-            .del_start = start,
-            .del_end = cp.end(),
+        plans[g_start] = .{
+            .del_start = cur_start,
+            .del_end = cur_end,
             .insert = label,
-            .new_cursor = start + label.len,
-            .new_anchor = start + label.len,
+            .new_cursor = cur_start + label.len,
+            .new_anchor = cur_start + label.len,
         };
+        for (plans[g_start + 1 .. g_end]) |*noop| {
+            noop.* = .{
+                .del_start = cur_end,
+                .del_end = cur_end,
+                .insert = "",
+                .new_cursor = cur_end,
+                .new_anchor = cur_end,
+            };
+        }
+        g_start = g_end;
     }
     ed.applyEditAcrossCursors(buf, plans) catch {};
     closeCompletion(a, hwnd);
@@ -656,13 +722,15 @@ pub fn closeCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
     a.compl_retries = 0;
     a.compl_request_serial = 0;
     a.compl_path_len = 0;
+    if (a.compl_arena.len > 0) {
+        a.allocator.free(a.compl_arena);
+        a.compl_arena = &.{};
+    }
     if (!a.compl_open) return;
     a.compl_open = false;
     a.compl_count = 0;
     a.compl_sel = 0;
-    if (a.compl_arena.len > 0) a.allocator.free(a.compl_arena);
-    a.compl_arena = &.{};
-    app_mod.invalidate(a, hwnd);
+    if (hwnd != null) app_mod.invalidate(a, hwnd);
 }
 
 /// Move the popup selection (wrap-around).
@@ -673,18 +741,20 @@ pub fn moveCompletionSel(a: *App, delta: isize) void {
     if (sel < 0) sel = n - 1;
     if (sel >= n) sel = 0;
     a.compl_sel = @intCast(sel);
-    app_mod.invalidate(a, a.window.hwnd);
+    if (a.window.hwnd) |h| app_mod.invalidate(a, h);
 }
 
 /// Fire a definition request for the caret symbol (F12 / palette).
 pub fn requestDefinition(a: *App) void {
+    if (a.workspace.active >= a.workspace.slots.items.len) return;
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
+    if (a.lsp_pending_path_len > 0) flushDidChange(a);
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
     const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
+    defer if (lb_heap) |h| buf.allocator.free(h);
     const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
     const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
     a.lsp_def_req = client_mod.nextDefSerial();
@@ -701,15 +771,15 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
     const line_len = buf.lineLenNoNewline(target_line);
     var lb: [8192]u8 = undefined;
     var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.allocator.free(h);
+    defer if (lb_heap) |h| buf.allocator.free(h);
     const content = buf.lineContentBig(target_line, &lb, &lb_heap);
     // UTF-16 units -> BYTE offset (review 2026-11-04 P0-1): the old call used
     // byteToUtf16Units (the inverse), which happens to be the identity on
     // ASCII lines but lands mid-multibyte-character on CJK/emoji lines.
     // utf16UnitsToByte clamps past-EOL columns itself.
     const col_byte = protocol.utf16UnitsToByte(content[0..@min(line_len, content.len)], col16);
-    a.workspace.editor.setSinglePos(line_start + col_byte);
     @import("../viewport.zig").jumpToLineNoAnchor(a, target_line);
+    a.workspace.editor.setSinglePos(line_start + col_byte);
     if (a.window.hwnd) |h| {
         editor_manager.updateTitle(a, h);
         app_mod.invalidate(a, h);
@@ -720,6 +790,7 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
 /// the caret) opens/refreshes the popup; anything else closes it. The
 /// server not running / non-LSP files are silent no-ops.
 pub fn onTextTyped(a: *App, cp: u16) void {
+    if (a.workspace.active >= a.workspace.slots.items.len) return;
     const path = a.workspace.slots.items[a.workspace.active].path orelse return;
     if (!isLspPath(a, path)) return;
     if (a.overlay.kind != .none) return; // modal owns the keys
@@ -761,11 +832,230 @@ pub fn errorCount(a: *App) usize {
 
 /// Teardown (WM_DESTROY): stop every server, free everything.
 pub fn shutdown(a: *App) void {
+    if (a.compl_arena.len > 0) {
+        a.allocator.free(a.compl_arena);
+        a.compl_arena = &.{};
+    }
+    a.compl_open = false;
+    a.compl_count = 0;
+    a.compl_sel = 0;
+    a.compl_retries = 0;
+    a.compl_request_serial = 0;
+    a.compl_path_len = 0;
     for (a.lsp_servers.items) |*s| {
         s.client.deinit();
+        a.allocator.destroy(s.client);
     }
     a.lsp_servers.clearAndFree(a.allocator);
     a.lsp_pending_buf.deinit(a.allocator);
     a.lsp_pending_path_len = 0;
     a.lsp_diag_count = 0;
+}
+
+test "lsp manager: QPC equality does not premature-flush and flushDidChange clears on missing server" {
+    const alloc = std.testing.allocator;
+    const Editor = @import("../editor.zig").Editor;
+    var buf = try Buffer.init(alloc, "const x = 1;");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.qpc_freq = 10_000_000;
+    defer shutdown(&a);
+    defer a.deferred.deinit(alloc);
+    defer a.workspace.slots.deinit(alloc);
+    var p_buf = "C:\\proj\\a.ts".*;
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed, .path = &p_buf });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    // Simulate tick running on the same QPC tick as onChange (lsp_pending_at == qpcNow() or slightly ahead).
+    onChange(&a, "C:\\proj\\a.ts", &buf);
+    a.lsp_pending_at = viewport.qpcNow() + a.qpc_freq; // strictly >= qpcNow()
+    tick(&a);
+    try std.testing.expect(a.lsp_pending_path_len > 0);
+
+    // Once debounce expires with no available server (hwnd == null), flushDidChange must clear pending so it does not storm.
+    a.lsp_pending_at = 0;
+    tick(&a);
+    try std.testing.expectEqual(@as(usize, 0), a.lsp_pending_path_len);
+    try std.testing.expectEqual(@as(usize, 0), a.lsp_pending_buf.items.len);
+}
+
+test "lsp manager: onTextTyped and requestCompletion flush didChange before completion, tick/shutdown leak-free" {
+    const alloc = std.testing.allocator;
+    const Editor = @import("../editor.zig").Editor;
+    var buf = try Buffer.init(alloc, "const foo = 1;\nfo");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+    ed.setSinglePos(buf.len);
+
+    var sink: std.ArrayListUnmanaged(u8) = .empty;
+    defer sink.deinit(alloc);
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.qpc_freq = 10_000_000;
+    a.layout.project_root = @constCast("C:\\proj");
+    defer {
+        a.layout.project_root = null;
+        shutdown(&a);
+        a.deferred.deinit(alloc);
+        a.workspace.slots.deinit(alloc);
+    }
+    var p_buf = "C:\\proj\\a.ts".*;
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed, .path = &p_buf });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    const c = try alloc.create(client_mod.Client);
+    c.* = client_mod.Client.init(alloc);
+    c.test_out = &sink;
+    c.state.store(.running, .release);
+    try c.documentOpened("C:\\proj\\a.ts", "typescript", "const foo = 1;\n");
+    sink.clearRetainingCapacity();
+
+    var srv = Server{ .def = &builtin_defs[0], .client = c };
+    const root = "C:\\proj";
+    srv.root_len = root.len;
+    @memcpy(srv.root[0..root.len], root);
+    try a.lsp_servers.append(alloc, srv);
+
+    // Arm debounced change with recent timestamp, then call onTextTyped('o').
+    onChange(&a, "C:\\proj\\a.ts", &buf);
+    a.lsp_pending_at = viewport.qpcNow() + a.qpc_freq;
+    onTextTyped(&a, 'o');
+    try std.testing.expectEqual(@as(usize, 0), a.lsp_pending_path_len);
+
+    const chg_pos = std.mem.indexOf(u8, sink.items, "\"method\":\"textDocument/didChange\"") orelse return error.MissingDidChange;
+    const cmp_pos = std.mem.indexOf(u8, sink.items, "\"method\":\"textDocument/completion\"") orelse return error.MissingCompletion;
+    try std.testing.expect(chg_pos < cmp_pos);
+
+    // Deliver a matching completion response and harvest via tick (allocates compl_arena, checks prefix).
+    var msg_buf: [256]u8 = undefined;
+    const msg = try std.fmt.bufPrint(
+        &msg_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"items\":[{{\"label\":\"fooBar\"}},{{\"label\":\"other\"}}]}}}}",
+        .{a.compl_request_serial},
+    );
+    c.handleMessage(msg);
+    tick(&a);
+    try std.testing.expect(a.compl_open);
+    try std.testing.expectEqual(@as(usize, 1), a.compl_count);
+    try std.testing.expectEqualStrings("fooBar", a.compl_labels[0]);
+    // shutdown frees a.compl_arena and destroys c without leaking.
+}
+
+test "lsp manager: overlapping multi-cursor acceptCompletion merges cleanly and undoes in 1 step" {
+    const alloc = std.testing.allocator;
+    const Editor = @import("../editor.zig").Editor;
+    const CursorPos = @import("../editor.zig").CursorPos;
+
+    var buf = try Buffer.init(alloc, "pr + pr");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var a: App = .{};
+    a.allocator = alloc;
+    defer a.deferred.deinit(alloc);
+    defer a.workspace.slots.deinit(alloc);
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    // Two cursors inside the first "pr" (byte 1 and byte 2) + one in the second "pr" (byte 7).
+    const cs = [_]CursorPos{
+        .{ .cursor = 1, .anchor = 1, .seq = 1 },
+        .{ .cursor = 2, .anchor = 2, .seq = 2 },
+        .{ .cursor = 7, .anchor = 7, .seq = 3 },
+    };
+    try ed.setCursors(&cs, 0, 2);
+
+    a.compl_open = true;
+    a.compl_count = 1;
+    a.compl_sel = 0;
+    a.compl_labels[0] = "print";
+    a.compl_path_len = 0;
+
+    acceptCompletion(&a, null);
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("print + print", buf.copyRange(0, buf.len, &out));
+    try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 13), ed.allCursors()[1].cursor);
+
+    try ed.undo();
+    try std.testing.expectEqualStrings("pr + pr", buf.copyRange(0, buf.len, &out));
+    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
+
+    // Also test |pr (0) + pr| (2) boundary overlap: must not double-insert.
+    try ed.setCursors(&[_]CursorPos{
+        .{ .cursor = 0, .anchor = 0, .seq = 10 },
+        .{ .cursor = 2, .anchor = 2, .seq = 11 },
+    }, 0, 1);
+    a.compl_open = true;
+    a.compl_count = 1;
+    a.compl_sel = 0;
+    a.compl_labels[0] = "print";
+    acceptCompletion(&a, null);
+    try std.testing.expectEqualStrings("print + pr", buf.copyRange(0, buf.len, &out));
+    try std.testing.expectEqual(@as(usize, 1), ed.cursorCount());
+    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
+}
+
+test "lsp manager: jumpToDefinitionResult applies def_col via UTF-16 conversion and frees >8KB line with buf.allocator" {
+    const alloc = std.testing.allocator;
+    const Editor = @import("../editor.zig").Editor;
+
+    // Distinct buffer allocator to verify lineContentBig frees with buf.allocator (not a.allocator).
+    var buf_arena = std.heap.ArenaAllocator.init(alloc);
+    defer buf_arena.deinit();
+
+    var long_line: [9000]u8 = undefined;
+    @memset(long_line[0..8900], ' ');
+    // "😀" is 4 UTF-8 bytes / 2 UTF-16 units; "fn" follows at byte 8904 (UTF-16 col 8902).
+    @memcpy(long_line[8900..8904], "😀");
+    @memcpy(long_line[8904..8906], "fn");
+    @memset(long_line[8906..], ' ');
+
+    var initial = try alloc.alloc(u8, 4 + long_line.len);
+    defer alloc.free(initial);
+    @memcpy(initial[0..4], "top\n");
+    @memcpy(initial[4..], &long_line);
+
+    var buf = try Buffer.init(buf_arena.allocator(), initial);
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.renderer.line_height = 20.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 800;
+    a.window.client_h = 600;
+    defer {
+        if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        }
+        a.deferred.deinit(alloc);
+        a.workspace.slots.deinit(alloc);
+    }
+    var p_buf = "C:\\proj\\def.ts".*;
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed, .path = &p_buf });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    // Jump to line 1, UTF-16 column 8902 -> byte 8904 on line 1 (offset 4 + 8904 = 8908).
+    jumpToDefinitionResult(&a, "C:\\proj\\def.ts", 1, 8902);
+    try std.testing.expectEqual(@as(usize, 4 + 8904), ed.focusCursor().cursor);
 }

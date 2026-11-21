@@ -81,8 +81,8 @@ test "typescript-language-server end to end: handshake, diagnostics, fix, shutdo
     // while on the first run).
     {
         var waited: u32 = 0;
-        while (c.state != .running and waited < 60000) : (waited += 50) platform.sleepMs(50);
-        try std.testing.expectEqual(client_mod.State.running, c.state);
+        while (c.getState() != .running and waited < 60000) : (waited += 50) platform.sleepMs(50);
+        try std.testing.expectEqual(client_mod.State.running, c.getState());
     }
 
     // didOpen a file with a type error; poll for a NON-empty diagnostic
@@ -132,6 +132,10 @@ test "typescript-language-server end to end: handshake, diagnostics, fix, shutdo
     // gone by the time stop() returns (it terminates only as the last
     // resort — assert we never had to: state flips on reader EOF).
     c.stop();
-    try std.testing.expectEqual(client_mod.State.stopped, c.state);
+    try std.testing.expectEqual(client_mod.State.stopped, c.getState());
     try std.testing.expect(c.reader == null);
+}
+
+test {
+    _ = @import("manager.zig");
 }

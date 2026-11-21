@@ -82,7 +82,7 @@ pub const DocDiags = struct {
     }
 };
 
-pub const State = enum { starting, running, stopped };
+pub const State = enum(u8) { starting, running, stopped };
 
 pub const Client = struct {
     alloc: std.mem.Allocator,
@@ -90,8 +90,9 @@ pub const Client = struct {
     reader: ?std.Thread = null,
     write_lock: w.SRWLOCK = std.mem.zeroes(w.SRWLOCK),
     out_lock: w.SRWLOCK = std.mem.zeroes(w.SRWLOCK),
-    state: State = .stopped,
+    state: std.atomic.Value(State) = std.atomic.Value(State).init(.stopped),
     next_id: i64 = 1,
+    init_id: i64 = 1,
 
     /// Messages framed while `starting` (flushed on initialized — the
     /// LSP-Pascal FTempOutput trick, so callers never gate on state).
@@ -116,9 +117,16 @@ pub const Client = struct {
     compl_count: usize = 0,
     compl_arena: []u8 = &.{},
     compl_serial: u64 = 0,
-    /// Documents didOpen'd on THIS server instance (see knowsDocument).
-    opened_paths: [8][521]u8 = @splat(@splat(0)),
-    opened_count: usize = 0,
+
+    /// Documents didOpen'd on THIS server instance (protected by out_lock).
+    opened_paths: std.ArrayListUnmanaged([]u8) = .empty,
+
+    /// Per-document version tracking for stale-diagnostic filtering (protected by out_lock).
+    doc_versions: std.ArrayListUnmanaged(DocVersion) = .empty,
+    doc_version_stamp: u64 = 0,
+
+    /// Optional test transport sink (when non-null, writes append here instead of Win32 pipe).
+    test_out: ?*std.ArrayListUnmanaged(u8) = null,
 
     notify_hwnd: w.HWND = null,
     on_diags_msg: u32 = 0, // posted when diagnostics arrive
@@ -130,14 +138,33 @@ pub const Client = struct {
 
     splitter: protocol.FrameSplitter = .{},
 
+    const DocVersion = struct {
+        path: [521:0]u8 = @splat(0),
+        len: u16 = 0,
+        version: i64 = 0,
+        stamp: u64 = 0,
+    };
+    const max_doc_versions: usize = 256;
+
     pub fn init(alloc: std.mem.Allocator) Client {
         return .{ .alloc = alloc };
+    }
+
+    pub fn getState(self: *const Client) State {
+        return self.state.load(.acquire);
     }
 
     pub fn deinit(self: *Client) void {
         self.stop(); // no-op when already stopped (but joins threads)
         self.pending_out.deinit(self.alloc);
         self.splitter.deinit(self.alloc);
+        if (self.compl_arena.len > 0) {
+            self.alloc.free(self.compl_arena);
+            self.compl_arena = &.{};
+        }
+        for (self.opened_paths.items) |p| self.alloc.free(p);
+        self.opened_paths.deinit(self.alloc);
+        self.doc_versions.deinit(self.alloc);
     }
 
     // ---- lifecycle ----
@@ -145,17 +172,42 @@ pub const Client = struct {
     /// Spawn the server and run the initialize handshake (async: the
     /// response lands on the reader thread, which flips state and flushes).
     pub fn start(self: *Client, command: []const u8, root_dir: []const u8, notify_hwnd: w.HWND, diags_msg: u32) !void {
-        if (self.state != .stopped) return;
-        self.notify_hwnd = notify_hwnd;
-        self.on_diags_msg = diags_msg;
-        self.proc = platform.spawnStdioProcess(command, root_dir) orelse return error.SpawnFailed;
-        self.state = .starting;
+        if (self.state.load(.acquire) != .stopped) return;
+        if (self.reader) |t| {
+            t.join();
+            self.reader = null;
+        }
+        platform.closeStdioProcess(&self.proc);
+
+        self.pending_out.clearRetainingCapacity();
+        self.splitter.buf.clearRetainingCapacity();
+        self.splitter.cursor = 0;
+        {
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            for (self.opened_paths.items) |p| self.alloc.free(p);
+            self.opened_paths.clearRetainingCapacity();
+            self.doc_versions.clearRetainingCapacity();
+            self.doc_version_stamp = 0;
+            if (self.compl_arena.len > 0) {
+                self.alloc.free(self.compl_arena);
+                self.compl_arena = &.{};
+            }
+            self.compl_count = 0;
+            self.compl_serial = 0;
+            self.hover_len = 0;
+            self.hover_serial = 0;
+            self.def_found = false;
+            self.def_serial = 0;
+        }
+        self.next_id = 1;
 
         var abs_buf: [2048]u8 = undefined;
         const root_abs = absPathInto(root_dir, &abs_buf) orelse return error.BadRoot;
         var uri_buf: [1024]u8 = undefined;
         const root_uri = protocol.pathToUri(root_abs, &uri_buf) orelse return error.BadRoot;
 
+        const init_id = self.takeId();
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         var js: std.json.Stringify = .{ .writer = &out.writer };
@@ -163,7 +215,7 @@ pub const Client = struct {
         try js.objectField("jsonrpc");
         try js.write("2.0");
         try js.objectField("id");
-        try js.write(self.takeId());
+        try js.write(init_id);
         try js.objectField("method");
         try js.write("initialize");
         try js.objectField("params");
@@ -225,20 +277,28 @@ pub const Client = struct {
         }
         try js.endObject();
         try js.endObject();
+
+        self.notify_hwnd = notify_hwnd;
+        self.on_diags_msg = diags_msg;
+        self.init_id = init_id;
+        self.proc = platform.spawnStdioProcess(command, root_dir) orelse return error.SpawnFailed;
+        errdefer {
+            platform.terminateProcess(&self.proc);
+            platform.closeStdioProcess(&self.proc);
+            self.state.store(.stopped, .release);
+        }
+        self.state.store(.starting, .release);
         try self.send(out.written(), true); // force: the handshake must not be buffered
 
-        self.reader = std.Thread.spawn(.{}, readerMain, .{self}) catch {
-            platform.closeStdioProcess(&self.proc);
-            self.state = .stopped;
-            return error.ReaderSpawnFailed;
-        };
+        self.reader = std.Thread.spawn(.{}, readerMain, .{self}) catch return error.ReaderSpawnFailed;
     }
 
     /// Orderly shutdown: request -> exit -> terminate (TTextEditor's
-    // three-stage ladder, compressed). Idempotent.
+    /// three-stage ladder, compressed). Idempotent.
     pub fn stop(self: *Client) void {
-        if (self.state == .stopped and self.reader == null) return;
-        if (self.state != .stopped) {
+        const st = self.state.load(.acquire);
+        if (st == .stopped and self.reader == null) return;
+        if (st != .stopped) {
             _ = self.requestNoWait("shutdown", "{}");
             _ = self.notifyRaw("exit", "{}");
             if (!platform.waitProcess(&self.proc, 3000)) {
@@ -248,14 +308,13 @@ pub const Client = struct {
             }
         }
         if (self.reader) |t| {
-            // The process is dead: its pipes broke, the blocking read
-            // returns, the thread exits on its own.
-            platform.terminateProcess(&self.proc); // ensure pipe break even on odd paths
+            // Ensure pipe break on stuck/exiting paths before joining the reader thread.
+            if (platform.processAlive(&self.proc)) platform.terminateProcess(&self.proc);
             t.join();
             self.reader = null;
         }
         platform.closeStdioProcess(&self.proc);
-        self.state = .stopped;
+        self.state.store(.stopped, .release);
     }
 
     fn takeId(self: *Client) i64 {
@@ -266,47 +325,65 @@ pub const Client = struct {
 
     // ---- document sync (full-text; versioned) ----
 
-    /// Track per-document versions so diagnostics can be filtered.
-    const DocVersion = struct { path: [521:0]u8 = @splat(0), len: u16 = 0, version: i64 = 0 };
-    var doc_versions: [16]DocVersion = undefined;
-    var doc_versions_inited = false;
-
-    fn versionSlot(path: []const u8) *DocVersion {
-        if (!doc_versions_inited) {
-            for (&doc_versions) |*d| d.* = .{};
-            doc_versions_inited = true;
-        }
-        for (&doc_versions) |*d| {
-            if (d.len == 0) {
-                d.len = @intCast(@min(path.len, d.path.len - 1));
-                @memcpy(d.path[0..d.len], path[0..d.len]);
+    /// Scan for an existing matching path FIRST across all slots; only
+    /// allocate an empty slot in a second pass (prevents duplicate slots &
+    /// version regression). Caller MUST hold `self.out_lock`.
+    fn versionSlotLocked(self: *Client, path: []const u8) !*DocVersion {
+        for (self.doc_versions.items) |*d| {
+            if (d.len != 0 and std.ascii.eqlIgnoreCase(d.path[0..d.len], path)) {
+                self.doc_version_stamp +%= 1;
+                d.stamp = self.doc_version_stamp;
                 return d;
             }
-            if (std.mem.eql(u8, d.path[0..d.len], path)) return d;
         }
-        // Ring full: recycle the first slot (16 open TS files at once is
-        // beyond v1; the version just restarts for that file).
-        const d = &doc_versions[0];
-        d.* = .{};
-        d.len = @intCast(@min(path.len, d.path.len - 1));
-        @memcpy(d.path[0..d.len], path[0..d.len]);
-        return d;
+        for (self.doc_versions.items) |*d| {
+            if (d.len == 0) {
+                d.* = .{};
+                d.len = @intCast(@min(path.len, d.path.len - 1));
+                @memcpy(d.path[0..d.len], path[0..d.len]);
+                self.doc_version_stamp +%= 1;
+                d.stamp = self.doc_version_stamp;
+                return d;
+            }
+        }
+        if (self.doc_versions.items.len < max_doc_versions) {
+            var fresh: DocVersion = .{};
+            fresh.len = @intCast(@min(path.len, fresh.path.len - 1));
+            @memcpy(fresh.path[0..fresh.len], path[0..fresh.len]);
+            self.doc_version_stamp +%= 1;
+            fresh.stamp = self.doc_version_stamp;
+            try self.doc_versions.append(self.alloc, fresh);
+            return &self.doc_versions.items[self.doc_versions.items.len - 1];
+        }
+        var lru = &self.doc_versions.items[0];
+        for (self.doc_versions.items[1..]) |*d| {
+            if (d.stamp < lru.stamp) lru = d;
+        }
+        lru.* = .{};
+        lru.len = @intCast(@min(path.len, lru.path.len - 1));
+        @memcpy(lru.path[0..lru.len], path[0..lru.len]);
+        self.doc_version_stamp +%= 1;
+        lru.stamp = self.doc_version_stamp;
+        return lru;
     }
 
-    fn clearVersionSlot(path: []const u8) void {
-        if (!doc_versions_inited) return;
-        for (&doc_versions) |*d| {
-            if (d.len != 0 and std.mem.eql(u8, d.path[0..d.len], path)) d.len = 0;
+    fn clearVersionSlot(self: *Client, path: []const u8) void {
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
+        for (self.doc_versions.items) |*d| {
+            if (d.len != 0 and std.ascii.eqlIgnoreCase(d.path[0..d.len], path)) {
+                d.len = 0;
+                d.version = 0;
+                d.stamp = 0;
+            }
         }
     }
 
-    /// Version we last SENT for `path` (null = unknown/closed). Reader
-    /// thread reads this against UI-thread writes; the i64 loads stay on
-    /// one aligned word, and either ordering only ever skips a filter —
-    /// never corrupts state (review P1: the version filter itself).
-    fn knownDocVersion(path: []const u8) ?i64 {
-        if (!doc_versions_inited) return null;
-        for (&doc_versions) |*d| {
+    /// Version we last SENT for `path` (null = unknown/closed).
+    fn knownDocVersion(self: *Client, path: []const u8) ?i64 {
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
+        for (self.doc_versions.items) |*d| {
             if (d.len != 0 and std.ascii.eqlIgnoreCase(d.path[0..d.len], path)) return d.version;
         }
         return null;
@@ -317,8 +394,24 @@ pub const Client = struct {
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
-        const slot = versionSlot(path_abs); // absolute key (P0-4)
-        slot.version = 1;
+
+        // Pre-prepare opened_paths entry so post-send OOM cannot skip recording didOpen.
+        var staged_path: ?[]u8 = null;
+        errdefer if (staged_path) |p| self.alloc.free(p);
+        if (!self.knowsDocument(path_abs)) {
+            staged_path = try self.alloc.dupe(u8, path_abs);
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            try self.opened_paths.ensureUnusedCapacity(self.alloc, 1);
+        }
+
+        const ver: i64 = blk: {
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            const slot = try self.versionSlotLocked(path_abs); // absolute key (P0-4)
+            slot.version = 1;
+            break :blk slot.version;
+        };
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -337,48 +430,58 @@ pub const Client = struct {
         try js.objectField("languageId");
         try js.write(language_id);
         try js.objectField("version");
-        try js.write(slot.version);
+        try js.write(ver);
         try js.objectField("text");
         try js.write(text);
         try js.endObject();
         try js.endObject();
         try js.endObject();
         try self.send(out.written(), false);
-        self.markOpened(path_abs); // absolute key (P0-4)
+        if (staged_path) |owned| {
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            var exists = false;
+            for (self.opened_paths.items) |p| {
+                if (std.ascii.eqlIgnoreCase(p, owned)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists and self.opened_paths.items.len < self.opened_paths.capacity) {
+                self.opened_paths.appendAssumeCapacity(owned);
+                staged_path = null;
+            } else if (!exists) {
+                self.opened_paths.append(self.alloc, owned) catch {};
+                if (self.opened_paths.items.len > 0 and self.opened_paths.items[self.opened_paths.items.len - 1].ptr == owned.ptr) {
+                    staged_path = null;
+                }
+            }
+        }
     }
 
     /// Has this server seen didOpen for `path`? (case-insensitive — the
     /// TS server echoes drive letters in arbitrary case, learned live.)
-    /// The static version slots can't answer this: didChange creates them
+    /// The version slots can't answer this: didChange creates them
     /// too. manager.tick self-heals missed didOpens against this list.
     pub fn knowsDocument(self: *Client, path: []const u8) bool {
         var kb: [2048]u8 = undefined;
         const key = absPathInto(path, &kb) orelse path; // absolute key (P0-4)
-        for (self.opened_paths[0..self.opened_count]) |*p| {
-            const plen = std.mem.indexOfScalar(u8, p, 0) orelse p.len;
-            if (std.ascii.eqlIgnoreCase(p[0..plen], key)) return true;
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
+        for (self.opened_paths.items) |p| {
+            if (std.ascii.eqlIgnoreCase(p, key)) return true;
         }
         return false;
     }
 
-    fn markOpened(self: *Client, path: []const u8) void {
-        if (self.knowsDocument(path)) return;
-        if (self.opened_count >= self.opened_paths.len) return; // 8 live docs — beyond v1
-        const dst = &self.opened_paths[self.opened_count];
-        const n = @min(path.len, dst.len - 1);
-        @memcpy(dst[0..n], path[0..n]);
-        dst[n] = 0;
-        self.opened_count += 1;
-    }
-
     fn unmarkOpened(self: *Client, path: []const u8) void {
+        platform.acquireSrwLockExclusive(&self.out_lock);
+        defer platform.releaseSrwLockExclusive(&self.out_lock);
         var i: usize = 0;
-        while (i < self.opened_count) : (i += 1) {
-            const p = &self.opened_paths[i];
-            const plen = std.mem.indexOfScalar(u8, p, 0) orelse p.len;
-            if (std.ascii.eqlIgnoreCase(p[0..plen], path)) {
-                self.opened_count -= 1;
-                p.* = self.opened_paths[self.opened_count];
+        while (i < self.opened_paths.items.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(self.opened_paths.items[i], path)) {
+                self.alloc.free(self.opened_paths.items[i]);
+                _ = self.opened_paths.swapRemove(i);
                 return;
             }
         }
@@ -389,8 +492,13 @@ pub const Client = struct {
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
-        const slot = versionSlot(path_abs); // absolute key (P0-4)
-        slot.version += 1;
+        const ver: i64 = blk: {
+            platform.acquireSrwLockExclusive(&self.out_lock);
+            defer platform.releaseSrwLockExclusive(&self.out_lock);
+            const slot = try self.versionSlotLocked(path_abs); // absolute key (P0-4)
+            slot.version += 1;
+            break :blk slot.version;
+        };
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -407,7 +515,7 @@ pub const Client = struct {
         try js.objectField("uri");
         try js.write(uri);
         try js.objectField("version");
-        try js.write(slot.version);
+        try js.write(ver);
         try js.endObject();
         try js.objectField("contentChanges");
         try js.beginArray();
@@ -426,7 +534,7 @@ pub const Client = struct {
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
         var uri_buf: [1024]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
-        clearVersionSlot(path_abs); // absolute key (P0-4)
+        self.clearVersionSlot(path_abs); // absolute key (P0-4)
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -505,8 +613,8 @@ pub const Client = struct {
     /// flips state to .stopped on EOF — the server died). manager uses this
     /// to recycle dead instances instead of reusing them forever (review
     /// 2026-11-04 P0-3).
-    pub fn isAlive(self: *Client) bool {
-        return self.state != .stopped;
+    pub fn isAlive(self: *const Client) bool {
+        return self.state.load(.acquire) != .stopped;
     }
 
     // ---- raw send ----
@@ -516,6 +624,30 @@ pub const Client = struct {
         const h = std.fmt.bufPrint(&hdr, "Content-Length: {d}\r\n\r\n", .{bytes.len}) catch unreachable;
         try out.appendSlice(alloc, h);
         try out.appendSlice(alloc, bytes);
+    }
+
+    fn writeTransport(self: *Client, bytes: []const u8, timeout_ms: u32) void {
+        if (self.test_out) |sink| {
+            sink.appendSlice(self.alloc, bytes) catch {};
+            return;
+        }
+        if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
+            _ = platform.writePipe(self.proc.stdin_write, bytes, timeout_ms);
+        }
+    }
+
+    fn buildNotifyJson(js: *std.json.Stringify, method: []const u8, params_json: []const u8) bool {
+        js.beginObject() catch return false;
+        js.objectField("jsonrpc") catch return false;
+        js.write("2.0") catch return false;
+        js.objectField("method") catch return false;
+        js.write(method) catch return false;
+        if (params_json.len > 0) {
+            js.objectField("params") catch return false;
+            js.print("{s}", .{params_json}) catch return false;
+        }
+        js.endObject() catch return false;
+        return true;
     }
 
     /// Send one JSON body. Frames into a buffer first (so the pipe write
@@ -531,16 +663,14 @@ pub const Client = struct {
         platform.acquireSrwLockExclusive(&self.write_lock);
         defer platform.releaseSrwLockExclusive(&self.write_lock);
 
-        if (!force and self.state == .starting) {
-            self.pending_out.appendSlice(self.alloc, buf.items) catch {};
+        if (!force and self.state.load(.acquire) == .starting) {
+            try self.pending_out.appendSlice(self.alloc, buf.items);
             return;
         }
-        if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
-            // UI-side sends get a generous bound: normal servers answer
-            // instantly, and 2s caps the worst freeze a stuck server can
-            // cause (the old unbounded write could hang the editor).
-            _ = platform.writePipe(self.proc.stdin_write, buf.items, 2000);
-        }
+        // UI-side sends get a generous bound: normal servers answer
+        // instantly, and 2s caps the worst freeze a stuck server can
+        // cause (the old unbounded write could hang the editor).
+        self.writeTransport(buf.items, 2000);
     }
 
     fn requestNoWait(self: *Client, method: []const u8, params_json: []const u8) bool {
@@ -566,18 +696,10 @@ pub const Client = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         var js: std.json.Stringify = .{ .writer = &out.writer };
-        js.beginObject() catch return false;
-        js.objectField("jsonrpc") catch return false;
-        js.write("2.0") catch return false;
-        js.objectField("method") catch return false;
-        js.write(method) catch return false;
-        if (params_json.len > 0) {
-            js.objectField("params") catch return false;
-            js.print("{s}", .{params_json}) catch return false;
-        }
-        js.endObject() catch return false;
-        // The stop ladder (exit) must bypass the starting-buffer.
-        self.send(out.written(), std.mem.eql(u8, method, "exit")) catch return false;
+        if (!buildNotifyJson(&js, method, params_json)) return false;
+        // Handshake (`initialized`) and stop ladder (`exit`) must bypass the starting-buffer.
+        const force = std.mem.eql(u8, method, "exit") or std.mem.eql(u8, method, "initialized");
+        self.send(out.written(), force) catch return false;
         return true;
     }
 
@@ -594,10 +716,10 @@ pub const Client = struct {
                 body = self.splitter.feed(self.alloc, "") catch break;
             }
         }
-        self.state = .stopped;
+        self.state.store(.stopped, .release);
     }
 
-    fn handleMessage(self: *Client, body: []const u8) void {
+    pub fn handleMessage(self: *Client, body: []const u8) void {
         const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return;
         defer parsed.deinit();
         const obj = switch (parsed.value) {
@@ -628,17 +750,33 @@ pub const Client = struct {
             .integer => |i| i,
             else => return,
         };
-        if (id == 1) {
-            // initialize response: flip state, notify `initialized`, flush.
-            _ = self.notifyRaw("initialized", "{}");
+        if (id == self.init_id) {
+            // initialize response: send `initialized` BEFORE flushing
+            // `pending_out` (didOpen/etc.), and transition state to
+            // `.running` inside `write_lock` so no concurrent send can
+            // append to `pending_out` after the flush.
+            var init_out: std.Io.Writer.Allocating = .init(self.alloc);
+            defer init_out.deinit();
+            var init_frame: std.ArrayListUnmanaged(u8) = .empty;
+            defer init_frame.deinit(self.alloc);
+            var built_init = false;
+            {
+                var js: std.json.Stringify = .{ .writer = &init_out.writer };
+                if (buildNotifyJson(&js, "initialized", "{}")) {
+                    if (frame(init_out.written(), &init_frame, self.alloc)) |_| {
+                        built_init = true;
+                    } else |_| {}
+                }
+            }
             platform.acquireSrwLockExclusive(&self.write_lock);
-            const pending = self.pending_out.items;
-            if (self.proc.stdin_write != null and pending.len > 0) {
-                _ = platform.writePipe(self.proc.stdin_write, pending, 2000);
+            defer platform.releaseSrwLockExclusive(&self.write_lock);
+            if (self.state.load(.acquire) != .starting) return;
+            if (built_init) self.writeTransport(init_frame.items, 2000);
+            if (self.pending_out.items.len > 0) {
+                self.writeTransport(self.pending_out.items, 2000);
             }
             self.pending_out.clearRetainingCapacity();
-            platform.releaseSrwLockExclusive(&self.write_lock);
-            self.state = .running;
+            self.state.store(.running, .release);
             return;
         }
         if (id >= 1000 and id < 2000) {
@@ -734,14 +872,15 @@ pub const Client = struct {
             }
             // Arena: one block holding every label; items reference it.
             var total: usize = 0;
-            for (labels[0..count]) |l| total += l.len;
-            const arena = self.alloc.alloc(u8, total) catch return;
+            for (labels[0..count]) |l| total += @min(l.len, std.math.maxInt(u16));
+            const arena: []u8 = if (total == 0) &.{} else self.alloc.alloc(u8, total) catch return;
             var items: [max_compl_items]ComplLabel = undefined;
             var off: usize = 0;
             for (labels[0..count], 0..) |l, i| {
-                @memcpy(arena[off..][0..l.len], l);
-                items[i] = .{ .off = @intCast(off), .len = @intCast(l.len) };
-                off += l.len;
+                const llen = @min(l.len, std.math.maxInt(u16));
+                @memcpy(arena[off..][0..llen], l[0..llen]);
+                items[i] = .{ .off = @intCast(off), .len = @intCast(llen) };
+                off += llen;
             }
             platform.acquireSrwLockExclusive(&self.out_lock);
             defer platform.releaseSrwLockExclusive(&self.out_lock);
@@ -858,13 +997,11 @@ pub const Client = struct {
         frame(out.written(), &fbuf, self.alloc) catch return;
         platform.acquireSrwLockExclusive(&self.write_lock);
         defer platform.releaseSrwLockExclusive(&self.write_lock);
-        if (self.state == .starting) {
+        if (self.state.load(.acquire) == .starting) {
             self.pending_out.appendSlice(self.alloc, fbuf.items) catch {};
             return;
         }
-        if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
-            _ = platform.writePipe(self.proc.stdin_write, fbuf.items, 500);
-        }
+        self.writeTransport(fbuf.items, 500);
     }
 
     fn handleDiagnostics(self: *Client, params: ?std.json.Value) void {
@@ -885,7 +1022,7 @@ pub const Client = struct {
                 // for versions older than the one we last sent, instead of
                 // letting late pre-edit diagnostics overwrite fresher ones.
                 if (doc.version >= 1) {
-                    if (knownDocVersion(path)) |cur| {
+                    if (self.knownDocVersion(path)) |cur| {
                         if (doc.version < cur) return;
                     }
                 }
@@ -1163,4 +1300,114 @@ pub fn detectTypeScriptServer(command_out: []u8, ts_path_out: ?[]u8) ?[]const u8
     // npm-classic layouts (node on PATH) are v2 — FOCUSZ_TS_LSP covers
     // other layouts for now.
     return null;
+}
+
+test "lsp client: initialize handshake sends initialized BEFORE flushing pending didOpen" {
+    const alloc = std.testing.allocator;
+    var sink: std.ArrayListUnmanaged(u8) = .empty;
+    defer sink.deinit(alloc);
+
+    var c = Client.init(alloc);
+    defer c.deinit();
+    c.test_out = &sink;
+    c.state.store(.starting, .release);
+    try std.testing.expect(c.isAlive());
+    try std.testing.expectEqual(State.starting, c.getState());
+
+    try c.documentOpened("C:\\proj\\a.ts", "typescript", "const a = 1;");
+    try std.testing.expectEqual(@as(usize, 0), sink.items.len);
+    try std.testing.expect(c.pending_out.items.len > 0);
+
+    c.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}");
+    try std.testing.expectEqual(State.running, c.getState());
+    try std.testing.expectEqual(@as(usize, 0), c.pending_out.items.len);
+
+    const init_pos = std.mem.indexOf(u8, sink.items, "\"method\":\"initialized\"") orelse return error.MissingInitialized;
+    const open_pos = std.mem.indexOf(u8, sink.items, "\"method\":\"textDocument/didOpen\"") orelse return error.MissingDidOpen;
+    try std.testing.expect(init_pos < open_pos);
+}
+
+test "lsp client: per-client doc_versions and versionSlot two-pass scan prevent regression" {
+    const alloc = std.testing.allocator;
+    var sink_a: std.ArrayListUnmanaged(u8) = .empty;
+    defer sink_a.deinit(alloc);
+    var sink_b: std.ArrayListUnmanaged(u8) = .empty;
+    defer sink_b.deinit(alloc);
+
+    var c1 = Client.init(alloc);
+    defer c1.deinit();
+    c1.test_out = &sink_a;
+    c1.state.store(.running, .release);
+
+    var c2 = Client.init(alloc);
+    defer c2.deinit();
+    c2.test_out = &sink_b;
+    c2.state.store(.running, .release);
+
+    try c1.documentOpened("C:\\proj\\a.ts", "typescript", "");
+    try c1.documentOpened("C:\\proj\\b.ts", "typescript", "");
+    try c1.documentChanged("C:\\proj\\b.ts", "1"); // v2
+    try c1.documentChanged("C:\\proj\\b.ts", "2"); // v3
+    try std.testing.expectEqual(@as(?i64, 3), c1.knownDocVersion("c:\\proj\\b.ts"));
+
+    // c2 tracks its own independent version for the same path.
+    try c2.documentOpened("C:\\proj\\b.ts", "typescript", "");
+    try std.testing.expectEqual(@as(?i64, 1), c2.knownDocVersion("C:\\proj\\b.ts"));
+    try std.testing.expectEqual(@as(?i64, 3), c1.knownDocVersion("C:\\proj\\b.ts"));
+
+    // Close slot 0 (a.ts) then edit b.ts: must match slot 1 (b.ts) instead of taking empty slot 0.
+    try c1.documentClosed("C:\\proj\\a.ts");
+    try c1.documentChanged("C:\\proj\\b.ts", "3"); // v4
+    try std.testing.expectEqual(@as(?i64, 4), c1.knownDocVersion("C:\\proj\\b.ts"));
+    try std.testing.expectEqual(@as(usize, 2), c1.doc_versions.items.len);
+    try std.testing.expectEqual(@as(u16, 0), c1.doc_versions.items[0].len);
+
+    // Stale diagnostics (version 2 < 4) dropped; fresh diagnostics (version 4) accepted.
+    c1.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///c:/proj/b.ts\",\"version\":2,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"stale\"}]}}");
+    var diags: DocDiags = .{};
+    try std.testing.expect(!c1.takeDiagnostics("C:\\proj\\b.ts", &diags));
+
+    c1.handleMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///c:/proj/b.ts\",\"version\":4,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"message\":\"fresh\"}]}}");
+    try std.testing.expect(c1.takeDiagnostics("C:\\proj\\b.ts", &diags));
+    try std.testing.expectEqual(@as(u16, 1), diags.count);
+    try std.testing.expectEqualStrings("fresh", diags.diags[0].msg[0..diags.diags[0].msg_len]);
+}
+
+test "lsp client: opened_paths tracks >8 live docs and deinit frees unconsumed compl_arena" {
+    const alloc = std.testing.allocator;
+    var sink: std.ArrayListUnmanaged(u8) = .empty;
+    defer sink.deinit(alloc);
+
+    var c = Client.init(alloc);
+    defer c.deinit();
+    c.test_out = &sink;
+    c.state.store(.running, .release);
+
+    var paths: [16][32]u8 = undefined;
+    for (0..16) |i| {
+        const p = std.fmt.bufPrint(&paths[i], "C:\\proj\\f{d}.ts", .{i}) catch unreachable;
+        try c.documentOpened(p, "typescript", "const x = 1;");
+    }
+    for (0..16) |i| {
+        const p = std.fmt.bufPrint(&paths[i], "C:\\proj\\f{d}.ts", .{i}) catch unreachable;
+        try std.testing.expect(c.knowsDocument(p));
+    }
+    try c.documentClosed("C:\\proj\\f3.ts");
+    try std.testing.expect(!c.knowsDocument("C:\\proj\\f3.ts"));
+    try std.testing.expect(c.knowsDocument("C:\\proj\\f15.ts"));
+
+    // Unconsumed completion response must be freed by Client.deinit without leaking.
+    c.handleMessage("{\"jsonrpc\":\"2.0\",\"id\":3001,\"result\":{\"items\":[{\"label\":\"alpha\"},{\"label\":\"beta\"}]}}");
+    try std.testing.expect(c.compl_arena.len > 0);
+
+    // Oversized root fails before spawning any process.
+    var bad_root: [2100]u8 = undefined;
+    @memset(&bad_root, 'a');
+    bad_root[0] = 'C';
+    bad_root[1] = ':';
+    bad_root[2] = '\\';
+    var c_err = Client.init(alloc);
+    defer c_err.deinit();
+    try std.testing.expectError(error.BadRoot, c_err.start("nonexistent.exe", &bad_root, null, 0));
+    try std.testing.expectEqual(State.stopped, c_err.getState());
 }
