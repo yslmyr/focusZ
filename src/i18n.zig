@@ -81,6 +81,9 @@ pub const Key = enum {
     n_build_errors,
     n_keybind_run,
     n_lang,
+    n_open_failed,
+    n_op_failed,
+    n_refresh_failed,
     w_error,
     w_errors,
 };
@@ -147,6 +150,9 @@ const table = [_]Entry{
     .{ .en = "{s}: {d} {s}", .zh = "{s}：{d} {s}" },
     .{ .en = "key binding: run '{s}' (focus-config)", .zh = "快捷键：运行“{s}”（focus-config）" },
     .{ .en = "Interface language: {s}", .zh = "界面语言：{s}" },
+    .{ .en = "Open failed", .zh = "打开失败" },
+    .{ .en = "Operation failed (out of memory)", .zh = "操作失败（内存不足）" },
+    .{ .en = "Workspace refresh failed", .zh = "工作区刷新失败" },
     .{ .en = "error", .zh = "个错误" },
     .{ .en = "errors", .zh = "个错误" },
 };
@@ -156,12 +162,17 @@ comptime {
         @compileError("i18n table out of sync with Key enum");
 }
 
-/// Localized text for `key` in the current language.
-pub fn t(key: Key) []const u8 {
-    return switch (lang) {
+/// Localized text for `key` in a specific language (comptime-callable).
+pub fn tFor(l: Lang, key: Key) []const u8 {
+    return switch (l) {
         .en => table[@backingInt(key)].en,
         .zh => table[@backingInt(key)].zh,
     };
+}
+
+/// Localized text for `key` in the current language.
+pub fn t(key: Key) []const u8 {
+    return tFor(lang, key);
 }
 
 /// Runtime-format a localized template into `buf`. std.fmt requires comptime
@@ -239,8 +250,8 @@ fn detectSystem() Lang {
 }
 
 /// Apply a setting: set the resolved language. Callers that change it at
-/// runtime follow up with widgets/confirm.zig refreshLabels() + a repaint
-/// (kept out of here so this module stays below the widget layer).
+/// runtime trigger a repaint; confirm.zig resolves labels dynamically from
+/// `i18n.lang`.
 pub fn applySetting(s: Setting) Lang {
     lang = resolve(s);
     return lang;

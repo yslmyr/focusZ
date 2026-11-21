@@ -9,6 +9,7 @@ pub const Backend = enum { gdip, d2d };
 const std = @import("std");
 
 const wchar = @import("wchar.zig");
+const platform = @import("platform/mod.zig");
 
 pub const gdip = @import("c.zig").w;
 const Theme = @import("theme.zig").Theme;
@@ -61,58 +62,21 @@ pub fn argbToColorF(argb: u32) gdip.D2D1_COLOR_F {
 
 /// Physical desktop DPI via GetDeviceCaps (shared by both backends' font
 /// sizing: DWrite formats take pixel sizes, GDI+ fonts take px at UnitPixel).
-pub fn desktopDpi() f32 {
-    const dc = gdip.GetDC(null);
-    if (dc == null) return 96.0;
-    const d = gdip.GetDeviceCaps(dc, gdip.LOGPIXELSY);
-    _ = gdip.ReleaseDC(null, dc);
-    return @floatFromInt(d);
-}
+pub const desktopDpi = platform.desktopDpi;
 
 /// FOCUSZ_BACKEND=gdip|d2d pins the backend (parity checks and bisecting a
 /// rendering regression); unset/unknown means "try D2D, fall back to GDI+".
 pub fn forcedBackend() ?Backend {
     var buf: [16]u16 = @splat(0);
-    const n = gdip.GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_BACKEND"), &buf, buf.len);
+    const n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_BACKEND"), &buf);
     if (n == 0 or n >= buf.len) return null;
     if (std.mem.eql(u16, buf[0..n], std.unicode.utf8ToUtf16LeStringLiteral("gdip"))) return .gdip;
     if (std.mem.eql(u16, buf[0..n], std.unicode.utf8ToUtf16LeStringLiteral("d2d"))) return .d2d;
     return null;
 }
 
-// Opt-in diagnostics: FOCUSZ_TRACE=<path> appends one line per rendering step
-// to that file. A file (rather than std.debug.print) is used because the app is
-// a GUI-subsystem binary with no console, and stdout/stderr are not reliably
-// collectable from a packaged or under-a-runner process.
-var trace_handle: gdip.HANDLE = null;
-var trace_checked: bool = false;
-fn traceFile() gdip.HANDLE {
-    if (!trace_checked) {
-        trace_checked = true;
-        var wbuf: [512]u16 = @splat(0);
-        const n = gdip.GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_TRACE"), &wbuf, wbuf.len);
-        if (n == 0 or n >= wbuf.len) return null;
-        trace_handle = gdip.CreateFileW(
-            &wbuf,
-            gdip.GENERIC_WRITE,
-            gdip.FILE_SHARE_READ | gdip.FILE_SHARE_WRITE,
-            null,
-            gdip.OPEN_ALWAYS,
-            gdip.FILE_ATTRIBUTE_NORMAL,
-            null,
-        );
-    }
-    return trace_handle;
-}
-
-pub fn trace(comptime fmt: []const u8, args: anytype) void {
-    const h = traceFile() orelse return;
-    var buf: [1024]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, fmt ++ "\r\n", args) catch return;
-    _ = gdip.SetFilePointer(h, 0, null, gdip.FILE_END);
-    var written: gdip.DWORD = 0;
-    _ = gdip.WriteFile(h, line.ptr, @intCast(line.len), &written, null);
-}
+// Opt-in diagnostics live in platform; re-export render.trace as a facade.
+pub const trace = platform.trace;
 
 pub const Renderer = struct {
     // A6 split: the D2D device chain lives in render/d2d.zig as plain fns

@@ -161,3 +161,7 @@ pub const createCompatibleBitmap = impl.createCompatibleBitmap;
 pub const selectObject = impl.selectObject;
 pub const deleteObject = impl.deleteObject;
 pub const getDIBits = impl.getDIBits;
+pub const beginHighResTimer = impl.beginHighResTimer;
+pub const endHighResTimer = impl.endHighResTimer;
+pub const desktopDpi = impl.desktopDpi;
+pub const trace = impl.trace;

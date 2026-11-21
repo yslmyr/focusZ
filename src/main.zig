@@ -548,12 +548,6 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
     std.debug.print("== ok ==\n", .{});
 }
 
-// focus platform_setup: 1ms timer resolution so SetTimer's 10ms frame pump
-// isn't quantized to the default 15.6ms (which caps animation at ~64fps and
-// jitters). WIN32_LEAN_AND_MEAN excludes mmsystem.h, so declare it directly.
-extern "winmm" fn timeBeginPeriod(uPeriod: u32) u32;
-extern "winmm" fn timeEndPeriod(uPeriod: u32) u32;
-
 // The exe links as a GUI (WINDOWS) subsystem binary (build.zig) so launching
 // it from Explorer never pops a console window. When it is started from a
 // terminal instead, attach to that terminal's console and give stdout/stderr a
@@ -605,8 +599,8 @@ pub fn main() !void {
     // Windows bitmap-stretches our 96-dpi output on high-DPI displays and
     // text looks blurry (one reason focus looks sharper).
     platform.setup();
-    _ = timeBeginPeriod(1);
-    defer _ = timeEndPeriod(1);
+    platform.beginHighResTimer(1);
+    defer platform.endHighResTimer(1);
 
     const allocator = a.allocator;
 

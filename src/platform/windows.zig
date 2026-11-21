@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const w = @import("../c.zig").w;
+const num = @import("../num.zig");
 
 pub const Handle = w.HWND;
 pub const Instance = w.HINSTANCE;
@@ -339,8 +340,8 @@ pub fn classIcon(handle: Handle, small: bool) usize {
 
 /// Minimum tracking size in physical pixels (WM_GETMINMAXINFO).
 pub fn setMinTrackSize(mmi: *w.MINMAXINFO, w_px: f32, h_px: f32) void {
-    mmi.ptMinTrackSize.x = @intFromFloat(w_px);
-    mmi.ptMinTrackSize.y = @intFromFloat(h_px);
+    mmi.ptMinTrackSize.x = num.clampInt(w.LONG, w_px);
+    mmi.ptMinTrackSize.y = num.clampInt(w.LONG, h_px);
 }
 
 // ---- system services (P1b) ----
@@ -1576,3 +1577,63 @@ pub const config_search_dirs = [_][]const u8{ "global.focus-config", "focus-conf
 
 /// The shipped default config, relative to the working directory.
 pub const default_config_rel = "..\\config\\default.focus-config";
+
+// focus platform_setup: 1ms timer resolution so SetTimer's 10ms frame pump
+// isn't quantized to the default 15.6ms (which caps animation at ~64fps and
+// jitters). WIN32_LEAN_AND_MEAN excludes mmsystem.h, so declare it directly.
+extern "winmm" fn timeBeginPeriod(uPeriod: u32) u32;
+extern "winmm" fn timeEndPeriod(uPeriod: u32) u32;
+
+pub fn beginHighResTimer(period_ms: u32) void {
+    _ = timeBeginPeriod(period_ms);
+}
+
+pub fn endHighResTimer(period_ms: u32) void {
+    _ = timeEndPeriod(period_ms);
+}
+
+/// Physical desktop DPI via GetDeviceCaps (shared by both backends' font
+/// sizing: DWrite formats take pixel sizes, GDI+ fonts take px at UnitPixel).
+pub fn desktopDpi() f32 {
+    const dc = w.GetDC(null);
+    if (dc == null) return 96.0;
+    const d = w.GetDeviceCaps(dc, w.LOGPIXELSY);
+    _ = w.ReleaseDC(null, dc);
+    if (d <= 0) return 96.0;
+    return @floatFromInt(d);
+}
+
+// Opt-in diagnostics: FOCUSZ_TRACE=<path> appends one line per step to that
+// file. A file (rather than std.debug.print) is used because the app is a
+// GUI-subsystem binary with no console, and stdout/stderr are not reliably
+// collectable from a packaged or under-a-runner process.
+var trace_handle: w.HANDLE = null;
+var trace_checked: bool = false;
+fn traceFile() w.HANDLE {
+    if (!trace_checked) {
+        trace_checked = true;
+        var wbuf: [512]u16 = @splat(0);
+        const n = readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_TRACE"), &wbuf);
+        if (n == 0 or n >= wbuf.len) return null;
+        const h = w.CreateFileW(
+            &wbuf,
+            w.GENERIC_WRITE,
+            w.FILE_SHARE_READ | w.FILE_SHARE_WRITE,
+            null,
+            w.OPEN_ALWAYS,
+            w.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (h != w.INVALID_HANDLE_VALUE and h != null) trace_handle = h;
+    }
+    return trace_handle;
+}
+
+pub fn trace(comptime fmt: []const u8, args: anytype) void {
+    const h = traceFile() orelse return;
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, fmt ++ "\r\n", args) catch return;
+    _ = w.SetFilePointer(h, 0, null, w.FILE_END);
+    var written: w.DWORD = 0;
+    _ = w.WriteFile(h, line.ptr, @intCast(line.len), &written, null);
+}

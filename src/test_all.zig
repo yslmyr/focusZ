@@ -3,6 +3,8 @@ const std = @import("std");
 const langs_data = @import("langs_data.zig");
 
 test {
+    _ = @import("small_buf.zig");
+    _ = @import("num.zig");
     _ = @import("buffer.zig");
     _ = @import("field.zig");
     _ = @import("render/hash.zig");

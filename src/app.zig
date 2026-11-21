@@ -507,6 +507,11 @@ pub const App = struct {
     lsp_diag_count: usize = 0,
     /// Hover request serial in flight (stale answers dropped at drain).
     lsp_hover_serial: u64 = 0,
+    /// Per-App LSP request serial sources, kind-tagged by band:
+    /// hover 1001..1999, definition 2001..2999, completion 3001..3999.
+    lsp_hover_serial_src: u64 = 1000,
+    lsp_def_serial_src: u64 = 2000,
+    lsp_compl_serial_src: u64 = 3000,
     /// Completion popup state (report: auto-complete). Items are
     /// FILTERED views of the client's label list; arena owns label bytes.
     compl_open: bool = false,
@@ -593,6 +598,24 @@ pub const App = struct {
             self.* = .{};
         }
     };
+
+    pub fn nextLspHoverSerial(self: *App) u64 {
+        self.lsp_hover_serial_src += 1;
+        if (self.lsp_hover_serial_src >= 2000) self.lsp_hover_serial_src = 1001;
+        return self.lsp_hover_serial_src;
+    }
+
+    pub fn nextLspDefSerial(self: *App) u64 {
+        self.lsp_def_serial_src += 1;
+        if (self.lsp_def_serial_src >= 3000) self.lsp_def_serial_src = 2001;
+        return self.lsp_def_serial_src;
+    }
+
+    pub fn nextLspComplSerial(self: *App) u64 {
+        self.lsp_compl_serial_src += 1;
+        if (self.lsp_compl_serial_src >= 4000) self.lsp_compl_serial_src = 3001;
+        return self.lsp_compl_serial_src;
+    }
 
     pub fn tab_size_spaces(self: *const App) []const u8 {
         return switch (self.painter.tab_size) {

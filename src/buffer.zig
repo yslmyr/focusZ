@@ -129,6 +129,9 @@ pub const Buffer = struct {
         // the notify blamed a phantom "shared file changed". Same family as
         // the replaceAll fix (r5 P2-6), which had only fixed its own site.
         try self.ensureGap(s.len);
+        // Reserve notification capacity before mutating serial/gap so sibling
+        // split panes cannot miss an edit notification on OOM.
+        try self.notifications.ensureUnusedCapacity(self.allocator, 1);
         self.edit_serial +%= 1;
         self.moveGap(p);
         @memcpy(self.text[self.gap_start .. self.gap_start + s.len], s);
@@ -140,7 +143,7 @@ pub const Buffer = struct {
         // than a loud failure, and callers catch {} (adversarial review r2,
         // P2-19).
         self.rebuildLines(p, @intCast(s.len), p + s.len) catch @panic("line index rebuild failed after insert");
-        self.notifications.append(self.allocator, .{ .offset = p, .delta = @intCast(s.len), .lines_delta = countNewlines(s) }) catch {};
+        self.notifications.appendAssumeCapacity(.{ .offset = p, .delta = @intCast(s.len), .lines_delta = countNewlines(s) });
     }
 
     pub fn deleteRange(self: *Buffer, start: usize, end: usize) void {
@@ -172,6 +175,8 @@ pub const Buffer = struct {
         // exists (garbage reads downstream). OOM inside this operation is
         // not recoverable — fail loudly .
         self.rebuildLines(s, -@as(isize, @intCast(e - s)), s) catch @panic("line index rebuild failed after delete");
+        // Infallible void path: edit_serial already bumped above so sibling
+        // editors still fall back to resync if notification tracking hits OOM.
         self.notifications.append(self.allocator, .{ .offset = s, .delta = -@as(isize, @intCast(e - s)), .lines_delta = -removed_nl }) catch {};
     }
 
@@ -186,6 +191,8 @@ pub const Buffer = struct {
         // undo (fixes-recheck r5 P2-6).
         const cap = @max(content.len, min_capacity);
         const new_text = try self.allocator.alloc(u8, cap);
+        errdefer self.allocator.free(new_text);
+        try self.notifications.ensureUnusedCapacity(self.allocator, 1);
         // Common-prefix point BEFORE the old text is freed (focus's
         // normalization): cursors/anchors before it survive the swap, so
         // that is where the notification anchors.
@@ -207,12 +214,12 @@ pub const Buffer = struct {
         // a silent index failure would describe a buffer that no longer
         // exists.
         self.rebuildLinesFull() catch @panic("line index rebuild failed after replaceAll");
-        self.notifications.append(self.allocator, .{
+        self.notifications.appendAssumeCapacity(.{
             .offset = pfx,
             .delta = @as(isize, @intCast(content.len)) - @as(isize, @intCast(old_len)),
             .lines_delta = @as(isize, @intCast(self.lineCount())) - old_lines,
             .full_replace = true,
-        }) catch {};
+        });
     }
 
     fn rebuildLinesFull(self: *Buffer) !void {
@@ -447,6 +454,14 @@ pub const Buffer = struct {
         if (need <= stack.len) return self.lineSlice(line, stack);
         heap.* = self.allocator.alloc(u8, need) catch return self.lineSlice(line, stack);
         return self.lineSlice(line, heap.*.?);
+    }
+
+    /// Read line content (no trailing newline) using a SmallBuf(u8, N) backed by
+    /// the Buffer's own allocator so cleanup never mismatches allocators.
+    pub fn lineContentInto(self: *const Buffer, line: usize, buf: anytype) []const u8 {
+        const need = self.lineLenNoNewline(line);
+        const dst = buf.ensureLossy(self.allocator, need);
+        return self.lineSlice(line, dst);
     }
 
     pub fn copyRange(self: *const Buffer, start: usize, end: usize, out: []u8) []u8 {
