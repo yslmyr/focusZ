@@ -91,7 +91,7 @@ pub const Buffer = struct {
         return self.text[self.phys(logical)];
     }
 
-    fn ensureGap(self: *Buffer, needed: usize) !void {
+    pub fn ensureGap(self: *Buffer, needed: usize) !void {
         if (self.gap_len >= needed) return;
         const new_cap = @max(self.len + needed, @max(self.len * 2, min_capacity));
         const new_text = try self.allocator.alloc(u8, new_cap);
@@ -121,6 +121,7 @@ pub const Buffer = struct {
     // ---- edits ----
 
     pub fn insert(self: *Buffer, pos: usize, s: []const u8) !void {
+        if (s.len == 0) return;
         const p = @min(pos, self.len);
         // Bump only AFTER the fallible gap growth (fixes-recheck r6 P2-7):
         // bumping first poisoned the serial on an insert-OOM — the next
@@ -189,8 +190,9 @@ pub const Buffer = struct {
         // normalization): cursors/anchors before it survive the swap, so
         // that is where the notification anchors.
         var pfx: usize = 0;
-        const m = @min(self.len, content.len);
-        while (pfx < m and self.text[pfx] == content[pfx]) pfx += 1;
+        const old_len = self.len;
+        const m = @min(old_len, content.len);
+        while (pfx < m and self.at(pfx) == content[pfx]) pfx += 1;
         const old_lines: isize = @intCast(self.lineCount());
         self.edit_serial +%= 1;
         if (self.text.len > 0) self.allocator.free(self.text);
@@ -207,7 +209,7 @@ pub const Buffer = struct {
         self.rebuildLinesFull() catch @panic("line index rebuild failed after replaceAll");
         self.notifications.append(self.allocator, .{
             .offset = pfx,
-            .delta = @as(isize, @intCast(content.len)) - @as(isize, @intCast(m)),
+            .delta = @as(isize, @intCast(content.len)) - @as(isize, @intCast(old_len)),
             .lines_delta = @as(isize, @intCast(self.lineCount())) - old_lines,
             .full_replace = true,
         }) catch {};
@@ -653,4 +655,44 @@ test "lineColToByte snaps mid-codepoint columns back to codepoint boundary" {
     try std.testing.expectEqual(@as(usize, 8), buf.lineColToByte(1, 3)); // mid emoji
     try std.testing.expectEqual(@as(usize, 12), buf.lineColToByte(1, 4));
     try std.testing.expectEqual(@as(usize, 13), buf.lineColToByte(1, 99)); // EOF
+}
+
+test "insert empty string is a no-op without serial bump or notification" {
+    var buf = try Buffer.init(std.testing.allocator, "abc");
+    defer buf.deinit();
+    const serial_before = buf.edit_serial;
+    try buf.insert(1, "");
+    try std.testing.expectEqual(serial_before, buf.edit_serial);
+    try std.testing.expectEqual(@as(usize, 0), buf.notifications.items.len);
+    try std.testing.expectEqual(@as(usize, 3), buf.len);
+}
+
+test "replaceAll respects gap when finding common prefix and emits signed shrink delta" {
+    var buf = try Buffer.init(std.testing.allocator, "abcdef");
+    defer buf.deinit();
+    // Move the gap to index 2 by inserting and deleting there.
+    try buf.insert(2, "XYZ");
+    buf.deleteRange(2, 5);
+    buf.notifications.clearRetainingCapacity();
+
+    // Common prefix "abcd" crosses the gap at index 2.
+    try buf.replaceAll("abcdZZ");
+    try std.testing.expectEqual(@as(usize, 1), buf.notifications.items.len);
+    try std.testing.expectEqual(@as(usize, 4), buf.notifications.items[0].offset);
+    try std.testing.expectEqual(@as(isize, 0), buf.notifications.items[0].delta);
+
+    buf.notifications.clearRetainingCapacity();
+    // Shrinking from 6 bytes to 3 bytes must emit signed delta -3 (not 0).
+    try buf.replaceAll("ab!");
+    try std.testing.expectEqual(@as(usize, 1), buf.notifications.items.len);
+    try std.testing.expectEqual(@as(usize, 2), buf.notifications.items[0].offset);
+    try std.testing.expectEqual(@as(isize, -3), buf.notifications.items[0].delta);
+    try std.testing.expect(buf.notifications.items[0].full_replace);
+
+    buf.notifications.clearRetainingCapacity();
+    // Growing from 3 bytes to 7 bytes must emit signed delta +4.
+    try buf.replaceAll("ab!1234");
+    try std.testing.expectEqual(@as(usize, 1), buf.notifications.items.len);
+    try std.testing.expectEqual(@as(usize, 3), buf.notifications.items[0].offset);
+    try std.testing.expectEqual(@as(isize, 4), buf.notifications.items[0].delta);
 }

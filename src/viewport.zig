@@ -981,8 +981,8 @@ pub fn xToLineByteFrom(a: *App, line: usize, base_col: usize, target_x: f32) usi
         var w16: [8192]u16 = undefined;
         var w16_heap: ?[]u16 = null;
         defer if (w16_heap) |hh| a.allocator.free(hh);
-        const w16_dst: []u16 = if (content.len <= w16.len) w16[0..] else blk: {
-            const hh = a.allocator.alloc(u16, content.len) catch break :blk w16[0..];
+        const w16_dst: []u16 = if (content.len + 1 <= w16.len) w16[0..] else blk: {
+            const hh = a.allocator.alloc(u16, content.len + 1) catch break :blk w16[0..];
             w16_heap = hh;
             break :blk hh;
         };
@@ -1186,4 +1186,63 @@ test "pane splitter geometry exposes an adjustable split ratio" {
     } else {
         return error.MissingAdjustableSplitterState;
     }
+}
+
+test "viewport lineContentBig frees use buffer allocator and xToLineByteFrom handles >8KB lines" {
+    const t = std.testing;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = editor_mod.Editor;
+
+    var buf_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer std.debug.assert(buf_gpa.deinit() == 0);
+    const buf_alloc = buf_gpa.allocator();
+
+    const long_line = try t.allocator.alloc(u8, 9000);
+    defer t.allocator.free(long_line);
+    @memset(long_line, 'a');
+
+    var buffer = try Buffer.init(buf_alloc, long_line);
+    defer buffer.deinit();
+    var editor = Editor.init(t.allocator, &buffer);
+    defer editor.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        }
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buffer, .editor = &editor });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+    a.renderer.line_height = 20.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 400;
+    a.window.client_h = 400;
+
+    // Exercise every lineContentBig path in viewport.zig with distinct buf_alloc vs a.allocator.
+    const px = lineByteToX(a, 0, 8500);
+    try t.expectApproxEqAbs(@as(f32, 8500.0 * 8.0), px, 0.01);
+    try t.expectEqual(@as(usize, 8500), xToLineByteFrom(a, 0, 0, px));
+
+    // Verify UTF-16 destination sizing (+1 for null terminator) fits all 8192 ASCII chars.
+    var w16_exact: [8192]u16 = undefined;
+    var w16_plus1: [8193]u16 = undefined;
+    try t.expectEqual(@as(usize, 8191), render.toUtf16(long_line[0..8192], &w16_exact));
+    try t.expectEqual(@as(usize, 8192), render.toUtf16(long_line[0..8192], &w16_plus1));
+
+    a.layout.line_wrap = true;
+    try t.expect(totalVisualRows(a) >= 1);
+    _ = cursorAbsRow(a, .{ .line = 0, .col = 8500 });
+    _ = wrapSegOf(a, 0, 8500);
+    columnSelectStep(a, .right);
+    columnSelectStep(a, .left);
 }

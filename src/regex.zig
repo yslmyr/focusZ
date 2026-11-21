@@ -157,11 +157,14 @@ pub const Regex = struct {
 };
 
 const Parser = struct {
+    const max_parse_depth: u32 = 128;
+
     alloc: Allocator,
     classes: std.ArrayList(*Class) = .empty,
     arena: std.heap.ArenaAllocator,
     pat: []const u8,
     i: usize = 0,
+    depth: u32 = 0,
 
     fn node(self: *Parser, n: Node) !*Node {
         const p = try self.arena.allocator().create(Node);
@@ -175,6 +178,10 @@ const Parser = struct {
     }
 
     fn parseAlt(self: *Parser) anyerror!*Node {
+        if (self.depth >= max_parse_depth) return error.PatternTooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+
         var l = try self.parseConcat();
         while (self.peek() == '|') {
             self.i += 1;
@@ -185,13 +192,21 @@ const Parser = struct {
     }
 
     fn parseConcat(self: *Parser) anyerror!*Node {
-        var l = try self.node(.empty);
+        var first: ?*Node = null;
+        var prev: ?*Node = null;
         while (self.peek()) |ch| {
             if (ch == '|' or ch == ')') break;
             const r = try self.parsePiece();
-            l = try self.node(.{ .concat = .{ .l = l, .r = r } });
+            const empty = try self.node(.empty);
+            const c = try self.node(.{ .concat = .{ .l = r, .r = empty } });
+            if (prev) |p| {
+                p.concat.r = c;
+            } else {
+                first = c;
+            }
+            prev = c;
         }
-        return l;
+        return first orelse self.node(.empty);
     }
 
     fn parsePiece(self: *Parser) anyerror!*Node {
@@ -360,9 +375,12 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
     if (parser.i != pattern.len) return error.TrailingGarbage;
 
     var prog = std.ArrayList(Inst).empty;
+    errdefer prog.deinit(allocator);
     const E = struct {
         alloc: Allocator,
         prog: *std.ArrayList(Inst),
+
+        const max_gen_depth: u32 = 512;
 
         fn emit(self: @This(), inst: Inst) !u32 {
             const idx: u32 = @intCast(self.prog.items.len);
@@ -370,7 +388,8 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
             return idx;
         }
 
-        fn gen(self: @This(), n: *const Node) anyerror!void {
+        fn gen(self: @This(), n: *const Node, depth: u32) anyerror!void {
+            if (depth >= max_gen_depth) return error.PatternTooDeep;
             switch (n.*) {
                 .empty => {},
                 .char => |c| _ = try self.emit(.{ .char = c }),
@@ -378,17 +397,28 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
                 .class => |c| _ = try self.emit(.{ .class = c }),
                 .bol => _ = try self.emit(.bol),
                 .eol => _ = try self.emit(.eol),
-                .concat => |cr| {
-                    try self.gen(cr.l);
-                    try self.gen(cr.r);
+                .concat => {
+                    var cur: *const Node = n;
+                    while (true) {
+                        switch (cur.*) {
+                            .concat => |c2| {
+                                try self.gen(c2.l, depth + 1);
+                                cur = c2.r;
+                            },
+                            else => {
+                                try self.gen(cur, depth + 1);
+                                break;
+                            },
+                        }
+                    }
                 },
                 .alt => |ar| {
                     const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
                     const a_start: u32 = @intCast(self.prog.items.len);
-                    try self.gen(ar.l);
+                    try self.gen(ar.l, depth + 1);
                     const jmp = try self.emit(.{ .jmp = 0 });
                     const b_start: u32 = @intCast(self.prog.items.len);
-                    try self.gen(ar.r);
+                    try self.gen(ar.r, depth + 1);
                     const end: u32 = @intCast(self.prog.items.len);
                     self.prog.items[sp] = .{ .split = .{ .a = a_start, .b = b_start } };
                     self.prog.items[jmp] = .{ .jmp = end };
@@ -396,14 +426,14 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
                 .star => |inner| {
                     const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
                     const body: u32 = @intCast(self.prog.items.len);
-                    try self.gen(inner);
+                    try self.gen(inner, depth + 1);
                     _ = try self.emit(.{ .jmp = sp });
                     const after: u32 = @intCast(self.prog.items.len);
                     self.prog.items[sp] = .{ .split = .{ .a = body, .b = after } };
                 },
                 .plus => |inner| {
                     const body: u32 = @intCast(self.prog.items.len);
-                    try self.gen(inner);
+                    try self.gen(inner, depth + 1);
                     const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
                     const after: u32 = @intCast(self.prog.items.len);
                     self.prog.items[sp] = .{ .split = .{ .a = body, .b = after } };
@@ -411,7 +441,7 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
                 .opt => |inner| {
                     const sp = try self.emit(.{ .split = .{ .a = 0, .b = 0 } });
                     const body: u32 = @intCast(self.prog.items.len);
-                    try self.gen(inner);
+                    try self.gen(inner, depth + 1);
                     const after: u32 = @intCast(self.prog.items.len);
                     self.prog.items[sp] = .{ .split = .{ .a = body, .b = after } };
                 },
@@ -419,7 +449,7 @@ pub fn compile(allocator: Allocator, pattern: []const u8, case_fold: bool) !Rege
         }
     }{ .alloc = allocator, .prog = &prog };
 
-    try E.gen(tree);
+    try E.gen(tree, 0);
     _ = try E.emit(.match);
 
     const owned_prog = try prog.toOwnedSlice(allocator); // last fallible step: classes belong to owned_prog from here
@@ -529,4 +559,40 @@ test "UTF-8 find does not skip character after multi-byte rune or loop mid-codep
     const m_end = re_end.find(zh_a, 0).?;
     try std.testing.expectEqual(@as(usize, 7), m_end.start);
     try std.testing.expectEqual(@as(usize, 7), m_end.end);
+}
+
+test "compile rejects deeply nested groups without stack overflow or leak" {
+    const alloc = std.testing.allocator;
+    const depth = 200;
+    var pat: [depth * 2 + 8]u8 = undefined;
+    @memset(pat[0..depth], '(');
+    @memcpy(pat[depth .. depth + 6], "[a-z]a");
+    @memset(pat[depth + 6 .. depth * 2 + 6], ')');
+    try std.testing.expectError(error.PatternTooDeep, compile(alloc, pat[0 .. depth * 2 + 6], false));
+}
+
+test "compile handles long flat concatenation and OOM cleanup cleanly" {
+    const alloc = std.testing.allocator;
+    const long_pat = try alloc.alloc(u8, 4096);
+    defer alloc.free(long_pat);
+    @memset(long_pat, 'a');
+    var re = try compile(alloc, long_pat, false);
+    defer re.deinit();
+    const m = re.find(long_pat, 0).?;
+    try std.testing.expectEqual(@as(usize, 0), m.start);
+    try std.testing.expectEqual(@as(usize, 4096), m.end);
+
+    // Exhaustive OOM injection across every allocation in compile (arena, classes, prog).
+    const pat = "([a-z]+|\\d+)foo?";
+    var fail_at: usize = 0;
+    while (fail_at < 64) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_at });
+        if (compile(failing.allocator(), pat, false)) |compiled| {
+            var c = compiled;
+            c.deinit();
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

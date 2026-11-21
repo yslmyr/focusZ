@@ -21,6 +21,10 @@ const indent_unit = Editor.indent_unit;
 pub fn copyRangeBig(self: *Editor, buf: *const Buffer, start: usize, end: usize, stack: []u8, heap: *?[]u8) []const u8 {
     const need = end - start;
     if (need <= stack.len) return buf.copyRange(start, end, stack);
+    if (heap.*) |old| {
+        self.allocator.free(old);
+        heap.* = null;
+    }
     // OOM must refuse, not hand back a truncated copy: callers delete the
     // full range afterwards, so the old fallback reintroduced the exact
     // H2 data-loss this helper exists to prevent.
@@ -69,6 +73,7 @@ pub fn lineBlockRange(buf: *const Buffer, l1: usize, l2: usize) struct { start: 
 /// write path the reserve pattern covers — the old order left a mutated
 /// buffer with an undo record whose offset replayed wrongly on OOM.
 pub fn insertAt(self: *Editor, pos: usize, text: []const u8) !void {
+    if (text.len == 0) return;
     self.checkForeignDrift(); // r5 P1-2
     const record_text = try self.allocator.dupe(u8, text);
     errdefer self.allocator.free(record_text);
@@ -571,8 +576,11 @@ pub fn unindentLines(self: *Editor, buf: *const Buffer) !void {
     return unindentLinesWithWidth(self, buf, indent_unit.len);
 }
 
-/// Ctrl-/ : toggle line comments (//) across all cursors cleanly aligned at each span's min indent.
+/// Ctrl-/ : toggle line comments across all cursors cleanly aligned at each span's min indent.
 pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
+    const lc = if (buf.lang) |l| l.line_comment else "//";
+    if (lc.len == 0) return;
+
     const spans = try collectMergedLineSpans(self, buf, self.allocator);
     defer self.allocator.free(spans);
 
@@ -591,19 +599,38 @@ pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
         var ln = sp.l1;
         while (ln <= sp.l2) : (ln += 1) {
             var tmp: [8192]u8 = undefined;
-            const content = buf.lineSlice(ln, &tmp);
+            var tmp_heap: ?[]u8 = null;
+            defer if (tmp_heap) |h| buf.allocator.free(h);
+            const content = buf.lineContentBig(ln, &tmp, &tmp_heap);
+            if (content.len < buf.lineLenNoNewline(ln)) return error.OutOfMemory;
             var i: usize = 0;
             while (i < content.len and (content[i] == ' ' or content[i] == '\t')) i += 1;
             if (i >= content.len) continue;
             any_nonempty = true;
             if (i < span_min) span_min = i;
-            if (!(i + 1 < content.len and content[i] == '/' and content[i + 1] == '/')) {
+            if (i + lc.len > content.len or !std.mem.eql(u8, content[i .. i + lc.len], lc)) {
                 all_commented = false;
             }
         }
         min_indents[si] = if (span_min == std.math.maxInt(usize)) 0 else span_min;
     }
     if (!any_nonempty) return;
+
+    var pfx_stack: [64]u8 = undefined;
+    var pfx_heap: ?[]u8 = null;
+    defer if (pfx_heap) |h| self.allocator.free(h);
+    const ins_len = lc.len + 1;
+    const prefix: []const u8 = if (ins_len <= pfx_stack.len) blk: {
+        @memcpy(pfx_stack[0..lc.len], lc);
+        pfx_stack[lc.len] = ' ';
+        break :blk pfx_stack[0..ins_len];
+    } else blk: {
+        const h = try self.allocator.alloc(u8, ins_len);
+        pfx_heap = h;
+        @memcpy(h[0..lc.len], lc);
+        h[lc.len] = ' ';
+        break :blk h;
+    };
 
     var cs_stack: [64]ed.CursorPos = undefined;
     var cs_heap: ?[]ed.CursorPos = null;
@@ -623,14 +650,18 @@ pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
         while (ln > sp.l1) {
             ln -= 1;
             var tmp: [8192]u8 = undefined;
-            const content = buf.lineSlice(ln, &tmp);
+            var tmp_heap: ?[]u8 = null;
+            defer if (tmp_heap) |h| buf.allocator.free(h);
+            const content = buf.lineContentBig(ln, &tmp, &tmp_heap);
+            if (content.len < buf.lineLenNoNewline(ln)) return error.OutOfMemory;
             var i: usize = 0;
             while (i < content.len and (content[i] == ' ' or content[i] == '\t')) i += 1;
             if (i >= content.len) continue;
 
             if (all_commented) {
                 const pos = buf.lineColToByte(ln, i);
-                const del: usize = if (i + 2 < content.len and content[i + 2] == ' ') 3 else 2;
+                const has_space = i + lc.len < content.len and content[i + lc.len] == ' ';
+                const del: usize = lc.len + @as(usize, if (has_space) 1 else 0);
                 try self.deleteRangeRecorded(pos, pos + del);
                 for (cs) |*c| {
                     c.cursor = shiftEndpointDel(c.cursor, pos, del);
@@ -639,14 +670,14 @@ pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
             } else {
                 const lstart = buf.lineColToByte(ln, 0);
                 const pos = buf.lineColToByte(ln, min_indents[si]);
-                try self.insertAt(pos, "// ");
+                try self.insertAt(pos, prefix);
                 for (cs) |*c| {
                     const keep_col0 = !c.isEmpty() and pos == lstart and c.start() == lstart and buf.byteToLineCol(c.end()).line > ln;
                     if (c.cursor > pos or (c.cursor == pos and !keep_col0)) {
-                        c.cursor += 3;
+                        c.cursor += ins_len;
                     }
                     if (c.anchor > pos or (c.anchor == pos and !keep_col0)) {
-                        c.anchor += 3;
+                        c.anchor += ins_len;
                     }
                 }
             }
@@ -1266,7 +1297,10 @@ pub fn stripTrailingWhitespace(self: *Editor, buf: *const Buffer) !void {
     const stripLine = struct {
         fn go(ed_ptr: *Editor, b: *const Buffer, cur_cs: []ed.CursorPos, ln: usize) !void {
             var tmp: [8192]u8 = undefined;
-            const content = b.lineSlice(ln, &tmp);
+            var tmp_heap: ?[]u8 = null;
+            defer if (tmp_heap) |h| b.allocator.free(h);
+            const content = b.lineContentBig(ln, &tmp, &tmp_heap);
+            if (content.len < b.lineLenNoNewline(ln)) return error.OutOfMemory;
             var ws: usize = 0;
             while (ws < content.len and (content[content.len - 1 - ws] == ' ' or content[content.len - 1 - ws] == '\t')) ws += 1;
             if (ws > 0) {
@@ -1315,19 +1349,26 @@ pub fn autoindentRegion(self: *Editor, buf: *const Buffer) !void {
     var ln = span.l1;
     while (ln <= span.l2) : (ln += 1) {
         var tmp: [8192]u8 = undefined;
-        const content = buf.lineSlice(ln, &tmp);
+        var tmp_heap: ?[]u8 = null;
+        defer if (tmp_heap) |h| buf.allocator.free(h);
+        const content = buf.lineContentBig(ln, &tmp, &tmp_heap);
+        if (content.len < buf.lineLenNoNewline(ln)) return error.OutOfMemory;
         var i: usize = 0;
-        while (i < content.len and (content[i] == ' ' or content[i] == '\t')) i += 1;
+        var has_tab = false;
+        while (i < content.len and (content[i] == ' ' or content[i] == '\t')) : (i += 1) {
+            if (content[i] == '\t') has_tab = true;
+        }
         var this_depth = depth;
         if (i < content.len and (content[i] == '}' or content[i] == ')')) {
             if (this_depth > 0) this_depth -= 1;
         }
         const want: usize = @intCast(@max(this_depth, 0));
-        if (i != want) {
+        const want_bytes: usize = want * 4;
+        if (i != want_bytes or has_tab) {
             const start = buf.lineColToByte(ln, 0);
             if (i > 0) try self.deleteRangeRecorded(start, start + i);
-            if (want > 0) {
-                const indent = try self.allocator.alloc(u8, want * 4);
+            if (want_bytes > 0) {
+                const indent = try self.allocator.alloc(u8, want_bytes);
                 defer self.allocator.free(indent);
                 @memset(indent, ' ');
                 try self.insertAt(start, indent);
@@ -1339,5 +1380,138 @@ pub fn autoindentRegion(self: *Editor, buf: *const Buffer) !void {
             if (content[j] == '{') depth += 1;
             if (content[j] == '}') depth -= 1;
         }
+    }
+}
+
+test "copyRangeBig frees previous heap buffer across multi-cursor loop" {
+    const alloc = std.testing.allocator;
+    const big1 = try alloc.alloc(u8, 17_000);
+    defer alloc.free(big1);
+    @memset(big1, 'a');
+    const big2 = try alloc.alloc(u8, 18_000);
+    defer alloc.free(big2);
+    @memset(big2, 'b');
+
+    const initial = try std.fmt.allocPrint(alloc, "{s} {s}", .{ big1, big2 });
+    defer alloc.free(initial);
+    var buf = try Buffer.init(alloc, initial);
+    defer buf.deinit();
+    var editor = Editor.init(alloc, &buf);
+    defer editor.deinit();
+
+    const cs = [_]ed.CursorPos{
+        .{ .cursor = big1.len, .anchor = 0, .seq = 1 },
+        .{ .cursor = initial.len, .anchor = big1.len + 1, .seq = 2 },
+    };
+    try editor.setCursors(&cs, 0, 1);
+    try editor.toggleBlockComment(&buf);
+    try editor.changeCase(&buf, .upper);
+
+    var probe: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("/*AAAAAA", buf.copyRange(0, 8, &probe));
+}
+
+test "toggleComment respects buf.lang line_comment and skips empty line_comment" {
+    const alloc = std.testing.allocator;
+    const langs_data = @import("../langs_data.zig");
+
+    // Python: '#'
+    {
+        var buf = try Buffer.init(alloc, "  x = 1\n  y = 2");
+        defer buf.deinit();
+        buf.lang = langs_data.detect("main.py");
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, buf.len);
+        try editor.toggleComment(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("  # x = 1\n  # y = 2", buf.copyRange(0, buf.len, &out));
+        try editor.toggleComment(&buf);
+        try std.testing.expectEqualStrings("  x = 1\n  y = 2", buf.copyRange(0, buf.len, &out));
+    }
+    // Lua: '--'
+    {
+        var buf = try Buffer.init(alloc, "local x = 1");
+        defer buf.deinit();
+        buf.lang = langs_data.detect("init.lua");
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        try editor.toggleComment(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("-- local x = 1", buf.copyRange(0, buf.len, &out));
+        try editor.toggleComment(&buf);
+        try std.testing.expectEqualStrings("local x = 1", buf.copyRange(0, buf.len, &out));
+    }
+    // Empty line_comment (e.g. CSS/XML/Markdown): no-op without mutation
+    {
+        const no_lc_lang = langs_data.Lang{
+            .name = "css",
+            .exts = &[_][]const u8{".css"},
+            .line_comment = "",
+            .keywords = &[_][]const u8{},
+        };
+        var buf = try Buffer.init(alloc, "body { color: red; }");
+        defer buf.deinit();
+        buf.lang = &no_lc_lang;
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        const serial0 = buf.edit_serial;
+        try editor.toggleComment(&buf);
+        try std.testing.expectEqual(serial0, buf.edit_serial);
+        try std.testing.expect(!editor.dirty);
+        try std.testing.expectEqual(@as(usize, 0), editor.undo_stack.items.len);
+    }
+}
+
+test "stripTrailingWhitespace preserves mid-line spaces past 8KB" {
+    const alloc = std.testing.allocator;
+    const prefix = try alloc.alloc(u8, 8190);
+    defer alloc.free(prefix);
+    @memset(prefix, 'x');
+    const suffix = try alloc.alloc(u8, 500);
+    defer alloc.free(suffix);
+    @memset(suffix, 'y');
+
+    const text = try std.fmt.allocPrint(alloc, "{s}  {s}   \nend  ", .{ prefix, suffix });
+    defer alloc.free(text);
+    var buf = try Buffer.init(alloc, text);
+    defer buf.deinit();
+    var editor = Editor.init(alloc, &buf);
+    defer editor.deinit();
+
+    try editor.stripTrailingWhitespace(&buf);
+    const want = try std.fmt.allocPrint(alloc, "{s}  {s}\nend", .{ prefix, suffix });
+    defer alloc.free(want);
+    const got = try alloc.alloc(u8, buf.len);
+    defer alloc.free(got);
+    _ = buf.copyRange(0, buf.len, got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "autoindentRegion compares byte columns against indent_level * 4" {
+    const alloc = std.testing.allocator;
+    // Already-correct 4-space indentation must be a clean no-op (no spurious edits).
+    {
+        const clean = "fn main() {\n    x();\n}\n";
+        var buf = try Buffer.init(alloc, clean);
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, buf.len);
+        try editor.autoindentRegion(&buf);
+        try std.testing.expectEqual(@as(usize, 0), editor.undo_stack.items.len);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(clean, buf.copyRange(0, buf.len, &out));
+    }
+    // Under-indented (1 space), tab-indented, and over-indented (8 spaces) lines normalize to 4 spaces.
+    {
+        var buf = try Buffer.init(alloc, "fn main() {\n a();\n\tb();\n        c();\n    }\n");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, buf.len);
+        try editor.autoindentRegion(&buf);
+        var out: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("fn main() {\n    a();\n    b();\n    c();\n}\n", buf.copyRange(0, buf.len, &out));
     }
 }

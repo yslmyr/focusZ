@@ -217,7 +217,7 @@ pub fn findNextMatch(a: *App) void {
         const end_line = if (pass == 0) a.workspace.buffer.lineCount() else start_line;
         while (line_i < end_line) : (line_i += 1) {
             var content_heap: ?[]u8 = null;
-            defer if (content_heap) |h| a.allocator.free(h);
+            defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
             const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
             const from = if (pass == 0 and line_i == start_line)
                 a.workspace.buffer.byteToLineCol(search_origin).col
@@ -342,7 +342,7 @@ pub fn replaceAll(a: *App) void {
     var line_i: usize = 0;
     outer: while (line_i < buf.lineCount()) : (line_i += 1) {
         var content_heap: ?[]u8 = null;
-        defer if (content_heap) |h| a.allocator.free(h);
+        defer if (content_heap) |h| buf.allocator.free(h);
         const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
         var from: usize = 0;
         while (std.mem.indexOf(u8, content[from..], needle)) |idx| {
@@ -396,4 +396,51 @@ pub fn replaceAll(a: *App) void {
         // 1024 matches — no skip, false alarm).
         a.notify.push(i18n.t(.n_replace_limit));
     }
+}
+
+test "overlay findNextMatch and replaceAll free lineContentBig with buffer allocator" {
+    const t = std.testing;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var buf_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer std.debug.assert(buf_gpa.deinit() == 0);
+    const buf_alloc = buf_gpa.allocator();
+
+    const long_line = try t.allocator.alloc(u8, 9000);
+    defer t.allocator.free(long_line);
+    @memset(long_line, 'a');
+    @memcpy(long_line[8500..8504], "NEED");
+
+    var buffer = try Buffer.init(buf_alloc, long_line);
+    defer buffer.deinit();
+    var editor = Editor.init(t.allocator, &buffer);
+    defer editor.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buffer, .editor = &editor });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+    a.renderer.line_height = 20.0;
+
+    @memcpy(a.overlay.find_text[0..4], "NEED");
+    a.overlay.find_len = 4;
+    findNextMatch(a);
+    try t.expectEqual(@as(usize, 8500), editor.primary().start());
+    try t.expectEqual(@as(usize, 8504), editor.primary().end());
+
+    @memcpy(a.overlay.replace_text[0..4], "DONE");
+    a.overlay.replace_len = 4;
+    replaceAll(a);
+    var probe: [4]u8 = undefined;
+    try t.expectEqualStrings("DONE", buffer.copyRange(8500, 8504, &probe));
 }

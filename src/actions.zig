@@ -601,24 +601,52 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const rows = viewport.visibleRows(
                 a,
             );
-            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| (if (action == .scroll_viewport_up_fast) rows else 1));
+            const base = if (a.workspace.editor.viewport.scroll_anim_active)
+                viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px_target)
+            else
+                a.workspace.editor.viewport.scroll_line;
+            viewport.scrollToLineTarget(a, base -| (if (action == .scroll_viewport_up_fast) rows else 1));
+            paint.invalidateScroll(a, hwnd);
+            return;
         },
         .scroll_viewport_down, .scroll_viewport_down_fast => {
             const rows = viewport.visibleRows(
                 a,
             );
-            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + (if (action == .scroll_viewport_down_fast) rows else 1));
+            const base = if (a.workspace.editor.viewport.scroll_anim_active)
+                viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px_target)
+            else
+                a.workspace.editor.viewport.scroll_line;
+            viewport.scrollToLineTarget(a, base + (if (action == .scroll_viewport_down_fast) rows else 1));
+            paint.invalidateScroll(a, hwnd);
+            return;
         },
         .scroll_viewport_left => {
-            a.workspace.editor.viewport.scroll_x = @max(a.workspace.editor.viewport.scroll_x - 40.0 * a.renderer.dpi_scale, 0);
+            a.workspace.editor.viewport.scroll_x = if (a.layout.line_wrap)
+                0
+            else
+                @max(a.workspace.editor.viewport.scroll_x - 40.0 * a.renderer.dpi_scale, 0);
+            paint.invalidate(a, hwnd);
+            return;
         },
-        .scroll_viewport_right => a.workspace.editor.viewport.scroll_x += 40.0 * a.renderer.dpi_scale,
+        .scroll_viewport_right => {
+            if (a.layout.line_wrap) {
+                a.workspace.editor.viewport.scroll_x = 0;
+            } else {
+                a.workspace.editor.viewport.scroll_x += 40.0 * a.renderer.dpi_scale;
+            }
+            paint.invalidate(a, hwnd);
+            return;
+        },
         .center_viewport_on_cursor => {
             const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
             const rows = viewport.visibleRows(
                 a,
             );
-            viewport.scrollToLineTarget(a, lc.line -| (rows / 2));
+            const row = if (a.layout.line_wrap) viewport.cursorAbsRow(a, lc) else lc.line;
+            viewport.scrollToLineTarget(a, row -| (rows / 2));
+            paint.invalidateScroll(a, hwnd);
+            return;
         },
         .move_cursor_to_viewport_center => {
             const p0 = a.workspace.editor.primary();
@@ -890,4 +918,89 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
     }
     editor_manager.afterEdit(a, hwnd);
+}
+
+test "viewport scroll actions do not snap back to cursor and clamp/invalidate cleanly" {
+    const t = std.testing;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var text_list: std.ArrayList(u8) = .empty;
+    defer text_list.deinit(t.allocator);
+    for (0..100) |_| {
+        try text_list.appendSlice(t.allocator, "01234567890123456789\n");
+    }
+    var buffer = try Buffer.init(t.allocator, text_list.items);
+    defer buffer.deinit();
+    var editor = Editor.init(t.allocator, &buffer);
+    defer editor.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buffer, .editor = &editor });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 400;
+    a.window.client_h = 220; // ~9-10 visible rows
+    a.window.show_status_bar = false;
+
+    const rows = viewport.visibleRows(a);
+    try t.expect(rows >= 8 and rows <= 12);
+
+    // Cursor stays at line 0 col 0 throughout vertical & horizontal scrolls.
+    editor.setSinglePos(0);
+    a.painter.invalidated = false;
+    execute(a, .scroll_viewport_down);
+    try t.expectEqual(@as(f32, 20.0), editor.viewport.scroll_px_target);
+    try t.expect(a.painter.invalidated);
+
+    a.painter.invalidated = false;
+    execute(a, .scroll_viewport_down_fast);
+    try t.expectEqual(@as(f32, @floatFromInt(1 + rows)) * 20.0, editor.viewport.scroll_px_target);
+    try t.expect(a.painter.invalidated);
+
+    a.painter.invalidated = false;
+    execute(a, .scroll_viewport_up);
+    try t.expectEqual(@as(f32, @floatFromInt(rows)) * 20.0, editor.viewport.scroll_px_target);
+    try t.expect(a.painter.invalidated);
+
+    a.painter.invalidated = false;
+    execute(a, .scroll_viewport_up_fast);
+    try t.expectEqual(@as(f32, 0.0), editor.viewport.scroll_px_target);
+    try t.expect(a.painter.invalidated);
+
+    // Horizontal scroll does not snap back to col 0 cursor.
+    a.painter.invalidated = false;
+    execute(a, .scroll_viewport_right);
+    try t.expectEqual(@as(f32, 40.0), editor.viewport.scroll_x);
+    try t.expect(a.painter.invalidated);
+
+    a.painter.invalidated = false;
+    execute(a, .scroll_viewport_left);
+    try t.expectEqual(@as(f32, 0.0), editor.viewport.scroll_x);
+    try t.expect(a.painter.invalidated);
+
+    // center_viewport_on_cursor centers even when cursor is already visible.
+    editor.viewport.scroll_line = 20;
+    viewport.syncScrollPx(a);
+    editor.setSinglePos(buffer.lineColToByte(25, 0));
+    a.painter.invalidated = false;
+    execute(a, .center_viewport_on_cursor);
+    try t.expectEqual(@as(f32, @floatFromInt(25 -| (rows / 2))) * 20.0, editor.viewport.scroll_px_target);
+    try t.expect(a.painter.invalidated);
+}
+
+test {
+    _ = @import("overlay.zig");
 }

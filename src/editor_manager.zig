@@ -437,6 +437,9 @@ fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
         .mtime = platform.fileMtime(@ptrCast(&a.loader.path)),
     });
     a.workspace.slots.items[idx].encoding = a.loader.encoding;
+    if (a.workspace.slots.items[idx].path) |lp| {
+        @import("lsp/manager.zig").onOpen(a, lp, bp);
+    }
     activateBuffer(a, a.workspace.slots.items.len - 1);
     afterEdit(a, hwnd);
 }
@@ -807,7 +810,7 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     var line: usize = 0;
     while (line < total_lines) : (line += 1) {
         var c_heap: ?[]u8 = null;
-        defer if (c_heap) |h| a.allocator.free(h);
+        defer if (c_heap) |h| a.workspace.buffer.allocator.free(h);
         const content = a.workspace.buffer.lineContentBig(line, &scratch, &c_heap);
         var spaces: usize = 0;
         var i: usize = 0;
@@ -1043,22 +1046,16 @@ pub fn doCut(a: *App, hwnd: w.HWND) void {
     afterEdit(a, hwnd);
 }
 
-pub fn doCutLineSide(a: *App, hwnd: w.HWND, to_end: bool) void {
-    const ed = a.workspace.editor;
-    const buf = a.workspace.buffer;
+fn buildCutLineSidePayload(ed: *const Editor, buf: *const Buffer, alloc: std.mem.Allocator, to_end: bool) !struct { text: []u8, segments: [][]u8 } {
     const all = ed.allCursors();
-    var segments = a.allocator.alloc([]u8, all.len) catch {
-        if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
-        afterEdit(a, hwnd);
-        return;
-    };
+    const segments = try alloc.alloc([]u8, all.len);
     var built: usize = 0;
     errdefer {
-        for (segments[0..built]) |seg| a.allocator.free(seg);
-        a.allocator.free(segments);
+        for (segments[0..built]) |seg| alloc.free(seg);
+        alloc.free(segments);
     }
     var joined: std.ArrayListUnmanaged(u8) = .empty;
-    defer joined.deinit(a.allocator);
+    defer joined.deinit(alloc);
 
     for (all, 0..) |cp, i| {
         var s: usize = cp.start();
@@ -1078,33 +1075,29 @@ pub fn doCutLineSide(a: *App, hwnd: w.HWND, to_end: bool) void {
                 e = cp.cursor;
             }
         }
-        const seg = a.allocator.alloc(u8, e - s) catch {
-            for (segments[0..built]) |sg| a.allocator.free(sg);
-            a.allocator.free(segments);
-            if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
-            afterEdit(a, hwnd);
-            return;
-        };
+        const seg = try alloc.alloc(u8, e - s);
         _ = buf.copyRange(s, e, seg);
         segments[i] = seg;
         built += 1;
-        if (i > 0) joined.append(a.allocator, '\n') catch {};
-        joined.appendSlice(a.allocator, seg) catch {};
+        if (i > 0) try joined.append(alloc, '\n');
+        try joined.appendSlice(alloc, seg);
     }
-    const text = joined.toOwnedSlice(a.allocator) catch {
-        for (segments[0..built]) |sg| a.allocator.free(sg);
-        a.allocator.free(segments);
-        if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
-        afterEdit(a, hwnd);
-        return;
-    };
-    clipboardCopy(a, text);
-    a.clipboard_meta.deinit(a.allocator);
-    a.clipboard_meta = .{
-        .last_copy_text = text,
-        .last_copy_segments = segments,
-        .last_copy_whole_line = false,
-    };
+    const text = try joined.toOwnedSlice(alloc);
+    return .{ .text = text, .segments = segments };
+}
+
+pub fn doCutLineSide(a: *App, hwnd: w.HWND, to_end: bool) void {
+    const ed = a.workspace.editor;
+    const buf = a.workspace.buffer;
+    if (buildCutLineSidePayload(ed, buf, a.allocator, to_end)) |payload| {
+        clipboardCopy(a, payload.text);
+        a.clipboard_meta.deinit(a.allocator);
+        a.clipboard_meta = .{
+            .last_copy_text = payload.text,
+            .last_copy_segments = payload.segments,
+            .last_copy_whole_line = false,
+        };
+    } else |_| {}
     if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
     afterEdit(a, hwnd);
 }
@@ -1495,8 +1488,7 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
 /// Free the long-lived globals so the debug allocator's exit report stays
 /// clean .
 pub fn cleanupGlobals(a: *App) void {
-    if (a.workspace.slots.items.len == 0) return;
-    const alloc = a.workspace.slots.items[0].editor.allocator;
+    const alloc = a.allocator;
     a.build.out.deinit(alloc);
     a.build.text = &.{};
     if (a.build.name_owned) {
@@ -1646,4 +1638,115 @@ pub fn notifySaveFailure(a: *App, e: anyerror) void {
 /// saveFile with the failure notification attached.
 pub fn saveFileNotify(a: *App) void {
     saveFile(a) catch |e| notifySaveFailure(a, e);
+}
+
+test "cleanupGlobals frees globals even when workspace slots are empty" {
+    const t = std.testing;
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+
+    try a.build.out.appendSlice(t.allocator, "build output");
+    a.build.name = try t.allocator.dupe(u8, "CustomBuild");
+    a.build.name_owned = true;
+
+    const cmds = try t.allocator.alloc(build.BuildCommandCfg, 1);
+    cmds[0] = .{
+        .name = try t.allocator.dupe(u8, "Test"),
+        .build_command = try t.allocator.dupe(u8, "zig build"),
+        .run_command = try t.allocator.dupe(u8, "zig build run"),
+        .build_working_dir = try t.allocator.dupe(u8, "C:\\work"),
+        .run_working_dir = try t.allocator.dupe(u8, "C:\\run"),
+    };
+    a.build_commands = cmds;
+    a.keymap.build = try t.allocator.alloc(@import("input/keymap.zig").BuildBinding, 1);
+    a.keymap.user = try t.allocator.alloc(@import("input/keymap.zig").UserBinding, 1);
+    a.layout.project_root = try t.allocator.dupe(u8, "C:\\proj");
+
+    const plist = try t.allocator.alloc([]const u8, 1);
+    plist[0] = try t.allocator.dupe(u8, "proj1");
+    a.palette.project_list = plist;
+
+    a.clipboard_meta.last_copy_text = try t.allocator.dupe(u8, "copied");
+    const segs = try t.allocator.alloc([]u8, 1);
+    segs[0] = try t.allocator.dupe(u8, "copied");
+    a.clipboard_meta.last_copy_segments = segs;
+
+    cleanupGlobals(a);
+    try t.expectEqual(@as(usize, 0), a.build_commands.len);
+    try t.expectEqual(@as(usize, 0), a.keymap.build.len);
+    try t.expectEqual(@as(usize, 0), a.keymap.user.len);
+    try t.expect(a.layout.project_root == null);
+    try t.expectEqual(@as(usize, 0), a.palette.project_list.len);
+}
+
+test "doCutLineSide cleans up on OOM and convertIndentation frees with buffer allocator" {
+    const t = std.testing;
+    // 1. doCutLineSide OOM across allocation indices leaks nothing.
+    var fail_at: usize = 0;
+    while (fail_at < 12) : (fail_at += 1) {
+        var buf = try Buffer.init(t.allocator, "alpha beta\ngamma delta");
+        defer buf.deinit();
+        var ed = Editor.init(t.allocator, &buf);
+        defer ed.deinit();
+        const cs = [_]@import("editor.zig").CursorPos{
+            .{ .cursor = 5, .anchor = 5, .seq = 1 },
+            .{ .cursor = 16, .anchor = 16, .seq = 2 },
+        };
+        try ed.setCursors(&cs, 0, 1);
+
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = fail_at });
+        var app_local: App = .{};
+        app_local.allocator = failing.allocator();
+        const a: *App = &app_local;
+        defer {
+            a.clipboard_meta.deinit(failing.allocator());
+            a.workspace.slots.deinit(t.allocator);
+            a.layout.panes.deinit(t.allocator);
+            a.deferred.deinit(t.allocator);
+        }
+        try a.workspace.slots.append(t.allocator, .{ .buffer = &buf, .editor = &ed });
+        try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+        a.workspace.active = 0;
+        a.workspace.buffer = &buf;
+        a.workspace.editor = &ed;
+        a.renderer.line_height = 20.0;
+
+        doCutLineSide(a, null, true);
+        var out: [64]u8 = undefined;
+        try t.expectEqualStrings("alpha\ngamma", buf.copyRange(0, buf.len, &out));
+    }
+
+    // 2. convertIndentation frees lineContentBig heap buffer using buf.allocator (not a.allocator).
+    var buf_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer std.debug.assert(buf_gpa.deinit() == 0);
+    const buf_alloc = buf_gpa.allocator();
+
+    const long_line = try t.allocator.alloc(u8, 9000);
+    defer t.allocator.free(long_line);
+    @memset(long_line, 'x');
+    @memcpy(long_line[0..4], "    ");
+
+    var buf = try Buffer.init(buf_alloc, long_line);
+    defer buf.deinit();
+    var ed = Editor.init(t.allocator, &buf);
+    defer ed.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buf, .editor = &ed });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    convertIndentation(a, true);
+    var head: [4]u8 = undefined;
+    try t.expectEqualStrings("\txxx", buf.copyRange(0, 4, &head));
 }

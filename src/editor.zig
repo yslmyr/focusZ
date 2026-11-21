@@ -1134,6 +1134,7 @@ test "sequence dedup handles maxInt(u64), duplicates, zeros, and 10k scale witho
 }
 
 test {
-    // pull the undo-group tests into zig build test (r5 §七-8)
+    // pull the undo-group and linops tests into zig build test (r5 §七-8)
     _ = @import("editor/undo.zig");
+    _ = @import("editor/linops.zig");
 }

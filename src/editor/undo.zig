@@ -253,14 +253,31 @@ pub fn undo(self: *Editor) !void {
         group_len += 1;
     }
 
-    // Reserve capacity before popping/mutating so post-pop cursor restoration
-    // and redo transfers cannot OOM mid-group.
-    if (self.undo_stack.items[scan].cursors_before) |cb| {
-        if (cb.many.len > 1) {
-            try self.cursors_buf.ensureTotalCapacity(self.allocator, cb.many.len);
+    var need_gap: usize = 0;
+    var max_need_gap: usize = 0;
+    var need_cursors: usize = 0;
+    var idx = self.undo_stack.items.len;
+    while (idx > scan) {
+        idx -= 1;
+        const item = &self.undo_stack.items[idx];
+        if (item.kind == .delete) {
+            need_gap += item.text.len;
+            if (need_gap > max_need_gap) max_need_gap = need_gap;
+        } else {
+            need_gap -|= item.text.len;
+        }
+        if (item.cursors_before) |cb| {
+            if (cb.many.len > need_cursors) need_cursors = cb.many.len;
         }
     }
+
+    // Reserve capacity before popping/mutating so post-pop cursor restoration,
+    // buffer gap growth, and redo transfers cannot OOM mid-group.
+    if (need_cursors > 1) {
+        try self.cursors_buf.ensureTotalCapacity(self.allocator, need_cursors);
+    }
     try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + group_len);
+    if (max_need_gap > 0) try self.buffer.ensureGap(max_need_gap);
 
     const first = self.undo_stack.pop().?;
     const group = first.group;
@@ -284,9 +301,8 @@ pub fn undo(self: *Editor) !void {
 
 pub fn applyUndoOne(self: *Editor, edit_in: Edit) !void {
     var edit = edit_in;
-    defer edit.deinit(self.allocator);
-    const mirror_text = try self.allocator.dupe(u8, edit.text);
-    errdefer self.allocator.free(mirror_text);
+    errdefer edit.deinit(self.allocator);
+    try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + 1);
     switch (edit.kind) {
         .insert => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
         .delete => try self.buffer.insert(edit.pos, edit.text),
@@ -294,20 +310,7 @@ pub fn applyUndoOne(self: *Editor, edit_in: Edit) !void {
     self.setSinglePos(edit.pos);
     self.dirty = true;
     self.last_seen_serial = self.buffer.edit_serial;
-    var cb = edit.cursors_before;
-    edit.cursors_before = null;
-    errdefer if (cb) |*s| Editor.deinitSnapshot(s, self.allocator);
-    var ca = edit.cursors_after;
-    edit.cursors_after = null;
-    errdefer if (ca) |*s| Editor.deinitSnapshot(s, self.allocator);
-    try self.redo_stack.append(self.allocator, .{
-        .kind = edit.kind,
-        .pos = edit.pos,
-        .text = mirror_text,
-        .group = edit.group,
-        .cursors_before = cb,
-        .cursors_after = ca,
-    });
+    self.redo_stack.appendAssumeCapacity(edit);
     capLedger(self, &self.redo_stack, edit.group);
 }
 
@@ -329,12 +332,28 @@ pub fn redo(self: *Editor) !void {
     }
 
     const fallback_after = afterCursorOf(&self.redo_stack.items[scan]);
-    if (self.redo_stack.items[scan].cursors_after) |ca| {
-        if (ca.many.len > 1) {
-            try self.cursors_buf.ensureTotalCapacity(self.allocator, ca.many.len);
+    var need_gap: usize = 0;
+    var max_need_gap: usize = 0;
+    var need_cursors: usize = 0;
+    var idx = self.redo_stack.items.len;
+    while (idx > scan) {
+        idx -= 1;
+        const item = &self.redo_stack.items[idx];
+        if (item.kind == .insert) {
+            need_gap += item.text.len;
+            if (need_gap > max_need_gap) max_need_gap = need_gap;
+        } else {
+            need_gap -|= item.text.len;
+        }
+        if (item.cursors_after) |ca| {
+            if (ca.many.len > need_cursors) need_cursors = ca.many.len;
         }
     }
+    if (need_cursors > 1) {
+        try self.cursors_buf.ensureTotalCapacity(self.allocator, need_cursors);
+    }
     try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + rgroup_len);
+    if (max_need_gap > 0) try self.buffer.ensureGap(max_need_gap);
 
     const first = self.redo_stack.pop().?;
     const group = first.group;
@@ -362,9 +381,8 @@ pub fn redo(self: *Editor) !void {
 
 pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
     var edit = edit_in;
-    defer edit.deinit(self.allocator);
-    const mirror_text = try self.allocator.dupe(u8, edit.text);
-    errdefer self.allocator.free(mirror_text);
+    errdefer edit.deinit(self.allocator);
+    try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + 1);
     switch (edit.kind) {
         .insert => try self.buffer.insert(edit.pos, edit.text),
         .delete => self.buffer.deleteRange(edit.pos, edit.pos + edit.text.len),
@@ -372,20 +390,7 @@ pub fn applyRedoOne(self: *Editor, edit_in: Edit) !void {
     self.setSinglePos(edit.pos + if (edit.kind == .insert) edit.text.len else 0);
     self.dirty = true;
     self.last_seen_serial = self.buffer.edit_serial;
-    var cb = edit.cursors_before;
-    edit.cursors_before = null;
-    errdefer if (cb) |*s| Editor.deinitSnapshot(s, self.allocator);
-    var ca = edit.cursors_after;
-    edit.cursors_after = null;
-    errdefer if (ca) |*s| Editor.deinitSnapshot(s, self.allocator);
-    try self.undo_stack.append(self.allocator, .{
-        .kind = edit.kind,
-        .pos = edit.pos,
-        .text = mirror_text,
-        .group = edit.group,
-        .cursors_before = cb,
-        .cursors_after = ca,
-    });
+    self.undo_stack.appendAssumeCapacity(edit);
     capLedger(self, &self.undo_stack, edit.group);
 }
 
@@ -733,4 +738,80 @@ test "cursorUndo restores cursor history without mutating buffer" {
         e.pushCursorHistory();
     }
     try std.testing.expect(e.cursor_history.items.len <= 256);
+}
+
+test "undo and redo transfer edit.text ownership without extra allocation and stay atomic on OOM" {
+    const alloc = std.testing.allocator;
+    // 1. Grouped undo and redo perform zero heap allocations when target capacity exists.
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "hello world");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+
+        // Pre-size redo_stack so undo requires zero allocations.
+        try e.redo_stack.ensureTotalCapacity(fa, 4);
+        e.beginUndoGroup();
+        try e.insertAt(0, ">>> ");
+        try e.deleteRangeRecorded(4, 9); // removes "hello"
+        e.endUndoGroup();
+        try expectText(">>>  world", &buf);
+
+        // Fail every allocation from now on: undo and redo must still succeed via ownership transfer.
+        failing.fail_index = failing.alloc_index;
+        try e.undo();
+        try expectText("hello world", &buf);
+        try e.redo();
+        try expectText(">>>  world", &buf);
+    }
+
+    // 2. OOM on target-stack reservation before pop leaves the entire group intact.
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "abcd");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+
+        e.beginUndoGroup();
+        try e.insertAt(0, "X");
+        try e.insertAt(5, "Y");
+        e.endUndoGroup();
+        try expectText("XabcdY", &buf);
+
+        failing.fail_index = failing.alloc_index; // redo_stack.ensureTotalCapacity will OOM
+        try std.testing.expectError(error.OutOfMemory, e.undo());
+        try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
+        try expectText("XabcdY", &buf);
+
+        // Once allocator recovers, the intact group still undoes cleanly.
+        failing.fail_index = 10_000;
+        try e.undo();
+        try expectText("abcd", &buf);
+    }
+
+    // 3. OOM on undo_stack reservation during redo leaves redo_stack intact.
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "abcd");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+
+        try e.redo_stack.append(fa, .{
+            .kind = .insert,
+            .pos = 4,
+            .text = try fa.dupe(u8, "!"),
+            .group = 7,
+        });
+        failing.fail_index = failing.alloc_index; // undo_stack.ensureTotalCapacity will OOM
+        try std.testing.expectError(error.OutOfMemory, e.redo());
+        try std.testing.expectEqual(@as(usize, 1), e.redo_stack.items.len);
+        try expectText("abcd", &buf);
+    }
 }
