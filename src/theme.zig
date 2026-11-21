@@ -2,6 +2,7 @@
 // Format: "[25]" version header, "[colors]" section, "key: RRGGBBAA" lines.
 // NOTE: focus stores RGBA byte order; GDI+ wants ARGB, so we swap.
 const std = @import("std");
+const num = @import("num.zig");
 
 pub const Theme = struct {
     background: u32 = 0xFF0D0D0D,
@@ -190,7 +191,7 @@ fn applyKey(theme: *Theme, key: []const u8, argb: u32) void {
 fn shadowLayerAlpha(edge: u8) u8 {
     const a: f64 = @as(f64, @floatFromInt(edge)) / 255.0;
     const layer = 1.0 - std.math.pow(f64, 1.0 - a, 1.0 / 8.0);
-    return @intFromFloat(@round(layer * 255.0));
+    return num.roundInt(u8, @floatCast(layer * 255.0));
 }
 
 test "parse rgba order" {

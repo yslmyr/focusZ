@@ -2,6 +2,7 @@
 // editing core: cursor, selection, undo/redo, file load/save.
 const std = @import("std");
 
+const num = @import("num.zig");
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const file_io = @import("file_io.zig");
@@ -10,7 +11,6 @@ const wchar = @import("wchar.zig");
 const palette = @import("palette.zig");
 const build = @import("build_system.zig");
 const theme = @import("theme.zig");
-const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
 
 const app_mod = @import("app.zig");
@@ -35,8 +35,6 @@ const widgets = @import("widgets/mod.zig");
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
-
-var gpa: std.heap.SafeAllocator = undefined;
 
 // ---- multi-buffer ----
 // Per-buffer: the file on disk used CRLF endings. Buffers are always
@@ -581,13 +579,24 @@ fn openConOut() w.HANDLE {
 }
 
 pub fn main() !void {
-    // The single App instance: owned by main, threaded through wndProc
-    // (GWLP_USERDATA) and every function as `a: *App`. No global state.
-    var app_instance: App = .{};
-    const a: *App = &app_instance;
-    gpa = .init(std.heap.page_allocator, .{});
-    defer _ = gpa.deinit();
-    app_instance.allocator = gpa.allocator();
+    const builtin = @import("builtin");
+    const use_c_alloc = builtin.mode == .fast or builtin.mode == .small;
+    var gpa: if (use_c_alloc) void else std.heap.SafeAllocator = if (use_c_alloc) {} else .init(std.heap.page_allocator, .{});
+    defer if (!use_c_alloc) {
+        _ = gpa.deinit();
+    };
+    const allocator = if (use_c_alloc) std.heap.c_allocator else gpa.allocator();
+
+    // The single App instance: heap-allocated before all App defers so LIFO
+    // teardown runs renderer.shutdown() and slot cleanup before destroy(a)
+    // and gpa.deinit(). Threaded through wndProc (GWLP_USERDATA) as `a: *App`.
+    const a: *App = try allocator.create(App);
+    defer allocator.destroy(a);
+    a.* = .{};
+    a.allocator = allocator;
+    a.renderer.cache_alloc = allocator;
+    a.palette.renderer.cache_alloc = allocator;
+    a.notify.renderer.cache_alloc = allocator;
     // focus-config: user keymap + settings (project config overrides the
     // exe-dir global), loaded before any window exists so the first frame
     // already honors it.
@@ -601,8 +610,6 @@ pub fn main() !void {
     platform.setup();
     platform.beginHighResTimer(1);
     defer platform.endHighResTimer(1);
-
-    const allocator = a.allocator;
 
     // Parse command line: first non-flag arg = file, --theme <path> = theme.
     const argv = try file_io.argvAlloc(allocator);
@@ -639,7 +646,9 @@ pub fn main() !void {
         if (file_io.loadFile(allocator, @ptrCast(&wbuf))) |theme_content| {
             defer allocator.free(theme_content);
             if (theme.parse(theme_content)) |t| a.theme = t;
-        } else |_| {}
+        } else |err| {
+            platform.trace("startup: failed to load --theme '{s}': {}", .{ tp, err });
+        }
     }
 
     // Load file from command line, or use sample text.
@@ -709,8 +718,7 @@ pub fn main() !void {
     if (loaded_path) |lp| {
         a.workspace.slots.items[0].path = lp;
         a.workspace.slots.items[0].encoding = loaded_encoding;
-        highlight.active_lang = langs_data.detect(lp);
-        a.workspace.slots.items[a.workspace.active].buffer.lang = highlight.active_lang;
+        a.workspace.slots.items[a.workspace.active].buffer.lang = langs_data.detect(lp);
     }
     a.workspace.active = 0;
     try a.layout.panes.append(allocator, .{ .editor_idx = 0 });
@@ -730,7 +738,9 @@ pub fn main() !void {
     // language, else English (every string the first frame paints is
     // already localized).
     _ = i18n.applySetting(actions.loadUiLangPref(allocator) orelse .system);
-    @import("widgets/confirm.zig").refreshLabels();
+    a.renderer.font_size_pt = a.window.font_size_pt;
+    a.palette.renderer.font_size_pt = a.window.font_size_pt;
+    a.notify.renderer.font_size_pt = a.window.font_size_pt;
     var font_name: [64:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(font_name[0..], "Cascadia Mono");
     try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
@@ -759,8 +769,8 @@ pub fn main() !void {
     const win: platform.Window = try platform.createWindow(.{
         .class_name = std.unicode.utf8ToUtf16LeStringLiteral("FocusedEditorZig"),
         .title = std.unicode.utf8ToUtf16LeStringLiteral("Focused (Zig + GDI+)"),
-        .client_w = @intFromFloat(1000.0 * a.renderer.dpi_scale),
-        .client_h = @intFromFloat(700.0 * a.renderer.dpi_scale),
+        .client_w = num.clampIntMin(i32, 1000.0 * a.renderer.dpi_scale, 1),
+        .client_h = num.clampIntMin(i32, 700.0 * a.renderer.dpi_scale, 1),
         .proc = wndProc,
         .user = a,
         .pos = saved_pos,
@@ -789,7 +799,7 @@ pub fn main() !void {
     a.palette.on_search_pick = onSearchPickHost;
     a.palette.on_close = freeSearchCacheHost;
     a.palette.on_project = onProjectPickHost;
-    try a.palette.create(a, gpa.allocator(), a.theme, win.handle);
+    try a.palette.create(a, allocator, a.theme, win.handle);
     try a.notify.create(a.theme, win.handle);
     // Long-lived measure context on the stable window DC (CS_OWNDC).
     // MUST be ready before win.show(): the first WM_PAINT measures line
@@ -797,7 +807,9 @@ pub fn main() !void {
     // then shifts them left).
     const win_dc = platform.getDC(win.handle);
     if (win_dc != null) {
-        a.renderer.createMeasureContext(win_dc) catch {};
+        a.renderer.createMeasureContext(win_dc) catch |err| {
+            platform.trace("startup: createMeasureContext failed: {}", .{err});
+        };
         platform.releaseDC(win.handle, win_dc);
     }
     // focus's char_size (font advance): sizes the scrollbar (floor(1.5 * char))
@@ -817,7 +829,9 @@ pub fn main() !void {
         // first restored paint, not just manual project switches).
         config.loadConfig(a);
         for (s.paths) |sp| {
-            editor_manager.openFile(a, sp) catch {};
+            editor_manager.openFile(a, sp) catch |err| {
+                platform.trace("startup: session openFile '{s}' failed: {}", .{ sp, err });
+            };
         }
         // drop the pristine untitled placeholder (session files start at 0).
         // editor_manager.closeBuffer removes the ACTIVE buffer, and editor_manager.openFile just made

@@ -3,6 +3,7 @@
 //! on App, re-exported by paint.zig.
 
 const std = @import("std");
+const num = @import("../num.zig");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const viewport = @import("../viewport.zig");
@@ -47,7 +48,7 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
         a,
     ), py + pad, a.renderer.line_no_brush);
 
-    const rows_f: i32 = @intFromFloat(@max(0.0, (ph - lh * 1.5) / lh));
+    const rows_f: i32 = num.clampIntMin(i32, (ph - lh * 1.5) / lh, 0);
     const rows: usize = @intCast(rows_f);
     if (rows == 0 or a.build.text.len == 0) return;
 
@@ -194,7 +195,7 @@ pub fn paintOverlay(a: *App, wpx: i32, hpx: i32) void {
     var srow: usize = 0;
     while (srow < shadow_rows) : (srow += 1) {
         const t = @as(f32, @floatFromInt(srow + 1)) / @as(f32, @floatFromInt(shadow_rows));
-        const alpha: u32 = @intFromFloat(shadow_peak * t * t);
+        const alpha: u32 = num.clampIntRange(u32, shadow_peak * t * t, 0, 255);
         const ry = stack_top - @as(f32, @floatFromInt(shadow_rows - srow)) * 1.0 * scale;
         a.renderer.fillRoundRectArgb(0, ry, @as(f32, @floatFromInt(wpx)), 1.0 * scale, 0.0, alpha << 24); // black
     }

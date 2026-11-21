@@ -9,6 +9,7 @@ pub const Backend = enum { gdip, d2d };
 const std = @import("std");
 
 const wchar = @import("wchar.zig");
+const num = @import("num.zig");
 const platform = @import("platform/mod.zig");
 
 pub const gdip = @import("c.zig").w;
@@ -16,10 +17,10 @@ const Theme = @import("theme.zig").Theme;
 const highlight = @import("token.zig");
 const token_kind_count = @typeInfo(highlight.TokenKind).@"enum".field_names.len;
 
-// Font metrics (focus defaults: Fira Code, 14pt, line height scale 120%).
-// The embedded Fira Code TTF and the 120% line-height scale live in
-// render/text.zig (text.cascadia_mono_ttf / text.line_height_scale).
-pub var font_size_pt: f32 = 14.0; // runtime-adjustable (focus Ctrl+Plus/Minus/0)
+// Font metrics (focus defaults: Cascadia Mono, 14pt, line height scale 120%).
+// The embedded TTF and the 120% line-height scale live in render/text.zig
+// (text.cascadia_mono_ttf / text.line_height_scale); runtime font_size_pt
+// lives per-Renderer on `Renderer.font_size_pt`.
 
 // mingw's gdiplusgpstubs.h declares handles as opaque types:
 // typedef void GpGraphics;
@@ -111,6 +112,7 @@ pub const Renderer = struct {
     font_collection: ?*gdip.GpFontCollection = null, // private collection holding Fira Code
     line_height: f32 = 0, // computed from font metrics * scale
     dpi_scale: f32 = 1.0, // physical_dpi / 96 (layout scaling factor)
+    font_size_pt: f32 = 14.0, // runtime-adjustable (focus Ctrl+Plus/Minus/0)
     font_px: f32 = 0, // physical text height in pixels (IME composition font)
     theme_bg: u32 = 0xFF_1E_1E_1E, // theme background (palette clears to this)
 
@@ -173,17 +175,21 @@ pub const Renderer = struct {
     present_alloc: std.mem.Allocator = std.heap.page_allocator,
     present_pixels: []u32 = &.{},
 
+    // Allocator for lazily allocated measure_cache and strip_cache slices
+    // (keeps Renderer small on the stack/App struct; freed in shutdown).
+    cache_alloc: std.mem.Allocator = std.heap.c_allocator,
+
     // Direct-mapped hash->width cache for text measurement (FNV-1a over the
     // UTF-16 units). Widths depend only on (font, format), which are fixed
     // between makeResources calls; each frame measures the same tokens, line
     // numbers and prefixes over and over, and GDI+ MeasureString is about
     // half of the per-frame text cost. 64-bit collisions are negligible.
-    measure_cache: [text.measure_cache_size]text.MeasureEntry = @splat(.{}),
+    measure_cache: []text.MeasureEntry = &.{},
 
     // Rendered-line strips: key = FNV-1a of the line bytes (line numbers and
     // wrap segments use their own key spaces); gen invalidates everything on
     // edits without freeing — bitmaps are released lazily on slot reuse.
-    strip_cache: [strips.strip_cache_size]strips.StripEntry = @splat(.{}),
+    strip_cache: []strips.StripEntry = &.{},
     strip_gen: u64 = 1,
 
     strip_bmp: ?*gdip.GpBitmap = null, // strip being rendered (beginStrip..endStrip)
@@ -346,9 +352,11 @@ pub const Renderer = struct {
             if (hr == 0)
                 hr = frame_base.lpVtbl[0].CopyFromBitmap.?(frame_base, &dst, aux_base, &src);
             if (hr != 0) {
+                // Best-effort: restoring the draw session can fail; fallback to full repaint on next frame.
                 if (was_open) _ = self.beginBackFrame() catch {};
                 return; // keep the old pixels: a failed shift only costs one full repaint
             }
+            // Best-effort: restoring the draw session can fail; fallback to full repaint on next frame.
             if (was_open) _ = self.beginBackFrame() catch {};
             return;
         }
@@ -529,6 +537,10 @@ pub const Renderer = struct {
         self.releaseResources();
         self.destroyBackBuffer();
         strips.releaseAll(self);
+        if (self.measure_cache.len > 0) self.cache_alloc.free(self.measure_cache);
+        self.measure_cache = &.{};
+        if (self.strip_cache.len > 0) self.cache_alloc.free(self.strip_cache);
+        self.strip_cache = &.{};
         self.releaseComDeviceObjects();
         self.backend = .gdip;
         if (self.measure_graphics) |g| _ = gdip.GdipDeleteGraphics(g);
@@ -608,7 +620,7 @@ pub const Renderer = struct {
         // of the DC's DPI attribute (CreateCompatibleDC defaults to 96dpi,
         // the window DC is 192dpi — UnitPoint would render at two different
         // physical sizes between draw and measure contexts).
-        const font_size_px = font_size_pt * dpi / 72.0;
+        const font_size_px = self.font_size_pt * dpi / 72.0;
         self.dpi_scale = dpi / 96.0;
         // Physical pixel height of the text: the IME composition window gets a
         // LOGFONT built from this (its own default is a 96-dpi-sized face, which
@@ -617,7 +629,7 @@ pub const Renderer = struct {
 
         if (self.backend == .d2d) {
             if (text.makeDWriteFormat(self, font_size_px)) |_| {
-                self.measure_cache = @splat(.{});
+                if (self.measure_cache.len > 0) @memset(self.measure_cache, .{});
                 self.invalidateStrips();
                 self.createBrushes(theme);
                 return;
@@ -725,7 +737,7 @@ pub const Renderer = struct {
         self.string_format = fmt;
         self.font_collection = collection;
         // New font/format: all cached widths and rendered strips are stale.
-        self.measure_cache = @splat(.{});
+        if (self.measure_cache.len > 0) @memset(self.measure_cache, .{});
         self.invalidateStrips();
 
         self.createBrushes(theme);
@@ -843,7 +855,7 @@ pub const Renderer = struct {
     /// Physical pixel height for the IME composition font (see font_px).
     pub fn imeFontHeight(self: *const Renderer) i32 {
         if (self.font_px <= 0) return 0;
-        return @intFromFloat(@round(self.font_px));
+        return num.roundInt(i32, self.font_px);
     }
 
     pub fn flushGraphics(self: *Renderer) void {
@@ -881,10 +893,10 @@ pub const Renderer = struct {
             // at negative y, where truncation rounds toward zero and breaks
             // pixel-exactness of integer scroll shifts (floor commutes with
             // them; trunc does not).
-            @intFromFloat(@floor(x)),
-            @intFromFloat(@floor(y)),
-            @intFromFloat(w),
-            @intFromFloat(h),
+            num.floorInt(c_int, x),
+            num.floorInt(c_int, y),
+            num.clampInt(c_int, w),
+            num.clampInt(c_int, h),
         );
     }
 

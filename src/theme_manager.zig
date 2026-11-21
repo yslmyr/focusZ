@@ -22,12 +22,21 @@ const invalidate = @import("app.zig").invalidate; // the painter bookkeeping liv
 pub fn rebuildRendererResources(a: *App) void {
     var font_name: [64:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(font_name[0..], "Cascadia Mono") catch return;
-    render.font_size_pt = a.window.font_size_pt;
-    a.renderer.makeResources(@ptrCast(&font_name), a.theme) catch {};
+    a.renderer.font_size_pt = a.window.font_size_pt;
+    a.renderer.makeResources(@ptrCast(&font_name), a.theme) catch |err| {
+        platform.trace("rebuildRendererResources: main renderer makeResources failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+    };
     // The overlay windows paint with their own GDI+ renderers, so their brushes
     // (and the font size they lay out with) have to follow the theme too.
-    a.palette.renderer.makeResources(@ptrCast(&font_name), a.theme) catch {};
-    a.notify.renderer.makeResources(@ptrCast(&font_name), a.theme) catch {};
+    a.palette.renderer.font_size_pt = a.window.font_size_pt;
+    a.palette.renderer.makeResources(@ptrCast(&font_name), a.theme) catch |err| {
+        platform.trace("rebuildRendererResources: palette renderer makeResources failed: {}", .{err});
+    };
+    a.notify.renderer.font_size_pt = a.window.font_size_pt;
+    a.notify.renderer.makeResources(@ptrCast(&font_name), a.theme) catch |err| {
+        platform.trace("rebuildRendererResources: notify renderer makeResources failed: {}", .{err});
+    };
     a.viewport.char_advance = a.renderer.measureText("0");
 }
 

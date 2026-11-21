@@ -6,6 +6,7 @@
 // the fade (the palette uses the same SetTimer + UpdateLayeredWindow model).
 const std = @import("std");
 const w = @import("c.zig").w;
+const num = @import("num.zig");
 const platform = @import("platform/mod.zig");
 const render = @import("render.zig");
 const paint_mod = @import("paint/primitives.zig");
@@ -110,16 +111,16 @@ pub const Notify = struct {
         const scale = self.renderer.dpi_scale;
         const lh = self.renderer.line_height;
         const row_h = lh + 8.0 * scale;
-        const h: i32 = @intFromFloat(row_h * @as(f32, @floatFromInt(self.count)) + 10.0 * scale);
+        const h: i32 = num.clampIntMin(i32, row_h * @as(f32, @floatFromInt(self.count)) + 10.0 * scale, 1);
         // width follows the widest message, clamped
         var max_w: f32 = 120.0 * scale;
         for (0..self.count) |i| {
             const tw = self.renderer.measureText(self.texts[i][0..self.lens[i]]);
             if (tw > max_w) max_w = tw;
         }
-        const width: i32 = @intFromFloat(@min(max_w + 16.0 * scale, 480.0 * scale));
+        const width: i32 = num.clampIntMin(i32, @min(max_w + 16.0 * scale, 480.0 * scale), 1);
         const x = ow.left + @divTrunc(ow.right - ow.left - width, 2);
-        const y = ow.bottom - h - @as(i32, @intFromFloat(44.0 * scale));
+        const y = ow.bottom - h - num.clampIntMin(i32, 44.0 * scale, 1);
         // (create() already sets WS_EX_TOPMOST; HWND_TOP suffices here.)
         _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x, y, width, h, w.SWP_NOACTIVATE | w.SWP_SHOWWINDOW);
     }

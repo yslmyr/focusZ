@@ -1519,7 +1519,7 @@ test "strip cache entries are pixel buffers (Linux-port refactor)" {
         var entries: usize = 0;
         var pixelized: usize = 0;
         var inked: usize = 0;
-        for (&app_local.renderer.strip_cache) |*e| {
+        for (app_local.renderer.strip_cache) |*e| {
             if (e.view == null) continue;
             entries += 1;
             if (e.pixels) |p| {
@@ -2254,7 +2254,7 @@ test "token kinds paint with their theme colors across theme switches" {
             rend.beginFrame();
             rend.clear(bg);
             var toks: [64]highlight.Token = undefined;
-            const n = highlight.tokenizeLine(text, &toks);
+            const n = highlight.tokenizeLineLang(text, null, &toks);
             var x: f32 = 4;
             for (toks[0..n]) |tok| {
                 const seg = text[tok.start .. tok.start + tok.len];
@@ -3512,5 +3512,70 @@ test "Phase 0 regression: renderer tolerates invalid UTF-8, negative wrap_w, and
         fx.syncLayout();
         const lc = widgets.editors.hitTest(a, 100, 1000);
         try std.testing.expectEqual(@as(usize, 1), lc.line);
+    }
+}
+
+test "Renderer and App stay compact; caches allocate lazily and clean up without leaking" {
+    try std.testing.expect(@sizeOf(render.Renderer) < 4096);
+    try std.testing.expect(@sizeOf(app_mod.App) < 450 * 1024);
+
+    const dc = platform.getDC(null);
+    defer platform.releaseDC(null, dc);
+    const measure_cap = @import("render/text.zig").measure_cache_size;
+
+    for ([_]bool{ false, true }) |try_d2d| {
+        var r: render.Renderer = .{ .cache_alloc = std.testing.allocator };
+        try std.testing.expectEqual(@as(usize, 0), r.measure_cache.len);
+        try std.testing.expectEqual(@as(usize, 0), r.strip_cache.len);
+
+        try r.startup();
+        if (try_d2d) r.tryUpgradeToD2d();
+        errdefer r.shutdown();
+
+        try std.testing.expect(r.resizeBackBuffer(dc, 128, 64));
+        errdefer r.destroyBackBuffer();
+        try r.createMeasureContext(dc);
+        try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), theme.Theme{});
+        try r.beginBackFrame();
+        r.beginFrame();
+
+        // makeResources must NOT eagerly allocate either cache.
+        try std.testing.expectEqual(@as(usize, 0), r.measure_cache.len);
+        try std.testing.expectEqual(@as(usize, 0), r.strip_cache.len);
+
+        const w1 = r.measureText("lazy measure check");
+        try std.testing.expect(w1 > 0);
+        try std.testing.expectEqual(measure_cap, r.measure_cache.len);
+        try std.testing.expectEqual(@as(usize, 0), r.strip_cache.len);
+
+        const w2 = r.measureText("lazy measure check");
+        try std.testing.expectEqual(w1, w2);
+
+        _ = r.drawText("plain draw", 4, 4, r.white_brush);
+        try std.testing.expectEqual(@as(usize, 0), r.strip_cache.len);
+
+        // Rebuilding resources clears measure_cache without losing its slice.
+        try r.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), theme.Theme{});
+        try std.testing.expectEqual(measure_cap, r.measure_cache.len);
+        for (r.measure_cache) |entry| try std.testing.expectEqual(@as(u64, 0), entry.hash);
+
+        // storeStrip OOM: disposes the scratch cleanly and keeps strip_cache empty.
+        try r.beginBackFrame();
+        r.beginFrame();
+        r.cache_alloc = std.testing.failing_allocator;
+        if (r.beginStrip(64, 24)) {
+            _ = r.drawText("oom", 0, 0, r.white_brush);
+            r.storeStrip(0x1234_5678, 64, 24);
+        }
+        r.cache_alloc = std.testing.allocator;
+        try std.testing.expectEqual(@as(usize, 0), r.strip_cache.len);
+        try std.testing.expectEqual(@as(?*render.gdip.GpBitmap, null), r.strip_bmp);
+        try std.testing.expectEqual(@as(?*render.gdip.GpGraphics, null), r.strip_g);
+        try std.testing.expectEqual(@as(?*render.gdip.ID2D1Bitmap1, null), r.strip_bmp_d2d);
+
+        r.destroyBackBuffer();
+        r.shutdown();
+        try std.testing.expectEqual(@as(usize, 0), r.measure_cache.len);
+        try std.testing.expectEqual(@as(usize, 0), r.strip_cache.len);
     }
 }

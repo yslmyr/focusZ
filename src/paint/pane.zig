@@ -3,6 +3,8 @@
 //! per-pane scrollbar. Plain fns on App, re-exported by paint.zig.
 
 const std = @import("std");
+const num = @import("../num.zig");
+const SmallBuf = @import("../small_buf.zig").SmallBuf;
 const CursorPos = @import("../editor.zig").CursorPos;
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
@@ -51,7 +53,7 @@ pub fn stripHash(s: []const u8) u64 {
 fn stripKey(a: *App, content: []const u8, seg: usize, wrap_w: f32) u64 {
     const lang_bits: u64 = @intFromPtr(a.workspace.buffer.lang); // full pointer width (B2)
     const clamped_w: u64 = if (wrap_w > 0.0 and std.math.isFinite(wrap_w))
-        @intFromFloat(@min(wrap_w, 1e9))
+        num.clampInt(u64, @min(wrap_w, 1e9))
     else
         0;
     return stripHash(content) ^ (@as(u64, seg) *% strip_seg_mix) ^
@@ -135,10 +137,9 @@ fn drawLspGutterMark(a: *App, line: usize, y: f32, lh: f32) void {
     const line_start = buf.lineColToByte(line, 0);
     const line_len = buf.lineLenNoNewline(line);
     if (line_len == 0) return;
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| buf.allocator.free(h);
-    const content = buf.lineContentBig(line, &lb, &lb_heap);
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
+    const content = buf.lineContentInto(line, &lb);
     const protocol = @import("../lsp/protocol.zig");
     const s_off = protocol.utf16UnitsToByte(content, msg_start);
     const e_off = protocol.utf16UnitsToByte(content, @max(msg_end, msg_start + 1));
@@ -362,10 +363,10 @@ fn drawIndentGuides(a: *App, content: []const u8, y: f32, lh: f32) void {
 /// unwrapped row loops (was duplicated verbatim in both; architecture
 /// review 2026-09-23).
 fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
-    var num: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&num, "{d}", .{line + 1}) catch return;
-    const gw: i32 = @intFromFloat(@max(1.0, gutterWidth(a)));
-    const sh: i32 = @intFromFloat(@max(1.0, lh));
+    var num_buf: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&num_buf, "{d}", .{line + 1}) catch return;
+    const gw: i32 = num.clampIntMin(i32, gutterWidth(a), 1);
+    const sh: i32 = num.clampIntMin(i32, lh, 1);
     const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
     if (!getOrRenderStrip(a, key, gw, sh, a.layout.draw_x0, y, GutterNumCtx, .{ .text = text }, renderGutterNumIntoStrip)) {
         const num_w = a.renderer.measureText(text);
@@ -382,7 +383,8 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
         a,
     );
     var seg_starts: [256]usize = undefined;
-    var line_buf: [8192]u8 = undefined;
+    var line_buf: SmallBuf(u8, 8192) = .{};
+    defer line_buf.deinit();
 
     var row: usize = 0;
     // The scroll position IS an absolute visual row: start at its (line,
@@ -392,9 +394,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     var seg_start_index: usize = first.seg;
     outer: while (line < a.workspace.buffer.lineCount()) : (line += 1) {
         const start = a.workspace.buffer.lineColToByte(line, 0);
-        var content_heap: ?[]u8 = null;
-        defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
+        const content = a.workspace.buffer.lineContentInto(line, &line_buf);
         const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
 
         var seg: usize = seg_start_index;
@@ -432,8 +432,8 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
                 const seg_span = a.layout.draw_w - gutterWidth(
                     a,
                 );
-                const sw: i32 = @intFromFloat(@max(1.0, seg_span)); // wrap never scrolls horizontally
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
+                const sw: i32 = num.clampIntMin(i32, seg_span, 1); // wrap never scrolls horizontally
+                const sh: i32 = num.clampIntMin(i32, lh, 1);
                 const key = stripKey(a, content, seg, text_w);
                 if (!getOrRenderStrip(a, key, sw, sh, textOriginX(
                     a,
@@ -471,12 +471,11 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     const lh = lineHeight(
         a,
     );
-    const rows: usize = @intFromFloat(@max(1.0, a.layout.draw_h / lh));
+    const rows: usize = num.clampIntMin(usize, a.layout.draw_h / lh, 1);
     const extra: usize = if (a.workspace.editor.viewport.scroll_yoff < 0) 1 else 0; // partial row peeking in at the bottom
     const all_cursors = a.workspace.editor.allCursors();
     const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
 
-    var line_buf: [8192]u8 = undefined;
     a.window.indent_current = null; // scan restarts at the top visible line
 
     // FOCUSZ_TRACE witness for "which lines this paint actually puts on the
@@ -505,15 +504,15 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     if (a.layout.line_wrap) {
         drawWrappedLines(a, rows + extra, cursor_lc, all_cursors);
     } else {
+        var line_buf: SmallBuf(u8, 8192) = .{};
+        defer line_buf.deinit();
         var line = a.workspace.editor.viewport.scroll_line;
         while (line < a.workspace.buffer.lineCount() and line < a.workspace.editor.viewport.scroll_line + rows + extra) : (line += 1) {
             const y = a.layout.draw_y0 + padTop(
                 a,
             ) + @as(f32, @floatFromInt(line - a.workspace.editor.viewport.scroll_line)) * lh + a.workspace.editor.viewport.scroll_yoff;
             const start = a.workspace.buffer.lineColToByte(line, 0);
-            var content_heap: ?[]u8 = null;
-            defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
-            const content = a.workspace.buffer.lineContentBig(line, &line_buf, &content_heap);
+            const content = a.workspace.buffer.lineContentInto(line, &line_buf);
 
             // Line number FIRST, in its own gutter zone (focus scopes the two
             // zones with separate scissors: push_scissor(rect) for the editor
@@ -552,8 +551,8 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 const max_w = text_w + 600.0;
                 const line_w = a.renderer.measureText(content) + 40.0;
                 const w_f = @max(@min(line_w, max_w), 1.0);
-                const sw: i32 = @intFromFloat(w_f);
-                const sh: i32 = @intFromFloat(@max(1.0, lh));
+                const sw: i32 = num.clampIntMin(i32, w_f, 1);
+                const sh: i32 = num.clampIntMin(i32, lh, 1);
                 const key = stripKey(a, content, 0, text_w);
                 // The strip holds the whole line when it fits under the cap; a
                 // capped (very long) line only works while the visible window is

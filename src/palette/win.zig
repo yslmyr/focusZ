@@ -4,6 +4,7 @@
 //! as decl aliases by palette.zig.
 
 const std = @import("std");
+const num = @import("../num.zig");
 const pal = @import("../palette.zig");
 const Palette = pal.Palette;
 const w = @import("../c.zig").w;
@@ -29,8 +30,8 @@ pub fn inputCaretPos(self: *Palette) platform.Point {
     const x = inset + pad + self.renderer.measureText(prompt) +
         (if (text.len > 0) self.renderer.measureText(text) else 0.0);
     return .{
-        .x = @intFromFloat(@floor(x)),
-        .y = @intFromFloat(@floor(inset + pad + ty)),
+        .x = num.floorInt(i32, x),
+        .y = num.floorInt(i32, inset + pad + ty),
     };
 }
 
@@ -96,7 +97,7 @@ pub fn open(self: *Palette, m: Mode) void {
     var ow: w.RECT = undefined;
     _ = platform.getWindowRect(self.owner, &ow);
     const scale = self.renderer.dpi_scale;
-    const width: i32 = @intFromFloat(@min(@as(f32, @floatFromInt(ow.right - ow.left)) * 0.72, 760.0 * scale));
+    const width: i32 = num.clampInt(i32, @min(@as(f32, @floatFromInt(ow.right - ow.left)) * 0.72, 760.0 * scale));
     // input row + list rows (+ options footer for search)
     const row_h = self.rowHeight();
     const list_rows: usize = switch (m) {
@@ -104,7 +105,8 @@ pub fn open(self: *Palette, m: Mode) void {
         else => @min(self.itemCount(), list_cap),
     };
     const footer_h: f32 = if (m == .search) 2.0 * scale + self.renderer.line_height else 0.0;
-    const height: i32 = @intFromFloat(
+    const height: i32 = num.clampInt(
+        i32,
         8.0 * scale + row_h + // input row (padded like list rows)
             4.0 * scale +
             @as(f32, @floatFromInt(list_rows)) * row_h +
@@ -112,9 +114,9 @@ pub fn open(self: *Palette, m: Mode) void {
             8.0 * scale,
     );
     const x = ow.left + @divTrunc(ow.right - ow.left - width, 2);
-    const y = ow.top + @as(i32, @intFromFloat(34.0 * scale));
+    const y = ow.top + num.clampInt(i32, 34.0 * scale);
     // the window frame also carries the shadow margin around the content
-    const mrg: i32 = @intFromFloat(shadow_margin * scale);
+    const mrg: i32 = num.clampInt(i32, shadow_margin * scale);
 
     platform.showWindowRaw(self.hwnd, w.SW_SHOWNOACTIVATE);
     _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x - mrg, y - mrg, width + 2 * mrg, height + 2 * mrg, w.SWP_SHOWWINDOW);
@@ -213,7 +215,7 @@ pub fn rowAt(self: *Palette, x: i32, y: i32) ?usize {
     if (fx < 0 or fx >= @as(f32, @floatFromInt(rect.right)) - 2.0 * inset) return null;
     const fy = @as(f32, @floatFromInt(y)) - inset - list_y;
     if (fy < 0) return null;
-    const row: usize = @intFromFloat(fy / row_h);
+    const row: usize = num.clampInt(usize, fy / row_h);
     if (row >= list_cap) return null;
     const idx = self.scroll + row;
     if (idx >= self.matchCount()) return null;

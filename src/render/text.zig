@@ -479,7 +479,13 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
     const units = buf[0..@min(n, buf.len)];
     const h = @import("hash.zig").fnv1a(u16, units); // shared FNV-1a (B2)
     const slot = h & (measure_cache_size - 1);
-    if (self.measure_cache[slot].hash == h) return self.measure_cache[slot].width;
+    if (self.measure_cache.len == 0) {
+        if (self.cache_alloc.alloc(MeasureEntry, measure_cache_size)) |cache| {
+            @memset(cache, .{});
+            self.measure_cache = cache;
+        } else |_| {}
+    }
+    if (self.measure_cache.len > 0 and self.measure_cache[slot].hash == h) return self.measure_cache[slot].width;
 
     var width: f32 = 0;
     if (self.backend == .d2d) {
@@ -511,7 +517,7 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
             i = j;
         }
     }
-    self.measure_cache[slot] = .{ .hash = h, .width = width };
+    if (self.measure_cache.len > 0) self.measure_cache[slot] = .{ .hash = h, .width = width };
     return width;
 }
 

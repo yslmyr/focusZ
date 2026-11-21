@@ -2,6 +2,8 @@
 //! caret positions, wrap-aware prefix measurement and the per-frame IME
 //! composition sync. Plain fns on App, re-exported by paint.zig.
 
+const num = @import("../num.zig");
+const SmallBuf = @import("../small_buf.zig").SmallBuf;
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const viewport = @import("../viewport.zig");
@@ -48,10 +50,9 @@ pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
     var from_col: usize = 0;
     if (a.layout.line_wrap) {
         const text_w = viewport.wrapTextWidth(a);
-        var lb: [8192]u8 = undefined;
-        var lb_heap: ?[]u8 = null;
-        defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(lc.line, &lb, &lb_heap);
+        var lb: SmallBuf(u8, 8192) = .{};
+        defer lb.deinit();
+        const content = a.workspace.buffer.lineContentInto(lc.line, &lb);
         var seg_starts: [256]usize = undefined;
         const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
         var k: usize = 0;
@@ -113,7 +114,7 @@ pub fn overlayInputCaretPos(a: *App) ?CaretPos {
     }
     const x = px + a.renderer.measureText(prompt) +
         (if (text.len > 0) a.renderer.measureText(text) else 0.0);
-    return .{ .x = @intFromFloat(@floor(x)), .y = @intFromFloat(@floor(row_y)) };
+    return .{ .x = num.floorInt(i32, x), .y = num.floorInt(i32, row_y) };
 }
 
 /// The ACTIVE pane's caret block top-left in client pixels — the anchor for
@@ -139,7 +140,7 @@ pub fn caretClientPos(a: *App) CaretPos {
     // the drawn caret starts at (floor(x), floor(y)); the same rule here lands
     // the composition/candidate window exactly on it (@round would sit one
     // pixel right whenever a font advance leaves a fractional x).
-    return .{ .x = @intFromFloat(@floor(p.x)), .y = @intFromFloat(@floor(p.y)) };
+    return .{ .x = num.floorInt(i32, p.x), .y = num.floorInt(i32, p.y) };
 }
 
 /// Keep a running IME composition on the caret: compute the caret's client

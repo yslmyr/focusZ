@@ -30,6 +30,7 @@
 //   - a strip's view (if backend-derived) is released BEFORE its pixels.
 const std = @import("std");
 const gdip = @import("../c.zig").w;
+const num = @import("../num.zig");
 const text = @import("text.zig");
 
 const comRelease = text.comRelease;
@@ -84,7 +85,7 @@ pub fn invalidateStrips(self: anytype) void {
 /// Free every cached strip (view first, then pixels) and empty the table
 /// (backend switch, device-loss rebuild, shutdown).
 pub fn releaseAll(self: anytype) void {
-    for (&self.strip_cache) |*e| {
+    for (self.strip_cache) |*e| {
         releaseEntry(self, e);
         e.* = .{};
     }
@@ -101,6 +102,7 @@ fn stripSlot(key: u64) usize {
 
 /// Find a strip rendered for this key at exactly this size.
 pub fn findStrip(self: anytype, key: u64, w: i32, h: i32) ?Strip {
+    if (self.strip_cache.len == 0) return null;
     const e = &self.strip_cache[stripSlot(key)];
     if (e.key == key and e.gen == self.strip_gen and e.w == w and e.h == h and e.view != null)
         return e;
@@ -264,12 +266,22 @@ fn pixelizeD2d(sctx: *gdip.ID2D1DeviceContext, bmp: *gdip.ID2D1Bitmap1, w: i32, 
 /// pixelize the scratch into the canonical buffer, derive the backend
 /// blit view from those pixels, release the scratch.
 pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
-    const e = &self.strip_cache[stripSlot(key)];
     if (self.backend == .d2d) {
         const bmp = self.strip_bmp_d2d orelse return;
         const sctx = self.strip_ctx orelse return;
         _ = asRenderTarget(sctx).lpVtbl[0].EndDraw.?(asRenderTarget(sctx), null, null); // flush the strip
         sctx.lpVtbl[0].SetTarget.?(sctx, null); // detach before reading back
+        if (self.strip_cache.len == 0) {
+            const buf = self.cache_alloc.alloc(StripEntry, strip_cache_size) catch {
+                // OOM: dispose the finished scratch strip cleanly and return without caching.
+                comRelease(bmp);
+                self.strip_bmp_d2d = null;
+                return;
+            };
+            @memset(buf, .{});
+            self.strip_cache = buf;
+        }
+        const e = &self.strip_cache[stripSlot(key)];
         releaseEntry(self, e);
         if (pixelizeD2d(sctx, bmp, w, h)) |pixels| {
             // Derived view: one-time upload the blits replay.
@@ -307,6 +319,19 @@ pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
     const bmp = self.strip_bmp orelse return;
     if (self.strip_g) |g| _ = gdip.GdipDeleteGraphics(g);
     self.graphics = self.saved_graphics;
+    if (self.strip_cache.len == 0) {
+        const buf = self.cache_alloc.alloc(StripEntry, strip_cache_size) catch {
+            // OOM: dispose the finished scratch strip cleanly and return without caching.
+            const scratch: ?*gdip.GpImage = @ptrCast(bmp);
+            _ = gdip.GdipDisposeImage(scratch);
+            self.strip_bmp = null;
+            self.strip_g = null;
+            return;
+        };
+        @memset(buf, .{});
+        self.strip_cache = buf;
+    }
+    const e = &self.strip_cache[stripSlot(key)];
     releaseEntry(self, e);
     if (pixelizeGdip(bmp, w, h)) |pixels| {
         // Derived view: a GpBitmap ALIASING the pixel buffer (zero copy).
@@ -383,8 +408,8 @@ pub fn drawStrip(self: anytype, strip: Strip, x: f32, y: f32, w: i32, h: i32) vo
     _ = gdip.GdipDrawImageRectRectI(
         self.graphics,
         @ptrCast(bmp),
-        @intFromFloat(x),
-        @intFromFloat(y),
+        num.clampInt(c_int, x),
+        num.clampInt(c_int, y),
         w,
         h,
         0,
@@ -401,10 +426,15 @@ pub fn drawStrip(self: anytype, strip: Strip, x: f32, y: f32, w: i32, h: i32) vo
 test "strip cache: slot hashing, hit/miss, generation invalidation and releaseAll" {
     const FakeRenderer = struct {
         backend: enum { gdip, d2d } = .gdip,
-        strip_cache: [strip_cache_size]StripEntry = @splat(.{}),
+        strip_cache: []StripEntry = &.{},
         strip_gen: u64 = 1,
         strips_created_this_frame: u32 = 0,
     };
+
+    // Empty strip_cache behaves safely for findStrip and releaseAll.
+    var empty_r: FakeRenderer = .{};
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&empty_r, 0xCAFE_BABE_1234_5678, 120, 24));
+    releaseAll(&empty_r);
 
     // 1. Fibonacci slot hashing bounds and low-bit/consecutive spread.
     var seen_consec: [strip_cache_size]bool = @splat(false);
@@ -422,7 +452,8 @@ test "strip cache: slot hashing, hit/miss, generation invalidation and releaseAl
     }
 
     // 2. Cache hit/miss on key, dimensions, and non-null view.
-    var r: FakeRenderer = .{};
+    var strip_backing: [strip_cache_size]StripEntry = @splat(.{});
+    var r: FakeRenderer = .{ .strip_cache = &strip_backing };
     var sentinel: u8 = 0;
     const key: u64 = 0xCAFE_BABE_1234_5678;
     const slot = stripSlot(key);

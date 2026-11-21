@@ -2,6 +2,7 @@
 // (focus draw.jai); state lives in App (app.zig).
 const std = @import("std");
 
+const num = @import("num.zig");
 const render = @import("render.zig");
 const Editor = @import("editor.zig").Editor;
 const build = @import("build_system.zig");
@@ -359,12 +360,12 @@ pub fn scrollStepPaint(a: *App) bool {
     // (No wrap mode: wrapped segment layout does not tolerate the raw
     // pixel shift — recompose there.)
     if (!a.layout.line_wrap and a.painter.scroll_frame_clean and dy_f == @trunc(dy_f) and dy_f != 0.0 and @abs(dy_f) < r.h) {
-        const dyi: i32 = @intFromFloat(dy_f);
+        const dyi: i32 = num.clampInt(i32, dy_f);
         const lh_: f32 = lineHeight(a);
-        const x0: i32 = @intFromFloat(r.x);
-        const y0: i32 = @intFromFloat(r.y);
-        const wi: i32 = @intFromFloat(r.w);
-        const hi: i32 = @intFromFloat(r.h);
+        const x0: i32 = num.clampInt(i32, r.x);
+        const y0: i32 = num.clampInt(i32, r.y);
+        const wi: i32 = num.clampInt(i32, r.w);
+        const hi: i32 = num.clampInt(i32, r.h);
         a.renderer.beginBackFrame() catch return false;
         a.renderer.beginFrame();
         if (dyi > 0) {

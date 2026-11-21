@@ -3,6 +3,7 @@
 //! into the Palette struct as decl aliases by palette.zig.
 
 const std = @import("std");
+const num = @import("../num.zig");
 const commands = @import("../commands.zig");
 const pal = @import("../palette.zig");
 const Palette = pal.Palette;
@@ -83,7 +84,7 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
     while (band < shadow_steps) : (band += 1) {
         const t = @as(f32, @floatFromInt(band + 1)) / @as(f32, @floatFromInt(shadow_steps));
         const spread = inset * (1.0 - t);
-        const alpha: u32 = @intFromFloat(@as(f32, @floatFromInt(shadow_peak_alpha)) * t * t);
+        const alpha: u32 = num.clampIntRange(u32, @as(f32, @floatFromInt(shadow_peak_alpha)) * t * t, 0, 255);
         paint_mod.drawRoundedRect(&self.renderer, inset - spread, inset - spread, cw + 2.0 * spread, ch + 2.0 * spread, content_radius * scale + spread, alpha << 24); // black
     }
 
@@ -182,21 +183,21 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
             // digits; the old 96-byte buffer made every long hit row print
             // NOTHING (its highlight rect was already drawn) — silently
             // dropped results (re-review #palette label).
-            var num: [512]u8 = undefined;
+            var row_buf: [512]u8 = undefined;
             const r = self.results[idx];
             // Overflow fallback (fixes-recheck P3: 兑现 the promised
             // truncation): clip r.text on a code-point boundary instead
             // of dropping the whole row's text.
-            const label = std.fmt.bufPrint(&num, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch blk: {
+            const label = std.fmt.bufPrint(&row_buf, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch blk: {
                 // Reuse notify.truncateCodepoint: the hand-rolled bound
                 // check here inspected the INCLUDED byte (the same bug
                 // shape notify already fixed) and could emit an invalid
                 // UTF-8 tail into the renderer's unreachable walker.
-                const plen = (std.fmt.bufPrint(&num, "{s}:{d}: ", .{ pathTail(r.file), r.line }) catch continue).len;
-                const tlen = @import("../notify.zig").truncateCodepoint(r.text, num.len - plen);
+                const plen = (std.fmt.bufPrint(&row_buf, "{s}:{d}: ", .{ pathTail(r.file), r.line }) catch continue).len;
+                const tlen = @import("../notify.zig").truncateCodepoint(r.text, row_buf.len - plen);
                 if (tlen == 0) continue;
-                @memcpy(num[plen..][0..tlen], r.text[0..tlen]);
-                break :blk num[0 .. plen + tlen];
+                @memcpy(row_buf[plen..][0..tlen], r.text[0..tlen]);
+                break :blk row_buf[0 .. plen + tlen];
             };
             paint_mod.drawText(&self.renderer, label, pad * 2, y + ty, self.renderer.white_brush);
         }
