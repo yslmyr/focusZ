@@ -187,11 +187,12 @@ pub fn fmtT(buf: []u8, tmpl: []const u8, args: anytype) []const u8 {
             ai += 1;
             i += 3;
         } else {
-            if (w < buf.len) {
-                buf[w] = tmpl[i];
-                w += 1;
-            }
-            i += 1;
+            const seq_len: usize = std.unicode.utf8ByteSequenceLength(tmpl[i]) catch 1;
+            const step = @min(seq_len, tmpl.len - i);
+            if (w + step > buf.len) break;
+            @memcpy(buf[w .. w + step], tmpl[i .. i + step]);
+            w += step;
+            i += step;
         }
     }
     return buf[0..w];
@@ -295,4 +296,13 @@ test "parseSetting round trip" {
     try std.testing.expectEqual(Setting.zh, parseSetting(" zh\r\n"));
     try std.testing.expectEqual(Setting.system, parseSetting("garbage"));
     try std.testing.expectEqualSlices(u8, "zh", settingBytes(.zh));
+}
+
+test "fmtT truncating Chinese template mid-character keeps valid UTF-8" {
+    const tmpl = "中文模板测试 {d}";
+    for (0..tmpl.len + 2) |cap| {
+        var storage: [32]u8 = undefined;
+        const res = fmtT(storage[0..cap], tmpl, .{42});
+        try std.testing.expect(std.unicode.utf8ValidateSlice(res));
+    }
 }

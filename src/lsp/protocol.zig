@@ -175,8 +175,8 @@ pub fn utf16UnitsToByte(line: []const u8, units: usize) usize {
     var byte: usize = 0;
     while (byte < line.len) {
         if (unit >= units) break;
-        const b = line[byte];
-        const seq_len: usize = if (b < 0x80) 1 else if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(line[byte]) catch 1;
+        if (byte + seq_len > line.len) break;
         // A code point above BMP costs two UTF-16 units.
         const cp_len: usize = if (seq_len == 4) 2 else 1;
         if (unit + cp_len > units) break; // asked to stop mid-surrogate: clamp
@@ -191,8 +191,11 @@ pub fn byteToUtf16Units(s: []const u8) usize {
     var unit: usize = 0;
     var byte: usize = 0;
     while (byte < s.len) {
-        const b = s[byte];
-        const seq_len: usize = if (b < 0x80) 1 else if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[byte]) catch 1;
+        if (byte + seq_len > s.len) {
+            unit += 1;
+            break;
+        }
         unit += if (seq_len == 4) 2 else 1;
         byte += seq_len;
     }
@@ -261,4 +264,9 @@ test "utf16 position math: ascii, CJK, emoji, clamping" {
     try t.expectEqual(@as(usize, 4), utf16UnitsToByte(line, 3)); // mid-surrogate: clamps to before the emoji (byte 4)
     try t.expectEqual(@as(usize, 5), byteToUtf16Units(line));
     try t.expectEqual(@as(usize, 2), byteToUtf16Units(line[0..4])); // a中
+
+    // Truncated multi-byte UTF-8 never overshoots slice length
+    const trunc = &[_]u8{ 'a', 0xE4, 0xB8 };
+    try t.expectEqual(@as(usize, 1), utf16UnitsToByte(trunc, 5));
+    try t.expectEqual(@as(usize, 2), byteToUtf16Units(trunc));
 }

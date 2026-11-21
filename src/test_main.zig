@@ -2561,3 +2561,470 @@ test "Task 8: status bar formats 1 cursor, selection count, and N cursors" {
     try editor.setCursors(&cs_sel, 0, 1);
     try std.testing.expectEqualStrings("2 cursors (5 selected)", chrome.formatStatusPos(a, &buf));
 }
+
+test "Ctrl+Left/Right and Ctrl+Shift+Left/Right move and expand selection by word" {
+    const alloc = std.testing.allocator;
+    const w = @import("c.zig").w;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    app_local.window.client_w = 1000;
+    app_local.window.client_h = 600;
+    app_local.renderer.line_height = 24.0;
+    app_local.renderer.dpi_scale = 1.0;
+    app_local.viewport.char_advance = 8.0;
+    app_local.painter.tab_size = 4;
+    const a: *App = &app_local;
+    defer {
+        app_local.workspace.buffer = undefined;
+        app_local.workspace.editor = undefined;
+    }
+
+    // Byte offsets: "foo"(0..3) "("(3..4) "bar"(4..7) ","(7..8) " "(8..9) "中文"(9..15) ")"(15..16) "\n"(16..17) "baz"(17..20)
+    var buffer = try Buffer.init(alloc, "foo(bar, 中文)\nbaz");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+    app_local.workspace.buffer = &buffer;
+    app_local.workspace.editor = &editor;
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer app_local.workspace.slots.deinit(alloc);
+    defer app_local.deferred.deinit(alloc);
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
+
+    const dispatchArrow = struct {
+        fn send(app: *App, key: ev.KeyCode, vk: u32, mods: ev.Mods) void {
+            app.input.beginFrame();
+            app.input.push(.{ .kind = .keyboard, .key = key, .vk = vk, .mods = mods });
+            drainInputFrame(app);
+        }
+    }.send;
+
+    // 1. Ctrl+Shift+Right from 0 expands by word/punctuation runs
+    editor.setSinglePos(0);
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(usize, 0), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 3), editor.primary().cursor);
+
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(usize, 0), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 4), editor.primary().cursor);
+
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(usize, 0), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 7), editor.primary().cursor);
+
+    // 2. Ctrl+Shift+Left shrinks selection back by word
+    dispatchArrow(a, .arrow_left, w.VK_LEFT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(usize, 0), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 4), editor.primary().cursor);
+
+    // 3. Ctrl+Right without Shift collapses selection and jumps across word/space+CJK boundaries
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true });
+    try std.testing.expectEqual(@as(usize, 7), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 7), editor.primary().cursor);
+
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true });
+    try std.testing.expectEqual(@as(usize, 8), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 8), editor.primary().cursor);
+
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true });
+    try std.testing.expectEqual(@as(usize, 15), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 15), editor.primary().cursor);
+
+    // 4. Ctrl+Shift+Left from 15 reverse-selects "中文"
+    dispatchArrow(a, .arrow_left, w.VK_LEFT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(usize, 15), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 9), editor.primary().cursor);
+
+    // 5. Multi-cursor: two cursors at 0 and 17 both expand by word on Ctrl+Shift+Right
+    const cs = [_]editor_mod.CursorPos{
+        .{ .cursor = 0, .anchor = 0, .seq = 1 },
+        .{ .cursor = 17, .anchor = 17, .seq = 2 },
+    };
+    try editor.setCursors(&cs, 0, 1);
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+    try std.testing.expectEqual(@as(usize, 0), editor.allCursors()[0].anchor);
+    try std.testing.expectEqual(@as(usize, 3), editor.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 17), editor.allCursors()[1].anchor);
+    try std.testing.expectEqual(@as(usize, 20), editor.allCursors()[1].cursor);
+
+    // 6. Ctrl+D on "foo" sets word_match_whole = true; Ctrl+Shift+Right resets it to null
+    editor.setSinglePos(1);
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('D'), .vk = 'D', .mods = .{ .ctrl = true } });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(?bool, true), editor.word_match_whole);
+    try std.testing.expectEqual(@as(usize, 0), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 3), editor.primary().cursor);
+
+    dispatchArrow(a, .arrow_right, w.VK_RIGHT, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqual(@as(?bool, null), editor.word_match_whole);
+    try std.testing.expectEqual(@as(usize, 0), editor.primary().anchor);
+    try std.testing.expectEqual(@as(usize, 4), editor.primary().cursor);
+}
+
+test "Phase 0 regression: closed_paths ring wraparound reopen and freeClosedPaths do not double-free" {
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer editor_manager.freeClosedPaths(a);
+
+    for (0..18) |i| {
+        const p = try std.fmt.allocPrint(alloc, "closed_{d}.txt", .{i});
+        editor_manager.rememberClosedEditor(a, p);
+    }
+    try std.testing.expectEqual(@as(usize, app_mod.closed_max), a.workspace.closed_len);
+    try std.testing.expectEqual(@as(usize, 18 % app_mod.closed_max), a.workspace.closed_next);
+
+    // Pop 3 items from the circular buffer like reopen_closed_editor (crosses index 0 wrap)
+    for (0..3) |_| {
+        const idx = (a.workspace.closed_next + app_mod.closed_max - 1) % app_mod.closed_max;
+        alloc.free(a.workspace.closed_paths[idx]);
+        a.workspace.closed_paths[idx] = &.{};
+        a.workspace.closed_next = idx;
+        a.workspace.closed_len -= 1;
+    }
+    editor_manager.freeClosedPaths(a);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.closed_len);
+}
+
+test "Phase 0 regression: search.appendUtf8 exact alloc and OOM cleanup" {
+    const alloc = std.testing.allocator;
+    const search = @import("search.zig");
+    var list = std.ArrayList([]const u8).empty;
+    defer {
+        for (list.items) |it| alloc.free(it);
+        list.deinit(alloc);
+    }
+    try search.appendUtf8(alloc, &list, &[_]u16{ 'a', 0x4E2D, 0xD83D, 0xDE00, 0xD800 });
+    try std.testing.expectEqualStrings("a中\u{1F600}\u{FFFD}", list.items[0]);
+
+    // OOM on list.append must free the allocated string via errdefer
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    var oom_list = std.ArrayList([]const u8).empty;
+    try std.testing.expectError(error.OutOfMemory, search.appendUtf8(failing.allocator(), &oom_list, &[_]u16{ 'x', 'y' }));
+}
+
+test "Phase 0 regression: search.arenaPut and search.dirOfPath UTF-8/bounds safety" {
+    const alloc = std.testing.allocator;
+    const search = @import("search.zig");
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+
+    const cjk_long = repeatBytes("中文", 35); // 210 bytes (> 160 cap)
+    const put = search.arenaPut(a, cjk_long).?;
+    try std.testing.expect(put.len <= 160);
+    try std.testing.expectEqual(@as(usize, 159), put.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(put));
+
+    var wbuf: [1024]u16 = @splat(0);
+    const n1 = search.dirOfPath("D:\\测试目录\\文件.zig", &wbuf);
+    var out_u8: [128]u8 = undefined;
+    const u8_len = try wchar.utf16LeToUtf8Bounded(&out_u8, wbuf[0..n1]);
+    try std.testing.expectEqualStrings("D:\\测试目录", out_u8[0..u8_len]);
+
+    const too_long = "C:\\" ++ repeatBytes("a", 1100) ++ "\\f.txt";
+    try std.testing.expectEqual(@as(usize, 0), search.dirOfPath(too_long, &wbuf));
+}
+
+test "Phase 0 regression: deleteRangeRecorded handles out-of-range end cleanly" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "hello\n");
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+
+    try editor.deleteRangeRecorded(6, 50); // start >= len: no-op
+    try std.testing.expectEqual(@as(usize, 6), buffer.len);
+
+    try editor.deleteRangeRecorded(2, 100); // end clamped cleanly before alloc
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("he", buffer.copyRange(0, buffer.len, &out));
+    try editor.undo();
+    try std.testing.expectEqualStrings("hello\n", buffer.copyRange(0, buffer.len, &out));
+}
+
+test "Phase 0 regression: multicursor long-line search OOM does not UAF or double-free" {
+    const alloc = std.testing.allocator;
+    const l0 = try std.fmt.allocPrint(alloc, "target {s}\n", .{@as([17000]u8, @splat('a'))});
+    defer alloc.free(l0);
+    const l1 = try std.fmt.allocPrint(alloc, "{s}\n", .{@as([20000]u8, @splat('b'))});
+    defer alloc.free(l1);
+    const l2 = try std.fmt.allocPrint(alloc, "{s} target\n", .{@as([16500]u8, @splat('c'))});
+    defer alloc.free(l2);
+    const full = try std.mem.concat(alloc, u8, &.{ l0, l1, l2 });
+    defer alloc.free(full);
+
+    var buffer = try Buffer.init(alloc, full);
+    defer buffer.deinit();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+    var editor = Editor.init(failing.allocator(), &buffer);
+    defer editor.deinit();
+    editor.setSingleSelection(0, 6); // "target"
+
+    // 1st alloc (line 0 > 16KB) succeeds; 2nd alloc (line 1 grow > heap_cap) fails.
+    failing.fail_index = failing.alloc_index + 1;
+    try editor.selectWordOrAddCursor(&buffer);
+    failing.fail_index = 1000;
+}
+
+test "Phase 0 regression: closeBuffer on last tab survives OOM without dangling" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+    const f_alloc = failing.allocator();
+
+    var app_local: App = .{};
+    app_local.allocator = f_alloc;
+    const a: *App = &app_local;
+
+    const bp = try f_alloc.create(Buffer);
+    bp.* = try Buffer.init(f_alloc, "keep me\n");
+    const ep = try f_alloc.create(Editor);
+    ep.* = Editor.init(f_alloc, bp);
+    try a.workspace.slots.append(f_alloc, .{ .buffer = bp, .editor = ep });
+    a.workspace.active = 0;
+    a.workspace.buffer = bp;
+    a.workspace.editor = ep;
+    defer {
+        for (a.workspace.slots.items) |slot| {
+            slot.editor.deinit();
+            f_alloc.destroy(slot.editor);
+            slot.buffer.deinit();
+            f_alloc.destroy(slot.buffer);
+        }
+        a.workspace.slots.deinit(f_alloc);
+        a.layout.panes.deinit(f_alloc);
+        a.workspace.buffer = undefined;
+        a.workspace.editor = undefined;
+        editor_manager.freeClosedPaths(a);
+    }
+
+    // Fail allocation inside closeBuffer's replacement creation: original buffer must remain valid.
+    failing.fail_index = failing.alloc_index;
+    editor_manager.closeBuffer(a, null);
+    try std.testing.expectEqual(@as(usize, 1), a.workspace.slots.items.len);
+    try std.testing.expectEqual(bp, a.workspace.buffer);
+    try std.testing.expectEqual(ep, a.workspace.editor);
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep me\n", a.workspace.buffer.copyRange(0, a.workspace.buffer.len, &out));
+
+    // Once allocator recovers, closing last tab cleanly installs empty untitled replacement.
+    failing.fail_index = 1000;
+    editor_manager.closeBuffer(a, null);
+    try std.testing.expectEqual(@as(usize, 1), a.workspace.slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.buffer.len);
+}
+
+test "Phase 0 regression: multi-cursor toggleBlockComment inside single /*...*/ unwraps once" {
+    const alloc = std.testing.allocator;
+    var out: [32]u8 = undefined;
+
+    // Case 1: two empty carets inside "/* foo bar */"
+    {
+        var buffer = try Buffer.init(alloc, "/* foo bar */");
+        defer buffer.deinit();
+        var editor = Editor.init(alloc, &buffer);
+        defer editor.deinit();
+
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 3, .anchor = 3, .seq = 1 },
+            .{ .cursor = 7, .anchor = 7, .seq = 2 },
+        };
+        try editor.setCursors(&cs, 0, 0);
+        try editor.toggleBlockComment(&buffer);
+        try std.testing.expectEqualStrings(" foo bar ", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+        try std.testing.expectEqual(@as(usize, 1), editor.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].cursor);
+    }
+
+    // Case 2: empty caret at 3 + selection "bar" [7, 10) inside "/* foo bar */"
+    {
+        var buffer = try Buffer.init(alloc, "/* foo bar */");
+        defer buffer.deinit();
+        var editor = Editor.init(alloc, &buffer);
+        defer editor.deinit();
+
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 3, .anchor = 3, .seq = 1 },
+            .{ .cursor = 10, .anchor = 7, .seq = 2 },
+        };
+        try editor.setCursors(&cs, 0, 1);
+        try editor.toggleBlockComment(&buffer);
+        try std.testing.expectEqualStrings(" foo bar ", buffer.copyRange(0, buffer.len, &out));
+        try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+        try std.testing.expectEqual(@as(usize, 1), editor.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].anchor);
+        try std.testing.expectEqual(@as(usize, 8), editor.allCursors()[1].cursor);
+    }
+}
+
+test "Phase 0 regression: split-pane overlapping edit clears sibling undo ledger cleanly" {
+    const alloc = std.testing.allocator;
+    var buffer = try Buffer.init(alloc, "alpha\n");
+    defer buffer.deinit();
+    var edA = Editor.init(alloc, &buffer);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buffer);
+    defer edB.deinit();
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.deferred.deinit(alloc);
+        a.workspace.buffer = undefined;
+        a.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edA });
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &edB });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &edA;
+
+    // Pane A inserts "hello" at offset 0 -> "helloalpha\n"
+    try edA.insertText("hello");
+    editor_manager.afterEdit(a, null);
+    try std.testing.expectEqual(@as(usize, 1), edA.undo_stack.items.len);
+
+    // Pane B deletes "ll" inside Pane A's inserted span -> "heoalpha\n"
+    a.workspace.active = 1;
+    a.workspace.editor = &edB;
+    try edB.deleteRangePublic(2, 4);
+    editor_manager.afterEdit(a, null);
+
+    // Pane A's ledger overlapped Pane B's deletion, so it must be cleared instead of corrupting text on Ctrl+Z
+    try std.testing.expectEqual(@as(usize, 0), edA.undo_stack.items.len);
+    try edA.undo();
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("heoalpha\n", buffer.copyRange(0, buffer.len, &out));
+}
+
+test "Phase 0 regression: history ring wraparound, close slot 0, and ms idle clock" {
+    const alloc = std.testing.allocator;
+    const hist = @import("history.zig");
+    const buf0 = try alloc.create(Buffer);
+    buf0.* = try Buffer.init(alloc, repeatBytes("line\n", 320));
+    const ed0 = try alloc.create(Editor);
+    ed0.* = Editor.init(alloc, buf0);
+    const buf1 = try alloc.create(Buffer);
+    buf1.* = try Buffer.init(alloc, "slot1_a\nslot1_b\n");
+    const ed1 = try alloc.create(Editor);
+    ed1.* = Editor.init(alloc, buf1);
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        for (a.workspace.slots.items) |slot| {
+            slot.editor.deinit();
+            alloc.destroy(slot.editor);
+            slot.buffer.deinit();
+            alloc.destroy(slot.buffer);
+        }
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+        a.workspace.buffer = undefined;
+        a.workspace.editor = undefined;
+        editor_manager.freeClosedPaths(a);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = buf0, .editor = ed0 });
+    try a.workspace.slots.append(alloc, .{ .buffer = buf1, .editor = ed1 });
+    a.workspace.active = 0;
+    a.workspace.buffer = buf0;
+    a.workspace.editor = ed0;
+
+    // 1. Push 300 entries (exceeds 256 cap)
+    for (0..300) |ln| {
+        ed0.setSinglePos(buf0.lineColToByte(ln, 0));
+        hist.pushCurrentBeforeJump(a);
+    }
+    try std.testing.expectEqual(@as(usize, 44), a.workspace.cursor_hist_head);
+    try std.testing.expectEqual(@as(usize, 256), a.workspace.cursor_hist_len);
+    try std.testing.expectEqual(@as(usize, 300), a.workspace.cursor_hist_pos);
+
+    // 2. Clock unit fix: recent ms tick does NOT record 1-line move immediately; >1000ms idle DOES
+    ed0.setSinglePos(buf0.lineColToByte(300, 0));
+    a.window.last_input_tick = platform.nowTicks();
+    hist.update(a);
+    try std.testing.expectEqual(@as(usize, 300), a.workspace.cursor_hist_pos);
+
+    a.window.last_input_tick -|= 1500;
+    hist.update(a);
+    try std.testing.expectEqual(@as(usize, 301), a.workspace.cursor_hist_pos);
+
+    // 3. Push slot 1 anchor then close slot 0 -> slot 1 entry survives renumbered to slot 0
+    a.workspace.active = 1;
+    a.workspace.buffer = buf1;
+    a.workspace.editor = ed1;
+    ed1.setSinglePos(buf1.lineColToByte(1, 0));
+    hist.pushCurrentBeforeJump(a);
+    a.workspace.active = 0;
+    a.workspace.buffer = buf0;
+    a.workspace.editor = ed0;
+    editor_manager.closeBuffer(a, null);
+    try std.testing.expect(a.workspace.cursor_hist_len > 0);
+    const last_entry = a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % a.workspace.cursor_hist.len];
+    try std.testing.expectEqual(@as(usize, 0), last_entry.slot);
+    try std.testing.expectEqual(@as(usize, 1), last_entry.line);
+}
+
+test "Phase 0 regression: LSP Client.diags is zero-initialized and viewport clamps center/wrap shrink" {
+    const alloc = std.testing.allocator;
+    const lsp_client = @import("lsp/client.zig");
+    var client = lsp_client.Client.init(alloc);
+    defer client.deinit();
+    for (client.diags) |d| try std.testing.expectEqual(@as(u16, 0), d.path_len);
+    var out_diag: lsp_client.DocDiags = undefined;
+    try std.testing.expect(!client.takeDiagnostics("D:\\nonexistent.ts", &out_diag));
+
+    var buffer = try Buffer.init(alloc, repeatBytes("line\n", 50));
+    defer buffer.deinit();
+    var editor = Editor.init(alloc, &buffer);
+    defer editor.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        }
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+        a.workspace.buffer = undefined;
+        a.workspace.editor = undefined;
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+    a.renderer.line_height = 20.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 400;
+    a.window.client_h = 800;
+
+    // 1. center_viewport_on_cursor at line 0 with tall viewport clamps to 0 without negative-float panic
+    editor.setSinglePos(0);
+    editor.viewport.scroll_line = 2;
+    viewport.syncScrollPx(a);
+    @import("actions.zig").execute(a, .center_viewport_on_cursor);
+    try std.testing.expectEqual(@as(f32, 0.0), editor.viewport.scroll_px_target);
+
+    // 2. wrap table built for 50 lines then buffer shrinks to 2 lines -> rowToLineSeg/lineStartRow stay in bounds
+    a.layout.line_wrap = true;
+    _ = viewport.totalVisualRows(a);
+    try buffer.replaceAll("only\ntwo");
+    const hit = viewport.rowToLineSeg(a, 100);
+    try std.testing.expect(hit.line < 2);
+    try std.testing.expect(viewport.lineStartRow(a, 1) < 2);
+}

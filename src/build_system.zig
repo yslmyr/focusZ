@@ -358,11 +358,16 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
     // loop forever ("running..." for eternity + the UI thread joins it on
     // quit, freezing the window; adversarial review r2, P1-4).
     var kill_deadline: u64 = 0;
-    const ev = w.CreateEventW(null, 0, 0, null);
-    defer _ = platform.closeHandle(ev);
     // Our read end must close too: it is a named-pipe instance that used to
     // leak on every build (adversarial review r2, P3-1).
     defer _ = platform.closeHandle(spawned.out_read);
+    const ev = w.CreateEventW(null, 0, 0, null) orelse {
+        requestKill(work);
+        _ = w.WaitForSingleObject(spawned.hproc, 5000);
+        _ = w.GetExitCodeProcess(spawned.hproc, exit_code);
+        return .killed;
+    };
+    defer _ = platform.closeHandle(ev);
 
     var result: PhaseResult = .exited;
     // OVERLAPPED + read buffer live at FUNCTION scope: a pending read whose
@@ -389,7 +394,12 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                     completed = true;
                     break;
                 }
-                if (rc != w.WAIT_TIMEOUT) break :read_loop;
+                if (rc != w.WAIT_TIMEOUT) {
+                    _ = w.CancelIoEx(spawned.out_read, &ovl);
+                    var cancel_got: w.DWORD = 0;
+                    _ = w.GetOverlappedResult(spawned.out_read, &ovl, &cancel_got, 1);
+                    break :read_loop;
+                }
                 work.lock();
                 const kill = work.kill_requested;
                 work.unlock();
@@ -398,14 +408,10 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                     if (kill_deadline == 0) kill_deadline = platform.nowTicks() + 5000;
                     if (platform.nowTicks() >= kill_deadline) {
                         // EOF is never coming (the write end outlives the
-                        // tree). Cancel the pending read so the kernel is
-                        // not referencing our stack OVERLAPPED after return.
-                        _ = w.CancelIoEx(spawned.out_read, null);
-                        // wait WITHOUT a deadline: cancellation of a
-                        // not-yet-completed I/O always completes promptly,
-                        // and leaving before it does corrupts the (now
-                        // function-scoped) OVERLAPPED
-                        _ = w.WaitForSingleObject(ev, 0xFFFFFFFF);
+                        // tree). Cancel and drain synchronously before returning.
+                        _ = w.CancelIoEx(spawned.out_read, &ovl);
+                        var cancel_got: w.DWORD = 0;
+                        _ = w.GetOverlappedResult(spawned.out_read, &ovl, &cancel_got, 1);
                         break :read_loop;
                     }
                     continue; // wait for the EOF this kill produces
@@ -415,12 +421,9 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
                     result = .timed_out;
                     if (kill_deadline == 0) kill_deadline = platform.nowTicks() + 5000;
                     if (platform.nowTicks() >= kill_deadline) {
-                        _ = w.CancelIoEx(spawned.out_read, null);
-                        // wait WITHOUT a deadline: cancellation of a
-                        // not-yet-completed I/O always completes promptly,
-                        // and leaving before it does corrupts the (now
-                        // function-scoped) OVERLAPPED
-                        _ = w.WaitForSingleObject(ev, 0xFFFFFFFF);
+                        _ = w.CancelIoEx(spawned.out_read, &ovl);
+                        var cancel_got: w.DWORD = 0;
+                        _ = w.GetOverlappedResult(spawned.out_read, &ovl, &cancel_got, 1);
                         break :read_loop;
                     }
                     continue; // EOF will arrive once the tree is dead

@@ -116,7 +116,6 @@ fn startBuildThread(
 
     a.build_thread = std.Thread.spawn(.{}, build.threadMain, .{work}) catch |e| {
         a.build.running = false;
-        build.freeWork(alloc, work);
         return e;
     };
     a.build_work = work;

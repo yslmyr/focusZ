@@ -272,7 +272,6 @@ pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
         sctx.lpVtbl[0].SetTarget.?(sctx, null); // detach before reading back
         releaseEntry(self, e);
         if (pixelizeD2d(sctx, bmp, w, h)) |pixels| {
-            comRelease(bmp); // scratch's job is done: pixels are the truth
             // Derived view: one-time upload the blits replay.
             const view_props = gdip.D2D1_BITMAP_PROPERTIES1{
                 .pixelFormat = .{
@@ -286,6 +285,7 @@ pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
             };
             var view: ?*gdip.ID2D1Bitmap1 = null;
             if (sctx.lpVtbl[0].CreateBitmap.?(sctx, .{ .width = @intCast(w), .height = @intCast(h) }, pixels.ptr, @intCast(4 * w), &view_props, &view) == 0) {
+                comRelease(bmp); // scratch's job is done: pixels are the truth
                 e.* = .{ .key = key, .gen = self.strip_gen, .w = w, .h = h, .pixels = pixels, .view = view };
                 self.strip_bmp_d2d = null;
                 return;

@@ -159,8 +159,9 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         var heap0: ?[]u8 = null;
         defer if (heap0) |hh| a.workspace.buffer.allocator.free(hh);
         const content0 = a.workspace.buffer.lineContentBig(line, &line_buf, &heap0);
-        _ = viewport.wrapSegments(a, content0, viewport.wrapTextWidth(a), &seg_starts0);
-        seg_base = if (hit.seg < seg_starts0.len) seg_starts0[hit.seg] else 0;
+        const nsegs = viewport.wrapSegments(a, content0, viewport.wrapTextWidth(a), &seg_starts0);
+        const seg_idx = if (nsegs > 0) @min(hit.seg, nsegs - 1) else 0;
+        seg_base = seg_starts0[seg_idx];
     } else {
         line = @min(a.workspace.editor.viewport.scroll_line + row_i, a.workspace.buffer.lineCount() -| 1);
         seg_base = 0;

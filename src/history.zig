@@ -15,6 +15,7 @@ const std = @import("std");
 
 const app_mod = @import("app.zig");
 const editor_manager = @import("editor_manager.zig");
+const platform = @import("platform/mod.zig");
 const viewport = @import("viewport.zig");
 
 const App = app_mod.App;
@@ -51,11 +52,16 @@ fn push(a: *App, entry: app_mod.HistoryEntry) void {
     const ring = &a.workspace.cursor_hist;
     // Dedup consecutive identical anchors (jumping back and forth between
     // two lines must not flood the ring with copies).
-    if (a.workspace.cursor_hist_len > 0 and a.workspace.cursor_hist_pos > 0) {
+    if (a.workspace.cursor_hist_pos > a.workspace.cursor_hist_head) {
         const last = ring[(a.workspace.cursor_hist_pos - 1) % ring.len];
         if (last.slot == entry.slot and last.line == entry.line) return;
     }
-    if (a.workspace.cursor_hist_len < ring.len) a.workspace.cursor_hist_len += 1;
+    a.workspace.cursor_hist_len = a.workspace.cursor_hist_pos - a.workspace.cursor_hist_head;
+    if (a.workspace.cursor_hist_len == ring.len) {
+        a.workspace.cursor_hist_head += 1;
+    } else {
+        a.workspace.cursor_hist_len += 1;
+    }
     ring[a.workspace.cursor_hist_pos % ring.len] = entry;
     a.workspace.cursor_hist_pos += 1;
 }
@@ -65,25 +71,21 @@ fn push(a: *App, entry: app_mod.HistoryEntry) void {
 /// back to. Truncates any forward tail (a new jump invalidates "forward").
 pub fn pushCurrentBeforeJump(a: *App) void {
     // Forward tail drop: pos becomes the new end.
-    a.workspace.cursor_hist_len = @min(a.workspace.cursor_hist_pos, a.workspace.cursor_hist_len);
+    a.workspace.cursor_hist_len = a.workspace.cursor_hist_pos - a.workspace.cursor_hist_head;
     push(a, currentAnchor(a));
 }
 
 /// Called on cursor MOVEMENT from the per-frame tick (focus history_update):
 /// thresholds decide whether the motion left an entry behind. NO-OP while a
-/// traversal is in flight (pos != len): recording at that moment would
+/// traversal is in flight (pos != head + len): recording at that moment would
 /// truncate the forward tail the user just navigated into — goForward would
 /// die within the same frame (adversarial review of step #5, P0).
 pub fn update(a: *App) void {
-    if (a.workspace.cursor_hist_pos != a.workspace.cursor_hist_len) return;
-    const now = viewport.qpcNow();
-    const last_input = a.window.last_input_tick;
-    // last_input_tick is a qpcNow() stamp (paint.zig blink cycle); the
-    // elapsed ms goes through the cached QPC frequency.
-    const freq = viewport.qpcFreqCached(a);
-    const idle_ms = if (now > last_input) (now - last_input) * 1000 / freq else 0;
+    if (a.workspace.cursor_hist_pos != a.workspace.cursor_hist_head + a.workspace.cursor_hist_len) return;
+    // last_input_tick is a ms stamp from platform.nowTicks() (paint/pane blink).
+    const idle_ms = platform.nowTicks() -| a.window.last_input_tick;
     const cur = currentAnchor(a);
-    const top: ?app_mod.HistoryEntry = if (a.workspace.cursor_hist_len > 0 and a.workspace.cursor_hist_pos > 0)
+    const top: ?app_mod.HistoryEntry = if (a.workspace.cursor_hist_pos > a.workspace.cursor_hist_head)
         a.workspace.cursor_hist[(a.workspace.cursor_hist_pos - 1) % a.workspace.cursor_hist.len]
     else
         null;
@@ -100,11 +102,7 @@ pub fn update(a: *App) void {
 }
 
 pub fn goBack(a: *App, hwnd: @import("c.zig").w.HWND) void {
-    // Lower bound is the WINDOW start (pos - len), not 0: with a full ring
-    // the slots below the window hold stale copies of the newest entries —
-    // walking into them made navigation "loop back" to recent history
-    // (adversarial review of step #5, P1-2).
-    while (a.workspace.cursor_hist_pos > a.workspace.cursor_hist_pos -| a.workspace.cursor_hist_len) {
+    while (a.workspace.cursor_hist_pos > a.workspace.cursor_hist_head) {
         a.workspace.cursor_hist_pos -= 1;
         const e = a.workspace.cursor_hist[a.workspace.cursor_hist_pos % a.workspace.cursor_hist.len];
         const cur = currentAnchor(a);
@@ -115,8 +113,9 @@ pub fn goBack(a: *App, hwnd: @import("c.zig").w.HWND) void {
 }
 
 pub fn goForward(a: *App, hwnd: @import("c.zig").w.HWND) void {
-    // Forward lives in [pos, len); skip entries equal to here.
-    while (a.workspace.cursor_hist_pos < a.workspace.cursor_hist_len) {
+    // Forward lives in [pos, head + len); skip entries equal to here.
+    const end = a.workspace.cursor_hist_head + a.workspace.cursor_hist_len;
+    while (a.workspace.cursor_hist_pos < end) {
         const e = a.workspace.cursor_hist[a.workspace.cursor_hist_pos % a.workspace.cursor_hist.len];
         a.workspace.cursor_hist_pos += 1;
         const cur = currentAnchor(a);
@@ -126,28 +125,47 @@ pub fn goForward(a: *App, hwnd: @import("c.zig").w.HWND) void {
     }
 }
 
-/// Shift every entry on the ACTIVE buffer by an EditNotification's line
+/// Compact history ring on closing a tab, dropping dead entries for
+/// `closed_slot` and shifting higher slot indices down while keeping cursor
+/// traversal position accurate.
+pub fn onCloseSlot(a: *App, closed_slot: usize) void {
+    const ring = &a.workspace.cursor_hist;
+    var tmp: [app_mod.cursor_history]app_mod.HistoryEntry = @splat(.{});
+    const head = a.workspace.cursor_hist_head;
+    const end = head + a.workspace.cursor_hist_len;
+    const old_pos = a.workspace.cursor_hist_pos;
+    var kept: usize = 0;
+    var new_pos: usize = 0;
+    var idx = head;
+    while (idx < end) : (idx += 1) {
+        const e = ring[idx % ring.len];
+        if (e.slot == closed_slot) continue;
+        var out = e;
+        if (out.slot > closed_slot) out.slot -= 1;
+        tmp[kept] = out;
+        kept += 1;
+        if (idx < old_pos) new_pos = kept;
+    }
+    ring.* = tmp;
+    a.workspace.cursor_hist_head = 0;
+    a.workspace.cursor_hist_len = kept;
+    a.workspace.cursor_hist_pos = new_pos;
+}
+
+/// Shift every live entry on the ACTIVE buffer by an EditNotification's line
 /// delta (report step #2's consumer): history points must survive edits.
-/// Called from flushSiblingEditors' neighborhood — actually from afterEdit,
-/// AFTER the flush (the editing editor's own history shifts too).
 pub fn shiftForEdit(a: *App, n: @import("buffer.zig").EditNotification) void {
     const ring = &a.workspace.cursor_hist;
-    // NOTE the timing: afterEdit runs AFTER the buffer mutated, so the
-    // line index is already the NEW one — a byte-offset comparison would
-    // compare new-index bytes against a pre-edit offset and silently miss
-    // (this bug shipped and was caught by the test). Line-space rule:
-    // the edit landed on notification line L. Entries strictly above the
-    // edit ride the delta; an entry exactly ON L rides it only when the
-    // edit starts at L's column 0 (line-head insert/delete really moves
-    // that line's start; a mid-line or end-of-line edit does not)
-    // (step-#5 review P2-1). Entries on SHARED-BUFFER slots shift too —
-    // the filter is by BUFFER, not by the acting pane (P2-3).
     const lc = a.workspace.buffer.byteToLineCol(@min(n.offset, a.workspace.buffer.len));
     const edit_line: isize = @intCast(lc.line);
     const on_edit_line: isize = if (lc.col == 0) edit_line else edit_line + 1;
+    const head = a.workspace.cursor_hist_head;
+    const end = head + a.workspace.cursor_hist_len;
     for (a.workspace.slots.items, 0..) |slot, slot_idx| {
         if (slot.buffer != a.workspace.buffer) continue;
-        for (ring[0..ring.len]) |*e| {
+        var idx = head;
+        while (idx < end) : (idx += 1) {
+            const e = &ring[idx % ring.len];
             if (e.slot != slot_idx) continue;
             if (@as(isize, @intCast(e.line)) >= on_edit_line) {
                 const moved = @as(isize, @intCast(e.line)) + n.lines_delta;

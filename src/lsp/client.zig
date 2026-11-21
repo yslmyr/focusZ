@@ -21,7 +21,7 @@ const w = @import("../c.zig").w;
 /// Cached CWD (filled once — focusZ never changes its own working
 /// directory; UI-thread callers only). Keeps absPathInto cheap enough for
 /// per-gutter-row lookups.
-var cwd_cache: [1024]u8 = undefined;
+var cwd_cache: [1024 * 3]u8 = undefined;
 var cwd_cache_len: usize = 0;
 
 /// LSP URIs must be ABSOLUTE (a relative rootUri makes the TS server fail
@@ -39,7 +39,7 @@ pub fn absPathInto(path: []const u8, out: []u8) ?[]const u8 {
         var cwd_w: [1024]u16 = undefined;
         const n = platform.getCurrentDirectory(1024, &cwd_w);
         if (n == 0 or n >= 1024) return null;
-        cwd_cache_len = std.unicode.utf16LeToUtf8(&cwd_cache, cwd_w[0..n]) catch return null;
+        cwd_cache_len = @import("../wchar.zig").utf16LeToUtf8Bounded(&cwd_cache, cwd_w[0..n]) catch return null;
     }
     const cwd = cwd_cache[0..cwd_cache_len];
     const total = cwd.len + 1 + path.len;
@@ -98,7 +98,7 @@ pub const Client = struct {
     pending_out: std.ArrayListUnmanaged(u8) = .empty,
 
     /// Shared output slots.
-    diags: [4]DocDiags = undefined, // ring of recent documents
+    diags: [4]DocDiags = @splat(.{}), // ring of recent documents
     diags_version_serial: u64 = 0, // bumped on every publish (UI re-checks)
     hover_text: [1024]u8 = undefined,
     hover_len: u16 = 0,
@@ -1077,21 +1077,19 @@ pub fn nextComplSerial() u64 {
 /// run). The result points into `command_out`; null when nothing found.
 pub fn detectTypeScriptServer(command_out: []u8, ts_path_out: ?[]u8) ?[]const u8 {
     // Debug override first (0.17 has no std.posix.getenv — Win32 readEnv).
+    const wchar_mod = @import("../wchar.zig");
     var env_w: [1024]u16 = undefined;
     const env_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_TS_LSP"), &env_w);
-    if (env_n > 0) {
-        var env_u8: [1024]u8 = undefined;
-        const n = std.unicode.utf16LeToUtf8(&env_u8, env_w[0..env_n]) catch 0;
-        if (n > 0 and n <= command_out.len) {
-            @memcpy(command_out[0..n], env_u8[0..n]);
-            return command_out[0..n];
-        }
+    if (env_n > 0 and env_n < env_w.len) {
+        if (wchar_mod.utf16LeToUtf8Bounded(command_out, env_w[0..env_n])) |n| {
+            if (n > 0) return command_out[0..n];
+        } else |_| {}
     }
     var home_w: [520]u16 = undefined;
     const home_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &home_w);
-    if (home_n == 0) return null;
-    var home_u8: [1040]u8 = undefined;
-    const home_len = std.unicode.utf16LeToUtf8(&home_u8, home_w[0..home_n]) catch return null;
+    if (home_n == 0 or home_n >= home_w.len) return null;
+    var home_u8: [520 * 3]u8 = undefined;
+    const home_len = wchar_mod.utf16LeToUtf8Bounded(&home_u8, home_w[0..home_n]) catch return null;
     const home: []const u8 = home_u8[0..home_len];
 
     // volta: node under tools/image/node/<ver>, package under tools/image/packages.
@@ -1100,7 +1098,6 @@ pub fn detectTypeScriptServer(command_out: []u8, ts_path_out: ?[]u8) ?[]const u8
     // TWO steps: wildcards are only honored in the FINAL path component,
     // so "<dir>\\*\\node.exe" fails with INVALID_NAME (learned live).
     {
-        const wchar_mod = @import("../wchar.zig");
         var dir_pat: [576:0]u16 = @splat(0);
         {
             var pat_buf: [576]u8 = undefined;
@@ -1116,12 +1113,12 @@ pub fn detectTypeScriptServer(command_out: []u8, ts_path_out: ?[]u8) ?[]const u8
                 if (is_dir) {
                     const cname: [*:0]const u16 = @ptrCast(&fd.cFileName);
                     const cname_slice: []const u16 = cname[0..std.mem.len(cname)];
-                    var node_exe: [600]u8 = undefined;
-                    const name_len = std.unicode.utf16LeToUtf8(&node_exe, cname_slice) catch 0;
+                    var node_exe: [260 * 3]u8 = undefined;
+                    const name_len = wchar_mod.utf16LeToUtf8Bounded(&node_exe, cname_slice) catch 0;
                     const ver: []const u8 = node_exe[0..name_len];
                     if (ver.len > 0 and ver[0] != '.') { // skip ./.. entries
                         var full_buf: [1200]u8 = undefined;
-                        const node_path = std.fmt.bufPrint(&full_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\{s}\\node.exe", .{ home, ver }) catch unreachable;
+                        const node_path = std.fmt.bufPrint(&full_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\{s}\\node.exe", .{ home, ver }) catch continue;
                         var node_w: [1200:0]u16 = @splat(0);
                         if ((wchar_mod.toUtf16Z(node_w[0..], node_path) catch null) != null) {
                             if (platform.fileAttributes(&node_w) != w.INVALID_FILE_ATTRIBUTES) {

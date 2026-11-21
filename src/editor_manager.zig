@@ -168,6 +168,30 @@ fn migrateSnapshot(snap: *@import("editor.zig").CursorSnapshot, buf: *const Buff
     }
 }
 
+fn editOverlapsRecord(rec: @import("editor.zig").Edit, is_undo_stack: bool, n: EditNotification) bool {
+    const is_live_span = (is_undo_stack and rec.kind == .insert) or (!is_undo_stack and rec.kind == .delete);
+    if (is_live_span and rec.text.len > 0) {
+        const rec_end = rec.pos + rec.text.len;
+        if (n.delta > 0) {
+            return n.offset > rec.pos and n.offset < rec_end;
+        } else if (n.delta < 0) {
+            const del_end = n.offset + @as(usize, @intCast(-n.delta));
+            return n.offset < rec_end and del_end > rec.pos;
+        }
+    } else if (n.delta < 0) {
+        const del_end = n.offset + @as(usize, @intCast(-n.delta));
+        return n.offset < rec.pos and rec.pos < del_end;
+    }
+    return false;
+}
+
+fn stackOverlapsEdit(stack: *const std.ArrayList(@import("editor.zig").Edit), is_undo_stack: bool, n: EditNotification) bool {
+    for (stack.items) |rec| {
+        if (editOverlapsRecord(rec, is_undo_stack, n)) return true;
+    }
+    return false;
+}
+
 fn shiftLedger(stack: *std.ArrayList(@import("editor.zig").Edit), buf: *const Buffer, n: EditNotification) void {
     for (stack.items) |*rec| {
         rec.pos = migratePos(buf, rec.pos, n);
@@ -198,14 +222,14 @@ pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void
         }
         e.viewport.scroll_line = @min(e.viewport.scroll_line, buf.lineCount() -| 1);
     }
-    if (n.full_replace) {
-        e.clearUndoRedo(); // one {offset, delta} cannot shift a ledger across a whole new document
+    if (n.full_replace or stackOverlapsEdit(&e.undo_stack, true, n) or stackOverlapsEdit(&e.redo_stack, false, n)) {
+        e.clearUndoRedo(); // overlapping or full-replace edits make shifted byte offsets unsafe to undo/redo
     } else {
         shiftLedger(&e.undo_stack, buf, n);
         shiftLedger(&e.redo_stack, buf, n);
         if (e.pending_before_snapshot) |*pbs| migrateSnapshot(pbs, buf, n);
-        for (e.cursor_history.items) |*snap| migrateSnapshot(snap, buf, n);
     }
+    for (e.cursor_history.items) |*snap| migrateSnapshot(snap, buf, n);
     // The sibling is now RECONCILED with reality: the drift guard must treat
     // the serial as observed, not as foreign change to burn the ledger over.
     e.last_seen_serial = buf.edit_serial;
@@ -335,6 +359,19 @@ pub fn rememberClosedEditor(a: *App, path: ?[]u8) void {
         a.workspace.closed_next = (a.workspace.closed_next + 1) % closed_max;
         if (a.workspace.closed_len < closed_max) a.workspace.closed_len += 1;
     }
+}
+
+pub fn freeClosedPaths(a: *App) void {
+    if (a.workspace.closed_len == 0) return;
+    const start = (a.workspace.closed_next + closed_max - a.workspace.closed_len) % closed_max;
+    var i: usize = 0;
+    while (i < a.workspace.closed_len) : (i += 1) {
+        const idx = (start + i) % closed_max;
+        a.allocator.free(a.workspace.closed_paths[idx]);
+        a.workspace.closed_paths[idx] = &.{};
+    }
+    a.workspace.closed_len = 0;
+    a.workspace.closed_next = 0;
 }
 
 /// File metadata is a platform service now (plan §4.1); these forwards keep the
@@ -493,6 +530,25 @@ pub fn newUntitledBuffer(a: *App) !void {
 pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     if (a.workspace.slots.items.len == 0) return;
     const alloc = a.workspace.slots.items[a.workspace.active].editor.allocator;
+    // Pre-allocate the replacement untitled buffer/editor BEFORE destroying the
+    // last closing slot so OOM cannot leave workspace.buffer/editor dangling.
+    var replacement_b: ?*Buffer = null;
+    var replacement_e: ?*Editor = null;
+    if (a.workspace.slots.items.len == 1) {
+        const b = alloc.create(Buffer) catch return;
+        b.* = Buffer.init(alloc, "") catch {
+            alloc.destroy(b);
+            return;
+        };
+        const e0 = alloc.create(Editor) catch {
+            b.deinit();
+            alloc.destroy(b);
+            return;
+        };
+        e0.* = Editor.init(alloc, b);
+        replacement_b = b;
+        replacement_e = e0;
+    }
     // split panes share one *Buffer across two editors (focus opens the
     // same buffer in the duplicated editor): free it only when this is the
     // last editor referencing it.
@@ -522,20 +578,7 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // the closed buffer die, higher slots shift down — a stale {slot=1}
     // must not start pointing at the buffer that REPLACED it (step-#5
     // review P1-3).
-    {
-        const ring = &a.workspace.cursor_hist;
-        var kept: usize = 0;
-        for (ring[0..ring.len]) |e| {
-            if (e.slot == closed_slot) continue; // dead entry: dropped
-            var out = e;
-            if (out.slot > closed_slot) out.slot -= 1;
-            ring[kept % ring.len] = out;
-            kept += 1;
-        }
-        const dropped = ring.len - kept;
-        a.workspace.cursor_hist_len -|= dropped;
-        a.workspace.cursor_hist_pos = @min(a.workspace.cursor_hist_pos, a.workspace.cursor_hist_len);
-    }
+    @import("history.zig").onCloseSlot(a, closed_slot);
     // fix panes: the one pointing AT the removed editor moves to the
     // clamped index; higher indices shift down.
     {
@@ -550,25 +593,10 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     }
 
     if (a.workspace.slots.items.len == 0) {
-        const b = alloc.create(Buffer) catch return;
-        b.* = Buffer.init(alloc, "") catch {
-            alloc.destroy(b);
-            return;
-        };
-        const e0 = alloc.create(Editor) catch {
-            b.deinit();
-            alloc.destroy(b);
-            return;
-        };
-        e0.* = Editor.init(alloc, b);
-        _ = appendSlot(a, b, e0, null, .{}) catch {
-            // failure hands ownership back (appendSlot contract): clean up here
-            e0.deinit();
-            alloc.destroy(e0);
-            b.deinit();
-            alloc.destroy(b);
-            return;
-        };
+        a.workspace.slots.appendAssumeCapacity(.{
+            .buffer = replacement_b.?,
+            .editor = replacement_e.?,
+        });
         a.workspace.active = 0;
     } else if (a.workspace.active >= a.workspace.slots.items.len) {
         a.workspace.active = a.workspace.slots.items.len - 1;
@@ -718,7 +746,7 @@ fn syncDirWatchers(a: *App) void {
                 break;
             }
         }
-        if (!known and wanted_n < max_dirs) {
+        if (!known and wanted_n < max_dirs and n <= wanted[0].len) {
             wanted[wanted_n] = @splat(0);
             @memcpy(wanted[wanted_n][0..n], wbuf[0..n]);
             wanted_n += 1;
@@ -1515,12 +1543,16 @@ pub fn saveFile(a: *App) !void {
 /// conflict slot (a.save_conflict_slot), which the quit save-all loop may
 /// have left in the background (fixes-recheck P2 #4).
 pub fn saveFileOverwrite(a: *App) void {
+    if (a.save_conflict_slot >= a.workspace.slots.items.len) return;
     saveFileImpl(a, a.save_conflict_slot, .overwrite) catch |e| {
         // report the CONFLICT slot's file: the quit save-all loop may have
         // left a different slot active, and notifySaveFailure reads the
         // active path — the background overwrite failure used to name the
         // wrong file (fixes-recheck 验收 §五 P3).
-        const path = a.workspace.slots.items[a.save_conflict_slot].path;
+        const path = if (a.save_conflict_slot < a.workspace.slots.items.len)
+            a.workspace.slots.items[a.save_conflict_slot].path
+        else
+            null;
         var msg: [160]u8 = undefined;
         const note = i18n.bufFmt(&msg, .n_save_failed, .{
             @errorName(e),
@@ -1531,16 +1563,34 @@ pub fn saveFileOverwrite(a: *App) void {
 }
 
 fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
-    const slot = &a.workspace.slots.items[idx];
+    if (idx >= a.workspace.slots.items.len) return;
+    const target_buf = a.workspace.slots.items[idx].buffer;
+    const target_ed = a.workspace.slots.items[idx].editor;
+    var live_idx = idx;
     // Unnamed buffer: prompt for a path instead of silently doing nothing
     // (the old `orelse return` made users believe the file was saved).
-    if (slot.path == null) {
+    if (a.workspace.slots.items[live_idx].path == null) {
         const picked = promptSaveAs(
             a,
         ) orelse return;
-        slot.path = picked;
-        if (idx == a.workspace.active) updateTitle(a, a.window.hwnd);
+        var found_idx: ?usize = null;
+        for (a.workspace.slots.items, 0..) |s, si| {
+            if (s.buffer == target_buf and s.editor == target_ed) {
+                found_idx = si;
+                break;
+            }
+        }
+        if (found_idx) |fi| {
+            live_idx = fi;
+            if (a.workspace.slots.items[fi].path) |old_path| a.allocator.free(old_path);
+            a.workspace.slots.items[fi].path = picked;
+            if (fi == a.workspace.active) updateTitle(a, a.window.hwnd);
+        } else {
+            a.allocator.free(picked);
+            return;
+        }
     }
+    const slot = &a.workspace.slots.items[live_idx];
     const path = slot.path.?;
     var wbuf: [1024:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(wbuf[0..], path);
@@ -1553,7 +1603,7 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
         const now = platform.fileMtime(@ptrCast(&wbuf));
         if (now != null and slot.mtime != null and now.? != slot.mtime.?) {
             a.save_conflict.show();
-            a.save_conflict_slot = idx;
+            a.save_conflict_slot = live_idx;
             a.confirm_hover = std.math.maxInt(usize); // fresh dialog: no stale hover
             app_mod.closeOverlay(a);
             a.window.last_input_tick = platform.nowTicks();

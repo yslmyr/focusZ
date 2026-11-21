@@ -619,14 +619,15 @@ pub fn rowToLineSeg(a: *App, row: usize) struct { line: usize, seg: usize } {
     // failure the stale (shorter) table stays installed and an unguarded
     // lineCount index panicked on it (rectification re-review #9).
     const first = a.layout.wrap_first_row;
-    if (first.len == 0) return .{ .line = 0, .seg = 0 };
+    const n = @min(first.len, a.workspace.buffer.lineCount());
+    if (n == 0) return .{ .line = 0, .seg = 0 };
     var lo: usize = 0;
-    var hi: usize = first.len;
+    var hi: usize = n;
     while (lo + 1 < hi) {
         const mid = lo + (hi - lo) / 2;
         if (first[mid] <= row) lo = mid else hi = mid;
     }
-    return .{ .line = lo, .seg = row - first[lo] };
+    return .{ .line = lo, .seg = row -| first[lo] };
 }
 
 /// Absolute visual row of a logical line's FIRST segment.
@@ -637,8 +638,9 @@ pub fn lineStartRow(a: *App, line: usize) usize {
     // Same stale-table guard as rowToLineSeg (re-review #9): a shorter table
     // than lineCount clamps to its last known row instead of indexing OOB.
     const first = a.layout.wrap_first_row;
-    if (first.len == 0) return 0;
-    return first[@min(line, first.len - 1)];
+    const n = @min(first.len, a.workspace.buffer.lineCount());
+    if (n == 0) return 0;
+    return first[@min(line, n - 1)];
 }
 
 /// Rectangle containment shared by the overlay/build-panel/dialog hit
@@ -880,15 +882,20 @@ pub fn measurePrefixBytes(a: *App, line_start: usize, col: usize) f32 {
     var heap: ?[]u8 = null;
     defer if (heap) |h| a.allocator.free(h);
     const slice = if (col <= buf.len) a.workspace.buffer.copyRange(line_start, line_start + col, &buf) else blk: {
-        heap = a.allocator.alloc(u8, col) catch
-            break :blk a.workspace.buffer.copyRange(line_start, line_start + col, &buf);
+        heap = a.allocator.alloc(u8, col) catch {
+            var end = @min(line_start + buf.len, a.workspace.buffer.len);
+            while (end > line_start and end < a.workspace.buffer.len and (a.workspace.buffer.at(end) & 0xC0) == 0x80) {
+                end -= 1;
+            }
+            break :blk a.workspace.buffer.copyRange(line_start, end, &buf);
+        };
         break :blk a.workspace.buffer.copyRange(line_start, line_start + col, heap.?);
     };
     var w16: [8192]u16 = undefined;
     var w16_heap: ?[]u16 = null;
     defer if (w16_heap) |h| a.allocator.free(h);
-    const w16_dst: []u16 = if (slice.len <= w16.len) w16[0..] else blk: {
-        w16_heap = a.allocator.alloc(u16, slice.len) catch break :blk w16[0..];
+    const w16_dst: []u16 = if (slice.len + 1 <= w16.len) w16[0..] else blk: {
+        w16_heap = a.allocator.alloc(u16, slice.len + 1) catch break :blk w16[0..];
         break :blk w16_heap.?;
     };
     const n16 = render.toUtf16(slice, w16_dst);

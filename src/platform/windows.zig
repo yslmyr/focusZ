@@ -417,10 +417,11 @@ pub fn writePipe(h: w.HANDLE, bytes: []const u8, timeout_ms: u32) bool {
         }
         if (w.GetLastError() != w.ERROR_IO_PENDING) return false; // broken pipe
         if (w.WaitForSingleObject(ev, timeout_ms) != w.WAIT_OBJECT_0) {
-            // Server not draining: cancel so the kernel drops our stack
-            // OVERLAPPED reference, then report failure (caller drops the
-            // message — the alternative was an unbounded hang).
+            // Server not draining: cancel and synchronously await overlapped
+            // completion before returning so the kernel never writes to our stack OVERLAPPED.
             _ = w.CancelIoEx(h, &ovl);
+            var cancel_written: w.DWORD = 0;
+            _ = w.GetOverlappedResult(h, &ovl, &cancel_written, 1);
             return false;
         }
         if (w.GetOverlappedResult(h, &ovl, &written, 0) == 0 or written == 0) return false;
@@ -691,10 +692,12 @@ pub fn splitDirOfFile(full_path: []const u8, dir_out: []u16) ?[]const u16 {
 }
 
 fn wchar_toUtf16Dir(s: []const u8, out: []u16) !usize {
+    if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
     var i: usize = 0;
     var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
     while (it.nextCodepoint()) |cp| {
-        if (i + 2 >= out.len) return error.NoSpace;
+        const units: usize = if (cp < 0x10000) 1 else 2;
+        if (i + units > out.len) return error.NoSpace;
         if (cp < 0x10000) {
             out[i] = @intCast(cp);
             i += 1;
@@ -1339,7 +1342,7 @@ pub fn exeDirPath(buf: []u8) ?[]const u8 {
     while (len > 0 and wbuf[len - 1] != '\\' and wbuf[len - 1] != '/') len -= 1;
     if (len == 0) return null;
     len -= 1; // drop the trailing separator: directory only
-    const out = std.unicode.utf16LeToUtf8(buf, wbuf[0..len]) catch return null;
+    const out = @import("../wchar.zig").utf16LeToUtf8Bounded(buf, wbuf[0..len]) catch return null;
     return buf[0..out];
 }
 

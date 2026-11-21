@@ -72,32 +72,26 @@ pub fn deleteRangePublic(self: *Editor, start: usize, end: usize) !void {
 }
 
 pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
-    if (start >= end) return;
+    const s = @min(start, self.buffer.len);
+    const e = @min(end, self.buffer.len);
+    if (s >= e) return;
     self.checkForeignDrift(); // r5 P1-2
     try self.reserveUndo(1); // first: a failed reserve cannot leak the copy below (fixes-recheck §五 P3)
-    const alloc_len = end - start;
+    const alloc_len = e - s;
     const text = try self.allocator.alloc(u8, alloc_len);
-    const copied = self.buffer.copyRange(start, end, text);
-    // The undo entry must own an EXACT-length allocation: copyRange may
-    // copy fewer bytes than requested, and freeing a sub-slice trips the
-    // allocator canary . Shrink in place when they differ.
-    const exact: []u8 = if (copied.len == alloc_len)
-        text
-    else if (self.allocator.realloc(text, copied.len)) |shrunk|
-        shrunk
-    else |_|
-        text[0..copied.len]; // realloc failed: keep full alloc, free matches
+    const copied = self.buffer.copyRange(s, e, text);
+    std.debug.assert(copied.len == alloc_len);
     // Atomic record+mutation (fixes-recheck P2 #7): reserved above, the
     // push cannot fail; deleteRange itself is infallible.
-    self.pushUndo(.{ .kind = .delete, .pos = start, .text = exact }) catch unreachable; // capacity reserved above
+    self.pushUndo(.{ .kind = .delete, .pos = s, .text = text }) catch unreachable; // capacity reserved above
     self.clearRedo();
-    self.buffer.deleteRange(start, end);
+    self.buffer.deleteRange(s, e);
     // pushUndo's tail resync observed the PRE-delete serial (this is the
     // one push-before-mutate path); resync again post-delete or the next
     // undo() treats our own deletion as foreign drift and burns the whole
     // ledger (fixes-recheck r5 P0: backspace→Ctrl+Z destroyed history).
     self.last_seen_serial = self.buffer.edit_serial;
-    self.setSinglePos(start);
+    self.setSinglePos(s);
     self.dirty = true;
     self.stampUndoAfter();
 }

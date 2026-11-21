@@ -32,13 +32,33 @@ pub fn insert(buf: []u8, len: *usize, s: []const u8) bool {
 /// before the first byte is written, so a multi-byte character is never
 /// truncated into invalid UTF-8 at the capacity edge.
 pub fn pasteBytes(buf: []u8, len: *usize, text: []const u8) void {
-    for (text) |ch| {
-        if (ch == '\r') continue; // CRLF collapses into the LF's space
-        const c: u8 = if (ch == '\n') ' ' else ch;
-        const need = std.unicode.utf8ByteSequenceLength(c) catch 1; // stray continuation byte: skip
-        if (len.* + need >= buf.len) break;
-        buf[len.*] = c;
-        len.* += 1;
+    if (buf.len == 0) return;
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
+        if (ch == '\r') {
+            i += 1;
+            continue;
+        }
+        if (ch == '\n') {
+            if (len.* + 1 >= buf.len) break;
+            buf[len.*] = ' ';
+            len.* += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > text.len or !std.unicode.utf8ValidateSlice(text[i .. i + seq_len])) {
+            i += 1;
+            continue;
+        }
+        if (len.* + seq_len >= buf.len) break;
+        @memcpy(buf[len.* .. len.* + seq_len], text[i .. i + seq_len]);
+        len.* += seq_len;
+        i += seq_len;
     }
 }
 
@@ -69,4 +89,11 @@ test "field paste takes whole code points at the capacity edge" {
     pasteBytes(&buf, &len, "cdefg");
     try std.testing.expectEqual(@as(usize, 4), len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(buf[0..len]));
+
+    // stray/malformed UTF-8 bytes are skipped while valid codepoints still land
+    var buf2: [12]u8 = undefined;
+    var len2: usize = 0;
+    pasteBytes(&buf2, &len2, &[_]u8{ 0x80, 0xFF, 'h', 0xE4, 0xB8, 'i' } ++ "中");
+    try std.testing.expectEqualStrings("hi中", buf2[0..len2]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buf2[0..len2]));
 }

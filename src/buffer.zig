@@ -416,7 +416,12 @@ pub const Buffer = struct {
 
     pub fn lineColToByte(self: *const Buffer, line: usize, col: usize) usize {
         const l = @min(line, self.lineCount() -| 1);
-        return self.lineStart(l) + @min(col, self.lineLenNoNewline(l));
+        const start = self.lineStart(l);
+        var pos = start + @min(col, self.lineLenNoNewline(l));
+        while (pos > start and pos < self.len and (self.at(pos) & 0xC0) == 0x80) {
+            pos -= 1;
+        }
+        return pos;
     }
 
     /// Copy line content (no newline) into out. Returns the copied slice.
@@ -629,4 +634,23 @@ test "a failed replaceAll leaves the buffer fully usable" {
     try buf.insert(0, "!");
     var out2: [16]u8 = undefined;
     try std.testing.expectEqualStrings("!alpha\nbeta\n", buf.copyRange(0, buf.len, &out2));
+}
+
+test "lineColToByte snaps mid-codepoint columns back to codepoint boundary" {
+    var buf = try Buffer.init(std.testing.allocator, "a中文\n\u{1F600}z");
+    defer buf.deinit();
+    // Line 0: 'a'(0) '中'(1..4) '文'(4..7) '\n'(7)
+    try std.testing.expectEqual(@as(usize, 0), buf.lineColToByte(0, 0));
+    try std.testing.expectEqual(@as(usize, 1), buf.lineColToByte(0, 1));
+    try std.testing.expectEqual(@as(usize, 1), buf.lineColToByte(0, 2)); // mid '中'
+    try std.testing.expectEqual(@as(usize, 1), buf.lineColToByte(0, 3)); // mid '中'
+    try std.testing.expectEqual(@as(usize, 4), buf.lineColToByte(0, 4));
+    try std.testing.expectEqual(@as(usize, 4), buf.lineColToByte(0, 5)); // mid '文'
+    try std.testing.expectEqual(@as(usize, 7), buf.lineColToByte(0, 99)); // clamp to before '\n'
+
+    // Line 1: emoji(0..4 at offsets 8..12) 'z'(12)
+    try std.testing.expectEqual(@as(usize, 8), buf.lineColToByte(1, 0));
+    try std.testing.expectEqual(@as(usize, 8), buf.lineColToByte(1, 3)); // mid emoji
+    try std.testing.expectEqual(@as(usize, 12), buf.lineColToByte(1, 4));
+    try std.testing.expectEqual(@as(usize, 13), buf.lineColToByte(1, 99)); // EOF
 }

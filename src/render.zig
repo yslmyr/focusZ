@@ -1060,9 +1060,9 @@ pub const Renderer = struct {
     pub fn drawText(self: *Renderer, s: []const u8, x: f32, y: f32, brush: ?Brush) f32 {
         var buf: [4096]u16 = undefined;
         var xi = x;
-        var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
+        var i: usize = 0;
         var n: usize = 0;
-        while (it.nextCodepoint()) |cp| {
+        while (wchar.nextCodepointLossy(s, &i)) |cp| {
             if (n + 2 >= buf.len) {
                 xi += self.drawChunkSplit(buf[0..n], xi, y, brush);
                 n = 0;
@@ -1164,9 +1164,9 @@ pub const Renderer = struct {
         }
         var buf: [4096]u16 = undefined;
         var total: f32 = 0;
-        var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
+        var i: usize = 0;
         var n: usize = 0;
-        while (it.nextCodepoint()) |cp| {
+        while (wchar.nextCodepointLossy(s, &i)) |cp| {
             if (n + 2 >= buf.len) {
                 total += self.measureUtf16(buf[0..n], n);
                 n = 0;

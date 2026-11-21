@@ -118,6 +118,7 @@ pub const Workspace = struct {
     // switches shift lines, not bytes), recording is thresholded
     // (1s idle or a >=10-line jump; see history.zig) and jumps push.
     cursor_hist: [cursor_history]HistoryEntry = @splat(.{}),
+    cursor_hist_head: usize = 0,
     cursor_hist_len: usize = 0,
     cursor_hist_pos: usize = 0,
 

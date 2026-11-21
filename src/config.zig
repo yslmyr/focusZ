@@ -329,7 +329,7 @@ pub fn loadConfig(a: *App) void {
         for (cand.items) |cp| alloc.free(cp);
         cand.deinit(alloc);
     }
-    var exe_dir_buf: [1024]u8 = undefined;
+    var exe_dir_buf: [1024 * 3]u8 = undefined;
     var exe_dir: ?[]const u8 = null;
     if (platform.exeDirPath(&exe_dir_buf)) |dir| {
         exe_dir = dir;
@@ -343,13 +343,13 @@ pub fn loadConfig(a: *App) void {
     // (the shipped root layout) the two plain names were parsed TWICE —
     // doubling every keymap/build-command entry and shifting key_binding
     // indices.
-    var cwd_buf: [1024]u8 = undefined;
+    var cwd_buf: [1024 * 3]u8 = undefined;
     var cwd_opt: ?[]const u8 = null;
     {
         var wbuf: [1024]u16 = undefined;
         const n = platform.getCurrentDirectory(wbuf.len, &wbuf);
         if (n > 0 and n < wbuf.len) {
-            const out = std.unicode.utf16LeToUtf8(&cwd_buf, wbuf[0..n]) catch 0;
+            const out = wchar.utf16LeToUtf8Bounded(&cwd_buf, wbuf[0..n]) catch 0;
             if (out > 0 and out < cwd_buf.len) cwd_opt = cwd_buf[0..out];
         }
     }

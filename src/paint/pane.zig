@@ -50,8 +50,12 @@ pub fn stripHash(s: []const u8) u64 {
 /// another.
 fn stripKey(a: *App, content: []const u8, seg: usize, wrap_w: f32) u64 {
     const lang_bits: u64 = @intFromPtr(a.workspace.buffer.lang); // full pointer width (B2)
+    const clamped_w: u64 = if (wrap_w > 0.0 and std.math.isFinite(wrap_w))
+        @intFromFloat(@min(wrap_w, 1e9))
+    else
+        0;
     return stripHash(content) ^ (@as(u64, seg) *% strip_seg_mix) ^
-        (@as(u64, @intFromFloat(wrap_w)) *% strip_width_mix) ^ (lang_bits *% strip_lang_mix) ^ a.painter.strip_salt;
+        (clamped_w *% strip_width_mix) ^ (lang_bits *% strip_lang_mix) ^ a.painter.strip_salt;
 }
 
 /// Get-or-render one cached strip (architecture review 2026-09-26, B2): the
@@ -136,10 +140,10 @@ fn drawLspGutterMark(a: *App, line: usize, y: f32, lh: f32) void {
     defer if (lb_heap) |h| buf.allocator.free(h);
     const content = buf.lineContentBig(line, &lb, &lb_heap);
     const protocol = @import("../lsp/protocol.zig");
-    const s_byte = line_start + protocol.utf16UnitsToByte(content[0..@min(line_len, @as(usize, @intCast(msg_start)))], msg_start);
-    const e_byte = line_start + protocol.utf16UnitsToByte(content[0..@min(line_len, @as(usize, @intCast(@max(msg_end, msg_start + 1))))], @max(msg_end, msg_start + 1));
-    const proto_x = @import("../viewport.zig").measurePrefixBytes(a, line_start, s_byte - line_start);
-    const proto_x1 = @import("../viewport.zig").measurePrefixBytes(a, line_start, e_byte - line_start);
+    const s_off = protocol.utf16UnitsToByte(content, msg_start);
+    const e_off = protocol.utf16UnitsToByte(content, @max(msg_end, msg_start + 1));
+    const proto_x = @import("../viewport.zig").measurePrefixBytes(a, line_start, s_off);
+    const proto_x1 = @import("../viewport.zig").measurePrefixBytes(a, line_start, e_off);
     const x0 = textOriginX(a) + proto_x;
     const x1 = @max(textOriginX(a) + proto_x1, x0 + 6.0);
     a.renderer.fillRect(x0, y + lh - 2.0, x1 - x0, 2.0, brush);

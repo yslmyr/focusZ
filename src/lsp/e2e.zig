@@ -47,8 +47,8 @@ test "typescript-language-server end to end: handshake, diagnostics, fix, shutdo
     {
         var cwd_w: [1024]u16 = undefined;
         const n = platform.getCurrentDirectory(1024, &cwd_w);
-        var cwd_u8: [1024]u8 = undefined;
-        const cwd_len = if (n > 0 and n < 1024) (std.unicode.utf16LeToUtf8(&cwd_u8, cwd_w[0..n]) catch 0) else 0;
+        var cwd_u8: [1024 * 3]u8 = undefined;
+        const cwd_len = if (n > 0 and n < 1024) (wchar.utf16LeToUtf8Bounded(&cwd_u8, cwd_w[0..n]) catch 0) else 0;
         const total = cwd_len + 1 + bad_name.len;
         if (total > g_bad_abs.len) return error.SkipZigTest;
         g_bad_abs_len = total;

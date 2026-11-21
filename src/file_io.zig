@@ -276,23 +276,7 @@ fn skipDir(name: []const u16) bool {
 /// `utf8Encode(...) catch 1` wrote NO byte for them, leaving uninitialized
 /// memory in the result — ).
 pub fn utf16ToUtf8Alloc(allocator: Allocator, s: []const u16) ![]u8 {
-    const out = try allocator.alloc(u8, s.len * 3 + 1);
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        var cp: u21 = s[i];
-        i += 1;
-        if (cp >= 0xD800 and cp <= 0xDBFF) {
-            if (i < s.len and s[i] >= 0xDC00 and s[i] <= 0xDFFF) {
-                cp = 0x10000 + ((@as(u21, cp - 0xD800) << 10) | (s[i] - 0xDC00));
-                i += 1;
-            } else cp = 0xFFFD; // lone high surrogate
-        } else if (cp >= 0xDC00 and cp <= 0xDFFF) {
-            cp = 0xFFFD; // stray low surrogate
-        }
-        n += encodeOrFffd(cp, out[n..]);
-    }
-    return shrinkExact(allocator, out, n);
+    return wchar.utf16LeToUtf8AllocExact(allocator, s);
 }
 
 const wchar = @import("wchar.zig");
@@ -309,16 +293,6 @@ test "utf16ToUtf8Alloc merges surrogate pairs and sanitizes strays" {
     defer a.free(bad);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xEF, 0xBF, 0xBD, 'a', 0xEF, 0xBF, 0xBD }, bad);
     try std.testing.expect(std.unicode.utf8ValidateSlice(bad));
-}
-
-/// Shrink an over-allocated buffer to exactly n so later frees match the
-/// allocation size (DebugAllocator canary requirement).
-fn shrinkExact(allocator: Allocator, buf: []u8, n: usize) []u8 {
-    if (allocator.realloc(buf, n)) |s| {
-        return s;
-    } else |_| {
-        return buf[0..n];
-    }
 }
 
 fn isUtf8Bom(b: []const u8) bool {
@@ -386,11 +360,27 @@ pub fn convertToUtf8(allocator: Allocator, raw: []const u8, enc: Encoding) FileE
 }
 
 /// Replace every invalid UTF-8 sequence with U+FFFD (one per bad byte),
-/// producing valid UTF-8 from arbitrary bytes.
+/// producing exact-length valid UTF-8 from arbitrary bytes.
 fn sanitizeToUtf8(allocator: Allocator, raw: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, raw.len * 3);
-    var n: usize = 0;
+    var total: usize = 0;
     var i: usize = 0;
+    while (i < raw.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+            total += 3;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+            total += seq_len;
+            i += seq_len;
+        } else {
+            total += 3;
+            i += 1;
+        }
+    }
+    const out = try allocator.alloc(u8, total);
+    var n: usize = 0;
+    i = 0;
     while (i < raw.len) {
         const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
             n += wchar.encodeOrFffd(0xFFFD, out[n..]);
@@ -406,7 +396,7 @@ fn sanitizeToUtf8(allocator: Allocator, raw: []const u8) ![]u8 {
             i += 1;
         }
     }
-    return shrinkExact(allocator, out, n);
+    return out;
 }
 
 test "sanitizeToUtf8 replaces bad bytes with U+FFFD" {
@@ -500,4 +490,16 @@ pub fn clipboardReadText(owner: platform.Handle, allocator: std.mem.Allocator) ?
     const units = platform.clipboardReadUtf16(allocator, owner) orelse return null;
     defer allocator.free(units);
     return utf16ToUtf8Alloc(allocator, units) catch null;
+}
+
+test "utf16ToUtf8Alloc and sanitizeToUtf8 return exact allocations and survive OOM" {
+    const a = std.testing.allocator;
+    const raw = "hi" ++ &[_]u8{ 0xFF, 0x80 } ++ "中" ++ &[_]u8{ '!', 0xE4, 0xB8 };
+    const clean = try sanitizeToUtf8(a, raw);
+    defer a.free(clean);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean));
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, utf16ToUtf8Alloc(failing.allocator(), &[_]u16{ 'a', 0x4E2D }));
+    try std.testing.expectError(error.OutOfMemory, sanitizeToUtf8(failing.allocator(), raw));
 }

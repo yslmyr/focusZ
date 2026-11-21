@@ -53,18 +53,19 @@ pub fn detectPyrightForTest(cmd_out: []u8) ?[]const u8 {
 
 fn detectPyright(cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 {
     _ = extra_out; // pyright needs no extra init path
+    const wchar_mod = @import("../wchar.zig");
     var home_w: [520]u16 = undefined;
     const home_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &home_w);
-    if (home_n == 0) return null;
-    var home_u8: [1040]u8 = undefined;
-    const home_len = std.unicode.utf16LeToUtf8(&home_u8, home_w[0..home_n]) catch return null;
+    if (home_n == 0 or home_n >= home_w.len) return null;
+    var home_u8: [520 * 3]u8 = undefined;
+    const home_len = wchar_mod.utf16LeToUtf8Bounded(&home_u8, home_w[0..home_n]) catch return null;
     const home: []const u8 = home_u8[0..home_len];
 
     // node.exe: same FindFirstFile two-step as the TS probe.
     var dir_pat: [576:0]u16 = @splat(0);
     var pat_buf: [576]u8 = undefined;
     const pat8 = std.fmt.bufPrint(&pat_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\*", .{home}) catch return null;
-    _ = @import("../wchar.zig").toUtf16Z(dir_pat[0..], pat8) catch return null;
+    _ = wchar_mod.toUtf16Z(dir_pat[0..], pat8) catch return null;
     var fd: w.WIN32_FIND_DATAW = std.mem.zeroes(w.WIN32_FIND_DATAW);
     const h = platform.findFirstFile(&dir_pat, &fd);
     if (h == w.INVALID_HANDLE_VALUE or h == null) return null;
@@ -74,12 +75,12 @@ fn detectPyright(cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 {
         if (is_dir) {
             const cname: [*:0]const u16 = @ptrCast(&fd.cFileName);
             const cname_slice: []const u16 = cname[0..std.mem.len(cname)];
-            var node_exe: [600]u8 = undefined;
-            const name_len = std.unicode.utf16LeToUtf8(&node_exe, cname_slice) catch 0;
+            var node_exe: [260 * 3]u8 = undefined;
+            const name_len = wchar_mod.utf16LeToUtf8Bounded(&node_exe, cname_slice) catch 0;
             const ver: []const u8 = node_exe[0..name_len];
             if (ver.len > 0 and ver[0] != '.') {
                 var full_buf: [1200]u8 = undefined;
-                const node_path = std.fmt.bufPrint(&full_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\{s}\\node.exe", .{ home, ver }) catch unreachable;
+                const node_path = std.fmt.bufPrint(&full_buf, "{s}\\AppData\\Local\\Volta\\tools\\image\\node\\{s}\\node.exe", .{ home, ver }) catch continue;
                 var node_w: [1200:0]u16 = @splat(0);
                 if ((@import("../wchar.zig").toUtf16Z(node_w[0..], node_path) catch null) != null) {
                     if (platform.fileAttributes(&node_w) != w.INVALID_FILE_ATTRIBUTES) {

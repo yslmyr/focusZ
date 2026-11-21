@@ -2742,8 +2742,8 @@ test "IME positioning no-ops without a window and survives a real HWND" {
         while (n < lf.lfFaceName.len and lf.lfFaceName[n] != 0) : (n += 1) {}
         try std.testing.expectEqual(face, n);
         try std.testing.expectEqualSlices(u16, face_buf[0..face], lf.lfFaceName[0..face]);
-        var face_utf8: [32]u8 = undefined;
-        const face_bytes = std.unicode.utf16LeToUtf8(&face_utf8, lf.lfFaceName[0..n]) catch 0;
+        var face_utf8: [96]u8 = undefined;
+        const face_bytes = wchar.utf16LeToUtf8Bounded(&face_utf8, lf.lfFaceName[0..n]) catch 0;
         std.debug.print("IME composition font round-trip: lfHeight={d} face={s}\n", .{ lf.lfHeight, face_utf8[0..face_bytes] });
     }
 }
@@ -3481,4 +3481,57 @@ test "Task 8: syncImePos follows focusCursor rather than stale cursor 0" {
     try std.testing.expect(syncImePos(a, false));
     const want_up = @import("paint.zig").caretOrigin(a, 0, 0, 0, new_foc_lc, new_foc_lc.line);
     try std.testing.expectEqual(@as(i32, @intFromFloat(@floor(want_up.y))), a.window.ime_anchor_y);
+}
+
+test "Phase 0 regression: renderer tolerates invalid UTF-8, negative wrap_w, and bottom wrap hit-test" {
+    const alloc = std.testing.allocator;
+
+    // 1. Invalid UTF-8 in short fast-path and >1365-byte chunked path must not panic in measureText/drawText
+    {
+        var fx: CaretFx = .{};
+        try fx.setup("hello\n");
+        defer fx.teardown();
+        const a = &fx.app;
+        try std.testing.expect(ensureBackBuffer(a, fx.dc, a.window.client_w, a.window.client_h));
+        try a.renderer.beginBackFrame();
+        a.renderer.beginFrame();
+        const short_bad = &[_]u8{ 'a', 0xFF, 0x80, 0xE4, 0xB8, 'b' };
+        _ = a.renderer.measureText(short_bad);
+        _ = a.renderer.drawText(short_bad, 0, 0, a.renderer.white_brush);
+        const long_bad: [1500]u8 = @splat(0xFF);
+        _ = a.renderer.measureText(&long_bad);
+        _ = a.renderer.drawText(&long_bad, 0, 0, a.renderer.white_brush);
+    }
+
+    // 2. Narrow pane making wrap_w < 0 paints cleanly without @intFromFloat negative panic in stripKey
+    {
+        var fx: CaretFx = .{};
+        try fx.setup("hello world\nsecond line");
+        defer fx.teardown();
+        const a = &fx.app;
+        defer if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        };
+        a.window.client_w = 20;
+        a.layout.line_wrap = true;
+        const px = try fx.paintAndRead();
+        alloc.free(px);
+    }
+
+    // 3. Clicking far below last wrapped line clamps to valid visual segment without uninit read
+    {
+        var fx: CaretFx = .{};
+        try fx.setup("short line\nlast line");
+        defer fx.teardown();
+        const a = &fx.app;
+        defer if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        };
+        a.layout.line_wrap = true;
+        fx.syncLayout();
+        const lc = widgets.editors.hitTest(a, 100, 1000);
+        try std.testing.expectEqual(@as(usize, 1), lc.line);
+    }
 }

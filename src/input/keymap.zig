@@ -298,16 +298,16 @@ pub const editors_defaults = [_]KeyMapping{
     ctrlShift(.end, .jump_to_line_end),
     ctrlShift(.backspace, .delete_to_start_of_line),
     ctrlShift(.delete, .delete_to_end_of_line),
-    ctrlShift(.arrow_left, .move_left),
-    ctrlShift(.arrow_right, .move_right),
+    ctrlShift(.arrow_left, .move_left_by_character_type),
+    ctrlShift(.arrow_right, .move_right_by_character_type),
     ctrlShift(.page_up, .go_to_previous_buffer),
     ctrlShift(.page_down, .go_to_next_buffer),
     // Ctrl spellings for keys the table had not covered (the old switch's
     // un-modifier-checked arms served these as their plain behavior):
     ctrl(.arrow_up, .move_up),
     ctrl(.arrow_down, .move_down),
-    ctrl(.arrow_left, .move_left),
-    ctrl(.arrow_right, .move_right),
+    ctrl(.arrow_left, .move_left_by_character_type),
+    ctrl(.arrow_right, .move_right_by_character_type),
     ctrl(.f3, .find_next_match),
     ctrl(.f4, .go_to_next_build_error),
     ctrl(.f5, .build_default),
@@ -625,4 +625,27 @@ test "Task 7: VS Code multi-cursor keybindings in editors scope" {
 
     // Focus Ctrl+Y retained
     try t.expectEqual(commands.CommandId.move_selection_to_next_word, km.mapEventToAction(.editors, press(.{}, KeyCode.fromAscii('Y'), .{ .ctrl = true })).action.?);
+}
+
+test "Ctrl+Left/Right and Ctrl+Shift+Left/Right bind to word movement" {
+    const t = std.testing;
+    var km = Keymap{};
+
+    // Ctrl+Left/Right & Ctrl+Shift+Left/Right -> word boundary movement/selection
+    try t.expectEqual(commands.CommandId.move_left_by_character_type, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{ .ctrl = true })).action.?);
+    try t.expectEqual(commands.CommandId.move_right_by_character_type, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{ .ctrl = true })).action.?);
+    try t.expectEqual(commands.CommandId.move_left_by_character_type, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{ .ctrl = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.move_right_by_character_type, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{ .ctrl = true, .shift = true })).action.?);
+
+    // Plain Left/Right and Shift+Left/Right stay single-character
+    try t.expectEqual(commands.CommandId.move_left, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{})).action.?);
+    try t.expectEqual(commands.CommandId.move_left, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{ .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.move_right, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{})).action.?);
+    try t.expectEqual(commands.CommandId.move_right, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{ .shift = true })).action.?);
+
+    // Ctrl+Alt+Left/Right and Ctrl+Alt+Shift+Left/Right remain intact
+    try t.expectEqual(commands.CommandId.scroll_viewport_left, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{ .ctrl = true, .alt = true })).action.?);
+    try t.expectEqual(commands.CommandId.scroll_viewport_right, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{ .ctrl = true, .alt = true })).action.?);
+    try t.expectEqual(commands.CommandId.column_select_left, km.mapEventToAction(.editors, press(.{}, .arrow_left, .{ .ctrl = true, .alt = true, .shift = true })).action.?);
+    try t.expectEqual(commands.CommandId.column_select_right, km.mapEventToAction(.editors, press(.{}, .arrow_right, .{ .ctrl = true, .alt = true, .shift = true })).action.?);
 }

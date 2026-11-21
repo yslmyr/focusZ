@@ -157,7 +157,7 @@ fn traceViewport(a: *App, tag: []const u8) void {
 /// later in main, runs EARLIER) frees the slot objects first and the
 /// errdefers then double-free them on any later startup failure
 /// (rectification re-review #6).
-fn setupFirstSlot(a: *App, allocator: std.mem.Allocator, initial: ?[]u8, had_crlf: bool, mtime: ?u64) !void {
+fn setupFirstSlot(a: *App, allocator: std.mem.Allocator, initial: ?[]const u8, had_crlf: bool, mtime: ?u64) !void {
     const first_buf = try allocator.create(Buffer);
     errdefer allocator.destroy(first_buf); // covers create→init failure
     first_buf.* = try Buffer.init(allocator, if (initial) |s| s else sample_text);
@@ -647,8 +647,9 @@ pub fn main() !void {
     }
 
     // Load file from command line, or use sample text.
-    var initial: ?[]u8 = null;
-    defer if (initial) |s| allocator.free(s);
+    var initial_alloc: ?[]u8 = null;
+    defer if (initial_alloc) |s| allocator.free(s);
+    var initial_text: ?[]const u8 = null;
     var loaded_path: ?[]u8 = null; // assigned to the first slot's path after it exists
     var loaded_mtime: ?u64 = null;
     var loaded_encoding: file_io.Encoding = .utf8;
@@ -656,18 +657,18 @@ pub fn main() !void {
         var wbuf: [1024:0]u16 = @splat(0);
         _ = try wchar.toUtf16Z(wbuf[0..], arg_path);
         var loaded_enc: file_io.Encoding = .utf8;
-        initial = file_io.loadFileEnc(allocator, @ptrCast(&wbuf), &loaded_enc) catch null;
-        if (initial != null) {
+        initial_alloc = file_io.loadFileEnc(allocator, @ptrCast(&wbuf), &loaded_enc) catch null;
+        if (initial_alloc != null) {
             loaded_path = try allocator.dupe(u8, arg_path);
             loaded_mtime = platform.fileMtime(@ptrCast(&wbuf));
             loaded_encoding = loaded_enc;
         }
     }
     var first_had_crlf = false;
-    if (initial) |txt| {
+    if (initial_alloc) |txt| {
         const norm = editor_manager.stripCrlf(txt);
         first_had_crlf = norm.had_crlf;
-        initial = txt[0..norm.len];
+        initial_text = txt[0..norm.len];
     }
 
     defer {
@@ -703,12 +704,12 @@ pub fn main() !void {
         if (a.themes.list.len > 0) allocator.free(a.themes.list);
         for (a.search.cache) |f| allocator.free(f.content);
         if (a.search.cache.len > 0) allocator.free(a.search.cache);
-        for (a.workspace.closed_paths[0..a.workspace.closed_len]) |cp| allocator.free(cp);
+        editor_manager.freeClosedPaths(a);
         if (a.layout.wrap_first_row.len > 0) std.heap.page_allocator.free(a.layout.wrap_first_row);
         a.palette.renderer.shutdown();
         a.notify.renderer.shutdown();
     }
-    try setupFirstSlot(a, allocator, initial, first_had_crlf, loaded_mtime);
+    try setupFirstSlot(a, allocator, initial_text, first_had_crlf, loaded_mtime);
     if (loaded_path) |lp| {
         a.workspace.slots.items[0].path = lp;
         a.workspace.slots.items[0].encoding = loaded_encoding;

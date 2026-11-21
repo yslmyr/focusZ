@@ -359,8 +359,13 @@ fn scanRangeNextMatch(self: *const Editor, buf: *const Buffer, text: []const u8,
             const need = buf.lineLenNoNewline(line_i) + 1;
             const content = if (need > line_buf.len) blk: {
                 if (need > heap_cap) {
-                    if (heap) |h| self.allocator.free(h);
-                    heap = self.allocator.alloc(u8, need) catch break :blk buf.lineSlice(line_i, &line_buf);
+                    if (heap) |h| {
+                        self.allocator.free(h);
+                        heap = null;
+                        heap_cap = 0;
+                    }
+                    const new_heap = self.allocator.alloc(u8, need) catch break :blk buf.lineSlice(line_i, &line_buf);
+                    heap = new_heap;
                     heap_cap = need;
                 }
                 break :blk buf.lineSlice(line_i, heap.?[0..need]);

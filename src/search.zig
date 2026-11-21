@@ -132,7 +132,7 @@ pub fn freeSearchCache(a: *App) void {
 
 pub fn arenaPut(a: *App, s: []const u8) ?[]const u8 {
     const cap = 160;
-    const n = @min(s.len, cap);
+    const n = wchar.truncateUtf8(s, cap);
     if (a.search.arena_len + n > a.search.arena.len) return null;
     const start_at = a.search.arena_len;
     @memcpy(a.search.arena[start_at..][0..n], s[0..n]);
@@ -364,8 +364,8 @@ pub fn refreshFileList(a: *App) !void {
         }
         // 2) cwd fallback
         if (root_len == 0) {
-            const n = platform.getCurrentDirectory(1024, @ptrCast(&root_w));
-            if (n == 0) return error.GetCwdFailed;
+            const n = platform.getCurrentDirectory(root_w.len, @ptrCast(&root_w));
+            if (n == 0 or n >= root_w.len) return error.GetCwdFailed;
             root_len = n;
         }
     }
@@ -416,44 +416,35 @@ pub fn refreshFileList(a: *App) !void {
 /// against the cwd.
 pub fn dirOfPath(path: []const u8, wbuf: *[1024]u16) usize {
     const is_abs = path.len >= 3 and path[1] == ':' or (path.len >= 1 and (path[0] == '\\' or path[0] == '/'));
-    if (!is_abs) {
-        // cwd + sep + dirname(part)
-        const n = platform.getCurrentDirectory(1022, @ptrCast(wbuf));
-        if (n == 0) return 0;
-        var total: usize = n;
-        // strip the filename, keep the dir part
-        var dir_end: usize = path.len;
-        if (std.mem.lastIndexOfScalar(u8, path, '\\')) |i| {
-            dir_end = i;
-        } else if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| {
-            dir_end = i;
-        }
-        if (dir_end > 0) {
-            wbuf[total] = '\\';
-            total += 1;
-            for (path[0..dir_end]) |ch| {
-                wbuf[total] = ch;
-                total += 1;
-            }
-        }
-        return total;
-    }
-    // absolute: copy up to last separator
     var dir_end: usize = path.len;
     if (std.mem.lastIndexOfScalar(u8, path, '\\')) |i| {
         dir_end = i;
     } else if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| {
         dir_end = i;
+    } else if (!is_abs) {
+        dir_end = 0;
     }
+    if (!is_abs) {
+        // cwd + sep + dirname(part)
+        const n = platform.getCurrentDirectory(wbuf.len, @ptrCast(wbuf));
+        if (n == 0 or n >= wbuf.len) return 0;
+        if (dir_end == 0) {
+            wbuf[n] = 0;
+            return n;
+        }
+        if (n + 1 >= wbuf.len) return 0;
+        wbuf[n] = '\\';
+        const sub = wchar.toUtf16Z(wbuf[n + 1 ..], path[0..dir_end]) catch return 0;
+        return n + 1 + sub;
+    }
+    // absolute: copy up to last separator
     if (dir_end == 0) return 0;
-    for (path[0..dir_end], 0..) |ch, i| {
-        wbuf[i] = ch;
-    }
-    return dir_end;
+    return wchar.toUtf16Z(wbuf[0..], path[0..dir_end]) catch 0;
 }
 
 /// Does the directory contain a project marker?
 pub fn hasProjectMarker(wbuf: *[1024]u16, len: usize) bool {
+    if (len >= wbuf.len) return false;
     const markers = [_][]const u8{ ".git", "build_system.zig", "build.zig.zon", "focus-config", ".focus-config", "package.json", ".svn", "Makefile", "CMakeLists.txt" };
     var probe: [1024 + 32]u16 = @splat(0);
     @memcpy(probe[0..len], wbuf[0..len]);
@@ -473,7 +464,8 @@ pub fn hasProjectMarker(wbuf: *[1024]u16, len: usize) bool {
 
 /// Strip the last path segment in place; false when already at a drive root.
 pub fn parentDir(wbuf: *[1024]u16, len: *usize) bool {
-    var i = len.*;
+    if (len.* == 0) return false;
+    var i = @min(len.*, wbuf.len - 1);
     while (i > 0 and wbuf[i] != '\\' and wbuf[i] != '/') i -= 1;
     if (i <= 2) return false; // "C:\"
     // avoid trailing separator
@@ -488,6 +480,11 @@ pub fn parentDir(wbuf: *[1024]u16, len: *usize) bool {
 pub fn openProjectPalette(a: *App) void {
     var list = std.ArrayList([]const u8).empty;
     const alloc = a.allocator;
+    var transferred = false;
+    defer if (!transferred) {
+        for (list.items) |e| alloc.free(@constCast(e));
+        list.deinit(alloc);
+    };
 
     var root_w: [1024]u16 = @splat(0);
     var root_len: usize = 0;
@@ -500,10 +497,10 @@ pub fn openProjectPalette(a: *App) void {
         }
     }
     if (root_len == 0) {
-        const n = platform.getCurrentDirectory(1024, @ptrCast(&root_w));
-        root_len = if (n == 0) 0 else n;
+        const n = platform.getCurrentDirectory(root_w.len, @ptrCast(&root_w));
+        root_len = if (n == 0 or n >= root_w.len) 0 else n;
     }
-    if (root_len == 0) return;
+    if (root_len == 0 or root_len >= root_w.len) return;
     root_w[root_len] = 0;
 
     appendUtf8(alloc, &list, root_w[0..root_len]) catch {};
@@ -530,34 +527,34 @@ pub fn openProjectPalette(a: *App) void {
         const is_dot = (name.len == 1 and name[0] == '.') or (name.len == 2 and name[0] == '.' and name[1] == '.');
         if (is_dir and !is_dot) {
             var probe: [1024]u16 = @splat(0);
-            @memcpy(probe[0..plen], parent_buf[0..plen]);
-            probe[plen] = '\\';
-            @memcpy(probe[plen + 1 ..][0..name.len], name);
-            probe[plen + 1 + name.len] = 0;
-            if (hasProjectMarker(&probe, plen + 1 + name.len)) {
-                appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch {};
+            if (plen + 1 + name.len < probe.len) {
+                @memcpy(probe[0..plen], parent_buf[0..plen]);
+                probe[plen] = '\\';
+                @memcpy(probe[plen + 1 ..][0..name.len], name);
+                probe[plen + 1 + name.len] = 0;
+                if (hasProjectMarker(&probe, plen + 1 + name.len)) {
+                    appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch {};
+                }
             }
         }
         if (platform.findNextFile(h, &fd) == 0) break;
     }
 
+    const owned = list.toOwnedSlice(alloc) catch return;
+    transferred = true;
     // re-opening the project palette leaked the previous list every time.
     if (a.palette.project_list.len > 0) {
         for (a.palette.project_list) |e| alloc.free(@constCast(e));
         alloc.free(@constCast(a.palette.project_list));
-        a.palette.project_list = &.{};
     }
-    a.palette.project_list = list.toOwnedSlice(alloc) catch &.{};
+    a.palette.project_list = owned;
     a.palette.open(.projects);
 }
 
 pub fn appendUtf8(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8), wstr: []const u16) !void {
-    const out = try alloc.alloc(u8, wstr.len * 3);
-    var m: usize = 0;
-    for (wstr) |cp| {
-        m += wchar.encodeOrFffd(cp, out[m..]);
-    }
-    try list.append(alloc, out[0..m]);
+    const out = try wchar.utf16LeToUtf8AllocExact(alloc, wstr);
+    errdefer alloc.free(out);
+    try list.append(alloc, out);
 }
 
 pub fn wcsLen2(s: [*]const u16) usize {

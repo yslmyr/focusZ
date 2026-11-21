@@ -66,10 +66,12 @@ pub const Regex = struct {
     }
 
     pub fn find(self: *Regex, text: []const u8, from: usize) ?struct { start: usize, end: usize } {
+        if (from > text.len) return null;
         self.last_exhausted = false;
         var budget: usize = max_steps_total;
         var s = from;
-        while (s <= text.len) : (s += 1) {
+        while (s < text.len and (text[s] & 0xC0) == 0x80) s += 1;
+        while (s <= text.len) {
             if (self.run(0, text, s, &budget, 0)) |e| {
                 // A FOUND match means this find() delivered a complete
                 // result: clear the flag a depth-pruned EARLIER start
@@ -88,6 +90,8 @@ pub const Regex = struct {
                 self.last_exhausted = true;
                 return null;
             }
+            if (s == text.len) break;
+            s += 1;
             while (s < text.len and (text[s] & 0xC0) == 0x80) s += 1;
         }
         return null;
@@ -500,4 +504,29 @@ test "M9: trailing garbage does not leak the parse tree" {
     // just a syntax error exercising the early return; leak-checked by the
     // testing allocator.
     try std.testing.expectError(error.TrailingGarbage, compile(std.testing.allocator, "(ab))", false));
+}
+
+test "UTF-8 find does not skip character after multi-byte rune or loop mid-codepoint" {
+    var re = try compile(std.testing.allocator, "a", false);
+    defer re.deinit();
+
+    const euro_a = "\u{20AC}a"; // 3 bytes + 'a' at byte 3
+    const m1 = re.find(euro_a, 0).?;
+    try std.testing.expectEqual(@as(usize, 3), m1.start);
+    try std.testing.expectEqual(@as(usize, 4), m1.end);
+
+    const zh_a = "中文a"; // 6 bytes + 'a' at byte 6
+    const m2 = re.find(zh_a, 0).?;
+    try std.testing.expectEqual(@as(usize, 6), m2.start);
+    try std.testing.expectEqual(@as(usize, 7), m2.end);
+
+    // Starting mid-codepoint inside '中' snaps forward cleanly and finds 'a'
+    const m3 = re.find(zh_a, 1).?;
+    try std.testing.expectEqual(@as(usize, 6), m3.start);
+
+    var re_end = try compile(std.testing.allocator, "$", false);
+    defer re_end.deinit();
+    const m_end = re_end.find(zh_a, 0).?;
+    try std.testing.expectEqual(@as(usize, 7), m_end.start);
+    try std.testing.expectEqual(@as(usize, 7), m_end.end);
 }

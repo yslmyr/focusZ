@@ -683,7 +683,25 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
     defer if (tmp_heap) |h| self.allocator.free(h);
 
     var min_allowed_del: usize = 0;
+    var last_unwrap_inner_s: usize = 0;
+    var last_unwrap_inner_e: usize = 0;
     for (src, 0..) |cp, i| {
+        if (cp.start() < min_allowed_del) {
+            // Earlier unwrap already consumed this cursor's enclosing /* ... */:
+            // emit a no-op edit at min_allowed_del and map the cursor cleanly into
+            // the unwrapped span (offset +2 cancels the unwrap's -4 cum delta to -2).
+            spans[i] = .{ .off = 0, .len = 0 };
+            const mapped_cur = @min(@max(cp.cursor, last_unwrap_inner_s), last_unwrap_inner_e) + 2;
+            const mapped_anc = @min(@max(cp.anchor, last_unwrap_inner_s), last_unwrap_inner_e) + 2;
+            plans[i] = .{
+                .del_start = min_allowed_del,
+                .del_end = min_allowed_del,
+                .new_cursor = mapped_cur,
+                .new_anchor = mapped_anc,
+                .new_desired_col = cp.desired_col,
+            };
+            continue;
+        }
         if (!cp.isEmpty()) {
             const s = cp.start();
             const e = cp.end();
@@ -705,7 +723,7 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
                     .new_anchor = if (cp.isReversed()) s + inner.len else s,
                     .new_desired_col = cp.desired_col,
                 };
-                min_allowed_del = e;
+                min_allowed_del = @max(min_allowed_del, e);
             } else if (has_outer_pair) {
                 const off = pool.items.len;
                 try pool.appendSlice(self.allocator, text);
@@ -719,7 +737,9 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
                     .new_anchor = if (cp.isReversed()) ne else ns,
                     .new_desired_col = cp.desired_col,
                 };
-                min_allowed_del = e + 2;
+                last_unwrap_inner_s = s;
+                last_unwrap_inner_e = e;
+                min_allowed_del = @max(min_allowed_del, e + 2);
             } else {
                 const off = pool.items.len;
                 try pool.ensureUnusedCapacity(self.allocator, text.len + 4);
@@ -736,7 +756,7 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
                     .new_anchor = if (cp.isReversed()) inner_e else inner_s,
                     .new_desired_col = cp.desired_col,
                 };
-                min_allowed_del = e;
+                min_allowed_del = @max(min_allowed_del, e);
             }
         } else {
             // Empty caret: if inside /*...*/ on current line unwrap, else insert /**/ at caret.
@@ -784,7 +804,9 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
                     .new_anchor = caret_off,
                     .new_desired_col = cp.desired_col,
                 };
-                min_allowed_del = cl + 2;
+                last_unwrap_inner_s = inner_s;
+                last_unwrap_inner_e = cl;
+                min_allowed_del = @max(min_allowed_del, cl + 2);
             } else {
                 const off = pool.items.len;
                 try pool.appendSlice(self.allocator, "/**/");
@@ -796,7 +818,7 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
                     .new_anchor = cp.cursor + 2,
                     .new_desired_col = cp.desired_col,
                 };
-                min_allowed_del = cp.cursor;
+                min_allowed_del = @max(min_allowed_del, cp.cursor);
             }
         }
     }

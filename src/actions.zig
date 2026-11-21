@@ -486,6 +486,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             if (opened) {
                 // openFile dupes the path; the history slot's copy ends here.
                 a.allocator.free(path);
+                a.workspace.closed_paths[idx] = &.{};
                 a.workspace.closed_next = idx;
                 a.workspace.closed_len -= 1;
             } else |_| {
@@ -617,7 +618,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const rows = viewport.visibleRows(
                 a,
             );
-            viewport.scrollToLineTarget(a, @intFromFloat(@as(f32, @floatFromInt(lc.line)) - @as(f32, @floatFromInt(rows)) / 2.0));
+            viewport.scrollToLineTarget(a, lc.line -| (rows / 2));
         },
         .move_cursor_to_viewport_center => {
             const p0 = a.workspace.editor.primary();

@@ -33,9 +33,12 @@ pub const MeasureEntry = struct { hash: u64 = 0, width: f32 = 0 };
 
 /// UTF-8 -> UTF-16 into caller buffer; returns code unit count (null-terminated).
 pub fn toUtf16(s: []const u8, buf: []u16) usize {
+    if (buf.len == 0) return 0;
     var len: usize = 0;
-    var it = std.unicode.Utf8Iterator{ .bytes = s, .i = 0 };
-    while (it.nextCodepoint()) |cp| {
+    var i: usize = 0;
+    while (wchar.nextCodepointLossy(s, &i)) |cp| {
+        const units: usize = if (cp < 0x10000) 1 else 2;
+        if (len + units + 1 > buf.len) break;
         if (cp < 0x10000) {
             buf[len] = @intCast(cp);
             len += 1;
@@ -45,7 +48,6 @@ pub fn toUtf16(s: []const u8, buf: []u16) usize {
             buf[len + 1] = @intCast(0xDC00 + (v & 0x3FF));
             len += 2;
         }
-        if (len + 2 >= buf.len) break;
     }
     buf[len] = 0;
     return len;
@@ -700,4 +702,33 @@ pub fn makeDWriteFormat(self: anytype, font_size_px: f32) !void {
         m.height,
         m.baseline,
     );
+}
+
+test "toUtf16 guards small buffers, astral boundaries, and invalid UTF-8" {
+    var empty: [0]u16 = .{};
+    try std.testing.expectEqual(@as(usize, 0), toUtf16("abc", &empty));
+
+    var one: [1]u16 = @splat(0xAA);
+    try std.testing.expectEqual(@as(usize, 0), toUtf16("abc", &one));
+    try std.testing.expectEqual(@as(u16, 0), one[0]);
+
+    var two: [2]u16 = @splat(0xAA);
+    try std.testing.expectEqual(@as(usize, 0), toUtf16("\u{1F600}", &two));
+    try std.testing.expectEqual(@as(u16, 0), two[0]);
+
+    var exact_astral: [3]u16 = @splat(0xAA);
+    const na = toUtf16("\u{1F600}x", &exact_astral);
+    try std.testing.expectEqual(@as(usize, 2), na);
+    try std.testing.expectEqual(@as(u16, 0xD83D), exact_astral[0]);
+    try std.testing.expectEqual(@as(u16, 0xDE00), exact_astral[1]);
+    try std.testing.expectEqual(@as(u16, 0), exact_astral[2]);
+
+    var bad_out: [8]u16 = @splat(0);
+    const nb = toUtf16(&[_]u8{ 'a', 0xFF, 0x80, 'b' }, &bad_out);
+    try std.testing.expectEqual(@as(usize, 4), nb);
+    try std.testing.expectEqual(@as(u16, 'a'), bad_out[0]);
+    try std.testing.expectEqual(@as(u16, 0xFFFD), bad_out[1]);
+    try std.testing.expectEqual(@as(u16, 0xFFFD), bad_out[2]);
+    try std.testing.expectEqual(@as(u16, 'b'), bad_out[3]);
+    try std.testing.expectEqual(@as(u16, 0), bad_out[4]);
 }

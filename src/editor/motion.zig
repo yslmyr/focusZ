@@ -167,6 +167,7 @@ pub fn moveEnd(self: *Editor, shift: bool) void {
 
 pub fn moveByWord(self: *Editor, buf: *const Buffer, dir_right: bool, through_word: bool, shift: bool) void {
     self.col_sel = null;
+    self.word_match_whole = null;
     self.pushCursorHistory();
     for (self.allCursorsMut()) |*c| {
         const pos = if (through_word)

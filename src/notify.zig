@@ -18,14 +18,7 @@ pub const msg_cap = 96;
 /// unit-tested: the first version of this cut produced invalid UTF-8 for
 /// ANY notification merely ending in a multi-byte character).
 pub fn truncateCodepoint(text: []const u8, cap: usize) usize {
-    var n = @min(text.len, cap);
-    if (n < text.len) {
-        // A real cut happened: back off continuation bytes AT the cut until
-        // n sits on a lead byte (or 0) — that position is a clean boundary
-        // (the char starting there lies wholly after the cut).
-        while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
-    }
-    return n;
+    return @import("wchar.zig").truncateUtf8(text, cap);
 }
 
 /// A message lives hold_ms, then fades over fade_ms.

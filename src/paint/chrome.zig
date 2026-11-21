@@ -68,8 +68,8 @@ pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
         const s = line_starts_buf[first + r];
         const e_raw = if (first + r + 1 < n) line_starts_buf[first + r + 1] - 1 else a.build.text.len;
         if (e_raw <= s) continue;
-        const e = @min(e_raw, s + 300);
-        const text = a.build.text[s..e];
+        const raw_line = a.build.text[s..e_raw];
+        const text = raw_line[0..@import("../wchar.zig").truncateUtf8(raw_line, 300)];
         const is_err = std.mem.indexOf(u8, text, "error") != null;
         const y = py + lh * 1.5 + @as(f32, @floatFromInt(r)) * lh;
         _ = a.renderer.drawText(text, padLeft(

@@ -12,6 +12,8 @@ test {
     _ = @import("commands.zig");
     _ = @import("highlight.zig");
     _ = @import("wchar.zig");
+    _ = @import("i18n.zig");
+    _ = @import("render/text.zig");
     _ = @import("regex.zig");
     _ = @import("editor.zig");
     _ = @import("file_io.zig");
