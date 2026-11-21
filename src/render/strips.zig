@@ -398,11 +398,82 @@ pub fn drawStrip(self: anytype, strip: Strip, x: f32, y: f32, w: i32, h: i32) vo
     );
 }
 
-test "strip entry: pixels are canonical and survive view release" {
-    // The portability property this refactor exists for: an entry's truth
-    // is its pixel buffer; releasing the backend view leaves the pixels
-    // intact for a software compositor (the Linux consumer's entry point).
-    const e = StripEntry{ .key = 1, .gen = 1, .w = 2, .h = 2, .pixels = null, .view = null };
-    try std.testing.expectEqual(@as(?[]u32, null), e.pixels);
-    try std.testing.expectEqual(@as(i32, 2), e.w);
+test "strip cache: slot hashing, hit/miss, generation invalidation and releaseAll" {
+    const FakeRenderer = struct {
+        backend: enum { gdip, d2d } = .gdip,
+        strip_cache: [strip_cache_size]StripEntry = @splat(.{}),
+        strip_gen: u64 = 1,
+        strips_created_this_frame: u32 = 0,
+    };
+
+    // 1. Fibonacci slot hashing bounds and low-bit/consecutive spread.
+    var seen_consec: [strip_cache_size]bool = @splat(false);
+    var seen_lowbits: [strip_cache_size]bool = @splat(false);
+    for (0..64) |i| {
+        const s1 = stripSlot(@as(u64, i) + 1000);
+        try std.testing.expect(s1 < strip_cache_size);
+        try std.testing.expect(!seen_consec[s1]);
+        seen_consec[s1] = true;
+
+        const s2 = stripSlot((@as(u64, i) << 12) | 0x2A);
+        try std.testing.expect(s2 < strip_cache_size);
+        try std.testing.expect(!seen_lowbits[s2]);
+        seen_lowbits[s2] = true;
+    }
+
+    // 2. Cache hit/miss on key, dimensions, and non-null view.
+    var r: FakeRenderer = .{};
+    var sentinel: u8 = 0;
+    const key: u64 = 0xCAFE_BABE_1234_5678;
+    const slot = stripSlot(key);
+    r.strip_cache[slot] = .{
+        .key = key,
+        .gen = r.strip_gen,
+        .w = 120,
+        .h = 24,
+        .pixels = null,
+        .view = @ptrCast(&sentinel),
+    };
+    try std.testing.expectEqual(&r.strip_cache[slot], findStrip(&r, key, 120, 24).?);
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key +% 1, 120, 24));
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 119, 24));
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 120, 25));
+
+    r.strip_cache[slot].view = null;
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 120, 24));
+    r.strip_cache[slot].view = @ptrCast(&sentinel);
+    try std.testing.expect(findStrip(&r, key, 120, 24) != null);
+
+    // 3. Generation invalidation (including u64 wraparound).
+    invalidateStrips(&r);
+    try std.testing.expectEqual(@as(u64, 2), r.strip_gen);
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 120, 24));
+    r.strip_cache[slot].gen = r.strip_gen;
+    try std.testing.expect(findStrip(&r, key, 120, 24) != null);
+
+    r.strip_gen = std.math.maxInt(u64);
+    r.strip_cache[slot].gen = std.math.maxInt(u64);
+    try std.testing.expect(findStrip(&r, key, 120, 24) != null);
+    invalidateStrips(&r);
+    try std.testing.expectEqual(@as(u64, 0), r.strip_gen);
+    try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 120, 24));
+    r.strip_cache[slot].gen = 0;
+    try std.testing.expect(findStrip(&r, key, 120, 24) != null);
+
+    // 4. Budget tracking and releaseAll pixel cleanup.
+    try std.testing.expect(stripBudgetLeft(&r));
+    r.strips_created_this_frame = 8;
+    try std.testing.expect(!stripBudgetLeft(&r));
+    resetBudget(&r);
+    try std.testing.expect(stripBudgetLeft(&r));
+
+    r.strip_cache[slot].view = null; // avoid passing stack sentinel to GdipDisposeImage
+    const pixels = try strip_alloc.alloc(u32, 4);
+    @memset(pixels, 0xFF112233);
+    r.strip_cache[slot].pixels = pixels;
+    releaseAll(&r);
+    try std.testing.expectEqual(@as(?[]u32, null), r.strip_cache[slot].pixels);
+    try std.testing.expectEqual(@as(u64, 0), r.strip_cache[slot].key);
+    try std.testing.expectEqual(@as(u64, 0), r.strip_cache[slot].gen);
+    try std.testing.expectEqual(@as(i32, 0), r.strip_cache[slot].w);
 }

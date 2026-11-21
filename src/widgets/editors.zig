@@ -118,7 +118,6 @@ pub fn handleText(a: *App, cp: u16) bool {
 /// keymap.editors_defaults. An unmatched non-system key is simply not
 /// ours; the WM_CHAR echo budget in input.noteKeyboardOutcome handles the
 /// rest.
-
 fn docXAt(a: *App, client_x: i32) f32 {
     const r = paneRect(a, a.layout.active_pane);
     return @max(0.0, @as(f32, @floatFromInt(client_x)) - r.x - gutterWidth(

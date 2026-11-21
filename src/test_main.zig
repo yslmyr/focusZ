@@ -1340,6 +1340,55 @@ test "[lsp.*] config section becomes a searchable definition" {
     try std.testing.expectEqualStrings("lua", ld.language_id);
 }
 
+fn waitForStdoutToken(proc: *platform.StdioProcess, needle: []const u8, timeout_ms: u32) bool {
+    const Ctx = struct {
+        stdout_read: @TypeOf(proc.stdout_read),
+        needle: []const u8,
+        found: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            var acc: [16384]u8 = undefined;
+            var acc_len: usize = 0;
+            var rbuf: [4096]u8 = undefined;
+            while (true) {
+                const n = platform.readPipeBlocking(self.stdout_read, &rbuf);
+                if (n == 0) break;
+                if (acc_len + n > acc.len) {
+                    const keep = @min(acc_len, self.needle.len);
+                    std.mem.copyForwards(u8, acc[0..keep], acc[acc_len - keep .. acc_len]);
+                    acc_len = keep;
+                }
+                const take = @min(n, acc.len - acc_len);
+                @memcpy(acc[acc_len .. acc_len + take], rbuf[0..take]);
+                acc_len += take;
+                if (std.mem.indexOf(u8, acc[0..acc_len], self.needle) != null) {
+                    self.found.store(true, .release);
+                    break;
+                }
+            }
+            self.done.store(true, .release);
+        }
+    };
+    var ctx = Ctx{ .stdout_read = proc.stdout_read, .needle = needle };
+    const thread = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch return false;
+    var waited: u32 = 0;
+    while (waited < timeout_ms and !ctx.found.load(.acquire) and !ctx.done.load(.acquire)) : (waited += 25) {
+        platform.sleepMs(25);
+    }
+    const ok = ctx.found.load(.acquire);
+    // Kill the child so a blocked synchronous ReadFile returns immediately before join().
+    platform.terminateProcess(proc);
+    thread.join();
+    return ok;
+}
+
+test "waitForStdoutToken times out cleanly on silent blocking pipe" {
+    var proc = platform.spawnStdioProcess("cmd.exe /c \"set /p _wait=\"", ".") orelse return error.SkipZigTest;
+    defer platform.closeStdioProcess(&proc);
+    try std.testing.expect(!waitForStdoutToken(&proc, "\"capabilities\"", 100));
+}
+
 test "pyright detection finds the volta layout and the server speaks" {
     // Report step 4 (second language proves the registry): the pyright
     // probe resolves node.exe + langserver.index.js from the volta image;
@@ -1383,17 +1432,7 @@ test "pyright detection finds the volta layout and the server speaks" {
 
     // The FIRST bytes back must be a framed initialize response (capabili-
     // ties), not an error — the acceptance for a second-language handshake.
-    var rbuf: [8192]u8 = undefined;
-    var waited: u32 = 0;
-    var got_caps = false;
-    while (waited < 20000 and !got_caps) : (waited += 50) {
-        platform.sleepMs(50);
-        const n = platform.readPipeBlocking(proc.stdout_read, &rbuf);
-        if (n == 0) continue;
-        const body = std.mem.indexOf(u8, rbuf[0..n], "\"capabilities\"");
-        if (body != null) got_caps = true;
-    }
-    try std.testing.expect(got_caps);
+    try std.testing.expect(waitForStdoutToken(&proc, "\"capabilities\"", 20000));
 }
 
 test "insertTextMulti and delete across 250 cursors stay O(N) and undo cleanly" {
@@ -3027,4 +3066,276 @@ test "Phase 0 regression: LSP Client.diags is zero-initialized and viewport clam
     const hit = viewport.rowToLineSeg(a, 100);
     try std.testing.expect(hit.line < 2);
     try std.testing.expect(viewport.lineStartRow(a, 1) < 2);
+}
+
+test "Phase 3 OOM matrix: Buffer init/insert/replaceAll" {
+    const alloc = std.testing.allocator;
+    var out: [64]u8 = undefined;
+
+    // 1. Buffer.init OOM at first allocation
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, Buffer.init(failing.allocator(), "hello\nworld"));
+    }
+
+    // 2. Buffer.insert OOM when gap must grow (> 64KB initial capacity)
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+        var buf = try Buffer.init(failing.allocator(), "abc");
+        defer buf.deinit();
+        const serial0 = buf.edit_serial;
+        const big = try alloc.alloc(u8, 70 * 1024);
+        defer alloc.free(big);
+        @memset(big, 'x');
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, buf.insert(1, big));
+        try std.testing.expectEqual(@as(usize, 3), buf.len);
+        try std.testing.expectEqual(serial0, buf.edit_serial);
+        try std.testing.expectEqualStrings("abc", buf.copyRange(0, buf.len, &out));
+        failing.fail_index = 1000;
+    }
+
+    // 3. Buffer.replaceAll OOM keeps existing content and serial intact
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+        var buf = try Buffer.init(failing.allocator(), "keep\nme\n");
+        defer buf.deinit();
+        const serial0 = buf.edit_serial;
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, buf.replaceAll("replaced\ncontent"));
+        try std.testing.expectEqual(@as(usize, 8), buf.len);
+        try std.testing.expectEqual(serial0, buf.edit_serial);
+        try std.testing.expectEqual(@as(usize, 3), buf.lineCount());
+        try std.testing.expectEqualStrings("keep\nme\n", buf.copyRange(0, buf.len, &out));
+        failing.fail_index = 1000;
+    }
+}
+
+test "Phase 3 OOM matrix: Editor insertText/deleteRangeRecorded/setCursors" {
+    const alloc = std.testing.allocator;
+    var out: [64]u8 = undefined;
+
+    // 1. Single-cursor insertText OOM at reserveUndo and at text dupe
+    for (0..2) |fail_off| {
+        var buf = try Buffer.init(alloc, "hello");
+        defer buf.deinit();
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+        var ed = Editor.init(failing.allocator(), &buf);
+        defer ed.deinit();
+        failing.fail_index = failing.alloc_index + fail_off;
+        try std.testing.expectError(error.OutOfMemory, ed.insertText("XYZ"));
+        try std.testing.expectEqual(@as(usize, 5), buf.len);
+        try std.testing.expectEqual(@as(u32, 0), ed.undo_group);
+        try std.testing.expectEqualStrings("hello", buf.copyRange(0, buf.len, &out));
+        failing.fail_index = 1000;
+    }
+
+    // 2. Multi-cursor (>64) insertText OOM across heap scratch + undo allocations
+    {
+        var init_text = std.ArrayList(u8).empty;
+        defer init_text.deinit(alloc);
+        for (0..70) |_| try init_text.appendSlice(alloc, "a\n");
+        var cs: [70]editor_mod.CursorPos = undefined;
+        for (0..70) |i| cs[i] = .{ .cursor = i * 2, .anchor = i * 2, .seq = i + 1 };
+
+        for (0..5) |fail_off| {
+            var buf = try Buffer.init(alloc, init_text.items);
+            defer buf.deinit();
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+            var ed = Editor.init(failing.allocator(), &buf);
+            defer ed.deinit();
+            try ed.setCursors(&cs, 0, 69);
+            failing.fail_index = failing.alloc_index + fail_off;
+            try std.testing.expectError(error.OutOfMemory, ed.insertText("Z"));
+            try std.testing.expectEqual(@as(u32, 0), ed.undo_group);
+            failing.fail_index = 1000;
+        }
+    }
+
+    // 3. deleteRangeRecorded OOM at reserveUndo and at undo text copy
+    for (0..2) |fail_off| {
+        var buf = try Buffer.init(alloc, "abcdef");
+        defer buf.deinit();
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1000 });
+        var ed = Editor.init(failing.allocator(), &buf);
+        defer ed.deinit();
+        failing.fail_index = failing.alloc_index + fail_off;
+        try std.testing.expectError(error.OutOfMemory, ed.deleteRangeRecorded(1, 4));
+        try std.testing.expectEqual(@as(usize, 6), buf.len);
+        try std.testing.expectEqualStrings("abcdef", buf.copyRange(0, buf.len, &out));
+        failing.fail_index = 1000;
+    }
+
+    // 4. setCursors OOM preserves prior cursor state cleanly
+    {
+        var buf = try Buffer.init(alloc, "hello world");
+        defer buf.deinit();
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var ed = Editor.init(failing.allocator(), &buf);
+        defer ed.deinit();
+        ed.setSinglePos(3);
+        const cs = [_]editor_mod.CursorPos{
+            .{ .cursor = 1, .anchor = 1, .seq = 10 },
+            .{ .cursor = 7, .anchor = 7, .seq = 20 },
+        };
+        try std.testing.expectError(error.OutOfMemory, ed.setCursors(&cs, 0, 1));
+        try std.testing.expectEqual(@as(usize, 1), ed.cursorCount());
+        try std.testing.expectEqual(@as(usize, 3), ed.primary().cursor);
+    }
+}
+
+test "Phase 3 OOM matrix: file_io, regex.compile, config.parse, search.appendUtf8" {
+    const alloc = std.testing.allocator;
+    const file_io = @import("file_io.zig");
+    const regex = @import("regex.zig");
+    const config = @import("config.zig");
+    const search = @import("search.zig");
+
+    // 1. file_io.utf16ToUtf8Alloc & file_io.convertToUtf8 OOM sweeps
+    {
+        const u16_in = [_]u16{ 'a', 0x4E2D, 0xD83D, 0xDE00, 0xD800 };
+        var fi: usize = 0;
+        while (true) : (fi += 1) {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fi });
+            if (file_io.utf16ToUtf8Alloc(failing.allocator(), &u16_in)) |res| {
+                defer failing.allocator().free(res);
+                try std.testing.expectEqualStrings("a中\u{1F600}\u{FFFD}", res);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+
+        const ConvCase = struct { enc: file_io.Encoding, raw: []const u8, want: []const u8 };
+        const cases = [_]ConvCase{
+            .{ .enc = .utf8_bom, .raw = "\xEF\xBB\xBFhello", .want = "hello" },
+            .{ .enc = .utf8_bom, .raw = "\xEF\xBB\xBF\xFFhi", .want = "\u{FFFD}hi" },
+            .{ .enc = .utf16le, .raw = "\xFF\xFEh\x00i\x00\x3D\xD8\x00\xDE", .want = "hi\u{1F600}" },
+            .{ .enc = .utf16be, .raw = "\xFE\xFF\x00h\x00i", .want = "hi" },
+            .{ .enc = .acp, .raw = "abc\x80", .want = "abc\u{FFFD}" },
+        };
+        for (cases) |c| {
+            var k: usize = 0;
+            while (k < 8) : (k += 1) {
+                var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = k });
+                if (file_io.convertToUtf8(failing.allocator(), c.raw, c.enc)) |opt| {
+                    if (opt) |res| {
+                        defer failing.allocator().free(res);
+                        try std.testing.expect(res.len > 0);
+                        if (c.enc != .acp) try std.testing.expectEqualStrings(c.want, res);
+                    }
+                    break;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                }
+            }
+        }
+    }
+
+    // 2. regex.compile OOM sweeps (compact programs without multi-step prog realloc)
+    for ([_][]const u8{ "[a-z]+", "(a|b)+" }) |pat| {
+        var fi: usize = 0;
+        while (fi < 32) : (fi += 1) {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fi });
+            if (regex.compile(failing.allocator(), pat, false)) |re_val| {
+                var re = re_val;
+                re.deinit();
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+    }
+
+    // 3. config.parse OOM sweep on settings, keymap, and build defaults/key_bindings
+    {
+        const cfg_src =
+            \\[25]
+            \\[[settings]]
+            \\show_line_numbers: false
+            \\tab_size: 2
+            \\[[keymap]]
+            \\[global]
+            \\Ctrl-S    save
+            \\Ctrl-F    search_in_buffer
+            \\[[build commands]]
+            \\build_command: zig build
+            \\run_command: zig build run
+            \\key_binding: F5
+            \\
+        ;
+        const CfgCleanup = struct {
+            fn deinit(cfg: *config.ParsedConfig, ca: std.mem.Allocator) void {
+                cfg.bindings.deinit(ca);
+                if (cfg.build_defaults.build_command.len > 0) ca.free(cfg.build_defaults.build_command);
+                if (cfg.build_defaults.run_command.len > 0) ca.free(cfg.build_defaults.run_command);
+                if (cfg.build_defaults.build_working_dir.len > 0) ca.free(cfg.build_defaults.build_working_dir);
+                if (cfg.build_defaults.run_working_dir.len > 0) ca.free(cfg.build_defaults.run_working_dir);
+                for (cfg.build_commands.items) |*cmd| {
+                    if (cmd.name.len > 0) ca.free(cmd.name);
+                    if (cmd.build_command.len > 0) ca.free(cmd.build_command);
+                    if (cmd.run_command.len > 0) ca.free(cmd.run_command);
+                    if (cmd.build_working_dir.len > 0) ca.free(cmd.build_working_dir);
+                    if (cmd.run_working_dir.len > 0) ca.free(cmd.run_working_dir);
+                }
+                cfg.build_commands.deinit(ca);
+                cfg.build_key_bindings.deinit(ca);
+                for (cfg.lsp_defs.items) |ld| {
+                    if (ld.name.len > 0) ca.free(ld.name);
+                    if (ld.command.len > 0) ca.free(ld.command);
+                    if (ld.extensions.len > 0) ca.free(ld.extensions);
+                    if (ld.language_id.len > 0) ca.free(ld.language_id);
+                }
+                cfg.lsp_defs.deinit(ca);
+            }
+        };
+        var total_allocs: usize = 0;
+        {
+            var probe = std.testing.FailingAllocator.init(alloc, .{ .fail_index = std.math.maxInt(usize) });
+            const pa = probe.allocator();
+            var cfg: config.ParsedConfig = .{};
+            defer CfgCleanup.deinit(&cfg, pa);
+            config.parse(cfg_src, &cfg, pa);
+            try std.testing.expectEqual(@as(?usize, 2), cfg.tab_size);
+            try std.testing.expectEqual(@as(usize, 2), cfg.bindings.items.len);
+            try std.testing.expectEqual(@as(usize, 1), cfg.build_key_bindings.items.len);
+            total_allocs = probe.alloc_index;
+        }
+        try std.testing.expect(total_allocs > 0);
+        for (0..total_allocs + 1) |fi| {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fi });
+            const fa = failing.allocator();
+            var cfg: config.ParsedConfig = .{};
+            defer CfgCleanup.deinit(&cfg, fa);
+            config.parse(cfg_src, &cfg, fa);
+            try std.testing.expectEqual(@as(?usize, 2), cfg.tab_size);
+            if (fi == total_allocs) {
+                try std.testing.expectEqual(@as(usize, 2), cfg.bindings.items.len);
+                try std.testing.expectEqual(@as(usize, 1), cfg.build_key_bindings.items.len);
+            }
+        }
+    }
+
+    // 4. search.appendUtf8 OOM sweep across both allocations
+    {
+        const wstr = [_]u16{ 's', 0x4E2D, 0xD83D, 0xDE00 };
+        var fi: usize = 0;
+        while (true) : (fi += 1) {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fi });
+            const fa = failing.allocator();
+            var list = std.ArrayList([]const u8).empty;
+            defer {
+                for (list.items) |it| fa.free(it);
+                list.deinit(fa);
+            }
+            if (search.appendUtf8(fa, &list, &wstr)) {
+                try std.testing.expectEqual(@as(usize, 1), list.items.len);
+                try std.testing.expectEqualStrings("s中\u{1F600}", list.items[0]);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(@as(usize, 0), list.items.len);
+            }
+        }
+    }
 }

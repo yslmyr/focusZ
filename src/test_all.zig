@@ -6,6 +6,7 @@ test {
     _ = @import("buffer.zig");
     _ = @import("field.zig");
     _ = @import("render/hash.zig");
+    _ = @import("render/strips.zig");
     _ = @import("token.zig");
     _ = @import("notify.zig");
     _ = @import("theme.zig");
@@ -46,4 +47,25 @@ test "language detection" {
     try std.testing.expectEqualStrings("zig", zig_l.name);
 
     try std.testing.expect(langs_data.detect("file.xyzunknown") == null);
+}
+
+test "langs_data regression: json detection, java keywords, empty line_comment" {
+    const json_l = langs_data.detect("a.json").?;
+    try std.testing.expectEqualStrings("json", json_l.name);
+    try std.testing.expectEqualStrings("", json_l.line_comment);
+
+    const js_l = langs_data.detect("app.js").?;
+    try std.testing.expectEqualStrings("js", js_l.name);
+    try std.testing.expectEqualStrings("//", js_l.line_comment);
+
+    const java_l = langs_data.detect("Main.java").?;
+    try std.testing.expectEqualStrings("java", java_l.name);
+    for (java_l.keywords) |kw| {
+        try std.testing.expect(std.mem.indexOfScalar(u8, kw, ' ') == null);
+    }
+
+    for ([_][]const u8{ "style.css", "patch.diff", "notes.patch", "README.md", "doc.markdown", "pom.xml", "icon.svg" }) |p| {
+        const l = langs_data.detect(p).?;
+        try std.testing.expectEqualStrings("", l.line_comment);
+    }
 }

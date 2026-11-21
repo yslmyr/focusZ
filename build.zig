@@ -108,12 +108,12 @@ pub fn build(b: *std.Build) void {
     // Exercise the real Win32/GDI+ paint paths against an offscreen bitmap.
     const render_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            // P5: the pixel/backend tests moved out of main.zig; this root
-            // imports main.zig back so its input-frame test still runs here.
             .root_source_file = b.path("src/test_render.zig"),
             .target = target,
             .optimize = test_optimize,
         }),
+        // Filter out transitive unit tests from imported src/ files; they run in `zig build test`.
+        .filters = &.{"test_render.test."},
     });
     render_tests.root_module.addImport("win32", test_bindings.mod);
     // comdlg32 is here for the same reason it is on the exe: the render tests now

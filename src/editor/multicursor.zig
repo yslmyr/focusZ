@@ -11,7 +11,6 @@ const Buffer = @import("../buffer.zig").Buffer;
 const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
 /// Multi-cursor helper routines operating on Editor's unified dynamic cursor slice.
-
 pub fn sortDescByCursor(list: []CursorPos) void {
     std.mem.sort(CursorPos, list, {}, struct {
         fn lt(_: void, a: CursorPos, b: CursorPos) bool {

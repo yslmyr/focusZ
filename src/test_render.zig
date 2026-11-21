@@ -1,6 +1,5 @@
 // Pixel/backend render tests, moved out of main.zig in P5. This file is the
-// root of "zig build test-render"; it pulls main.zig in so the input-frame
-// test that stays there still runs in this set.
+// root of "zig build test-render".
 //
 // These tests drive the real paint path against offscreen DCs and read the
 // pixels back, so this is the one place outside src/render*/src/platform that
@@ -65,15 +64,6 @@ const visibleRows = viewport.visibleRows;
 const ensureCursorVisible = viewport.ensureCursorVisible;
 const clampScroll = viewport.clampScroll;
 const qpcNow = viewport.qpcNow;
-
-test {
-    // Include main.zig (and its remaining input-frame test) in this root.
-    // test_main.zig is NOT aggregated here: its tests live in test_all.zig
-    // (their only host), and a second host re-running the file-based tests
-    // (test_dq_*.txt) races the `zig build test test-render` parallel steps
-    // (adversarial review of deferred.zig, P2).
-    _ = @import("main.zig");
-}
 
 test "scroll frames match a clean repaint at fractional positions in both directions" {
     const alloc = std.testing.allocator;
@@ -702,12 +692,12 @@ test "confirm dialog hover lifts the hovered button" {
     // hovered button's pixels to change - and ONLY those to change.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    const cache_alloc = std.heap.page_allocator;
-    app_local.allocator = cache_alloc;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
+        app_local.deferred.deinit(alloc);
         app_local.layout.panes.deinit(alloc);
     }
     var buffer = try Buffer.init(alloc, "hello\n");
@@ -812,12 +802,12 @@ test "confirm dialog colors follow the loaded theme" {
     // chain: parse -> Theme slots -> brushes -> paint.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    const cache_alloc = std.heap.page_allocator;
-    app_local.allocator = cache_alloc;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
+        app_local.deferred.deinit(alloc);
         app_local.layout.panes.deinit(alloc);
     }
     var buffer = try Buffer.init(alloc, "hello\n");
@@ -919,12 +909,12 @@ test "confirm dialog button text is vertically centered" {
     // text's ink band must sit symmetric inside the button.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    const cache_alloc = std.heap.page_allocator;
-    app_local.allocator = cache_alloc;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
+        app_local.deferred.deinit(alloc);
         app_local.layout.panes.deinit(alloc);
     }
     var buffer = try Buffer.init(alloc, "hello\n");
@@ -1014,12 +1004,12 @@ test "confirm dialog button fill blends with the box like focus" {
     // locks the blended fill: cancel-fill pixel == tone*0.6 + box*0.4.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    const cache_alloc = std.heap.page_allocator;
-    app_local.allocator = cache_alloc;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
+        app_local.deferred.deinit(alloc);
         app_local.layout.panes.deinit(alloc);
     }
     var buffer = try Buffer.init(alloc, "hello\n");
@@ -1119,12 +1109,12 @@ test "horizontal scroll never draws text over the line numbers" {
     // separate scissors).
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    const cache_alloc = std.heap.page_allocator;
-    app_local.allocator = cache_alloc;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
+        app_local.deferred.deinit(alloc);
         app_local.layout.panes.deinit(alloc);
     }
     const long_line = repeatBytes("A", 300);
@@ -1270,7 +1260,6 @@ test "wrap fills the editor width with CJK text" {
     const nsegs = viewport.wrapSegments(a, content, text_w, &starts);
     try std.testing.expect(nsegs >= 2); // 60 CJK glyphs overflow one row
     const w0 = a.renderer.measureText(content[0..starts[1]]);
-    std.debug.print("CJK wrap: seg width {d:.0} of {d:.0} ({d:.0}%)\n", .{ w0, text_w, w0 / text_w * 100.0 });
     try std.testing.expect(w0 >= text_w * 0.85); // fills the editor width
     try std.testing.expect(w0 <= text_w + 1.0); // and does not overflow it
 }
@@ -1293,7 +1282,6 @@ test "wrap row table: totals, row->line, click mapping" {
     try std.testing.expect(nsegs0 >= 3);
 
     const total = viewport.ensureWrapTable(a);
-    std.debug.print("WRAPTBL nsegs0={d} total={d} first=({d},{d},{d},{d})\n", .{ nsegs0, total, a.layout.wrap_first_row[0], a.layout.wrap_first_row[1], a.layout.wrap_first_row[2], a.layout.wrap_first_row[3] });
     try std.testing.expectEqual(@as(usize, nsegs0 + a.workspace.buffer.lineCount() - 1), total);
     try std.testing.expectEqual(@as(usize, 0), a.layout.wrap_first_row[0]);
     try std.testing.expectEqual(@as(usize, nsegs0), a.layout.wrap_first_row[1]);
@@ -1510,11 +1498,9 @@ test "strip cache entries are pixel buffers (Linux-port refactor)" {
         app_local.window.client_h = 320;
         editor.setSinglePos(0);
 
-        var r: render.Renderer = .{};
-        try r.startup();
-        if (backend == 0) r.tryUpgradeToD2d();
-        defer r.shutdown();
-        app_local.renderer = r;
+        try app_local.renderer.startup();
+        if (backend == 0) app_local.renderer.tryUpgradeToD2d();
+        defer app_local.renderer.shutdown();
         try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
         defer destroyBackBuffer(a);
         try app_local.renderer.beginBackFrame();
@@ -1579,11 +1565,9 @@ test "overlay input bar casts a shadow and border above the editor" {
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
 
-    var r: render.Renderer = .{};
-    try r.startup();
-    r.tryUpgradeToD2d();
-    defer r.shutdown();
-    app_local.renderer = r;
+    try app_local.renderer.startup();
+    app_local.renderer.tryUpgradeToD2d();
+    defer app_local.renderer.shutdown();
     const dc = platform.getDC(null);
     defer platform.releaseDC(null, dc);
     try std.testing.expect(ensureBackBuffer(a, dc, app_local.window.client_w, app_local.window.client_h));
@@ -1900,7 +1884,7 @@ test "click column mapping accounts for the pane origin" {
     // landed at end-of-line in every non-first pane.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    app_local.allocator = std.heap.page_allocator;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
@@ -1962,12 +1946,11 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     // back right: the right pane showed the LEFT pane's view until scrolled.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    app_local.allocator = std.heap.page_allocator; // render caches
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
-        app_local.layout.panes = .empty;
         app_local.layout.active_pane = 0;
         app_local.layout.two_vertical = false;
     }
@@ -1977,11 +1960,15 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     defer editor.deinit();
     app_local.workspace.buffer = &buffer;
     app_local.workspace.editor = &editor;
-    // manager arrays grow via a.allocator (splitPane), so seed/free them with
-    // the same allocator (page); the buffer/editor live on this stack frame.
-    const m_alloc = app_local.allocator;
-    try app_local.workspace.slots.append(m_alloc, .{ .buffer = &buffer, .editor = &editor });
-    defer app_local.workspace.slots.deinit(m_alloc);
+    try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
+    defer {
+        for (app_local.workspace.slots.items[1..]) |slot| {
+            slot.editor.deinit();
+            alloc.destroy(slot.editor);
+            if (slot.path) |p| alloc.free(p);
+        }
+        app_local.workspace.slots.deinit(alloc);
+    }
     app_local.window.client_w = 480;
     app_local.window.client_h = 320;
     const dc = platform.getDC(null);
@@ -1998,10 +1985,8 @@ test "clicking back to a pane after split shows its own scroll, not the other's"
     const mem_dc = platform.createCompatibleDC(dc);
     defer platform.deleteDC(mem_dc);
 
-    var panes_storage: [4]Pane = undefined;
-    panes_storage[0] = .{ .editor_idx = 0 };
-    app_local.layout.panes.items = panes_storage[0..1];
-    defer app_local.layout.panes = .empty;
+    try app_local.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    defer app_local.layout.panes.deinit(alloc);
 
     const Snap = struct {
         fn read(ma: std.mem.Allocator, app: *App) ![]u32 {
@@ -2083,11 +2068,7 @@ test "wheel-scrolling the active pane in a two-pane layout repaints it" {
     // and compares BOTH panes against a clean full render.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    // paint() drives the real dispatcher, whose caches allocate with the
-    // App allocator and live for the process lifetime — an arena-style
-    // allocator keeps the leak checker out of the render cache's business.
-    const cache_alloc = std.heap.page_allocator;
-    app_local.allocator = cache_alloc;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
@@ -2355,7 +2336,7 @@ const CaretFx = struct {
 
     fn setup(self: *CaretFx, text: []const u8) !void {
         const a = &self.app;
-        a.allocator = std.heap.page_allocator; // render caches are page-owned in tests
+        a.allocator = std.testing.allocator;
         self.buffer = try Buffer.init(std.testing.allocator, text);
         self.editor = Editor.init(std.testing.allocator, &self.buffer);
         a.workspace.buffer = &self.buffer;
@@ -2380,6 +2361,12 @@ const CaretFx = struct {
         if (self.dc != null) platform.releaseDC(null, self.dc);
         self.editor.deinit();
         self.buffer.deinit();
+        a.deferred.deinit(std.testing.allocator);
+        a.clipboard_meta.deinit(std.testing.allocator);
+        if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        }
         a.workspace.buffer = undefined;
         a.workspace.editor = undefined;
         a.layout.panes = .empty;
@@ -2470,9 +2457,6 @@ test "caret client position matches the painted cursor block" {
     defer std.testing.allocator.free(px);
     const bw: usize = @intCast(a.renderer.backSize().w);
     const box = colorBox(px, bw, a.theme.cursor);
-    std.debug.print("caret anchor=({d},{d}) float x={d:.2} painted block=({d},{d})-({d},{d}) px={d} dpi={d:.2} lh={d:.2} backend={s}\n", .{
-        got.x, got.y, want_x, box.min_x, box.min_y, box.max_x, box.max_y, box.count, a.renderer.dpi_scale, lineHeight(a), @tagName(a.renderer.backend),
-    });
     try std.testing.expect(box.count > 0);
     // The anchor IS the block's first pixel. Both D2D and the anchor floor the
     // float position, so that backend matches exactly; the GDI+ fallback paints
@@ -2724,7 +2708,6 @@ test "IME positioning no-ops without a window and survives a real HWND" {
     platform.setImeCompositionPos(win, 12, 34);
     platform.setImeCompositionPos(win, 400, 300);
     platform.setImeCompositionPos(win, -5, -5); // off-client point: harmless
-    std.debug.print("IME probe on a real HWND: context={} (repeat={})\n", .{ supported, platform.imeCompositionPosSupported(win) });
     // The calls above must not have leaked or broken the context.
     try std.testing.expectEqual(supported, platform.imeCompositionPosSupported(win));
 
@@ -2744,7 +2727,7 @@ test "IME positioning no-ops without a window and survives a real HWND" {
         try std.testing.expectEqualSlices(u16, face_buf[0..face], lf.lfFaceName[0..face]);
         var face_utf8: [96]u8 = undefined;
         const face_bytes = wchar.utf16LeToUtf8Bounded(&face_utf8, lf.lfFaceName[0..n]) catch 0;
-        std.debug.print("IME composition font round-trip: lfHeight={d} face={s}\n", .{ lf.lfHeight, face_utf8[0..face_bytes] });
+        try std.testing.expectEqualStrings("Consolas", face_utf8[0..face_bytes]);
     }
 }
 test "IME anchor follows the overlay input row while an overlay is open" {
@@ -2842,7 +2825,6 @@ test "status bar text is vertically centered" {
     const ink_bot_f: f32 = @floatFromInt(max_y + 1);
     const bar_top_f: f32 = @as(f32, @floatFromInt(bh)) - sb_h;
     const center_off = (ink_top_f + ink_bot_f) * 0.5 - (bar_top_f + @as(f32, @floatFromInt(bh))) * 0.5;
-    std.debug.print("statusbar ink y=[{d},{d}] bar_top={d:.1} center_off={d:.2}px\n", .{ min_y, max_y, bar_top_f, center_off });
     try std.testing.expect(@abs(center_off) < 3.0);
     try std.testing.expect(min_y >= scan_from); // no ink above the text rows
     try std.testing.expect(max_y < bh); // no ink below the client
@@ -2976,9 +2958,6 @@ test "a full repaint after a focus loss keeps the last line's pixels on screen" 
     const gx1: usize = @as(usize, @intFromFloat(gutterWidth(a))) - 8;
     const ink_before = brightInk(before, bw, x0, y0, x1, y1);
     const gut_before = brightInk(before, bw, gx0, y0, gx1, y1);
-    std.debug.print("last-line row {d} px y={d:.1}..{d:.1} (pane h={d:.1}) band x={d}..{d} text_ink={d} gutter_ink={d}\n", .{
-        last_line, row_y, row_y + lineHeight(a), r.h, x0, x1, ink_before, gut_before,
-    });
     // 1) PIXEL: the last line is on screen (pre-fix: scroll_line was 1084, the
     //    paint covered rows 1084..1109, so this row carried no line number and
     //    no text at all).
@@ -3014,7 +2993,7 @@ test "hit test columns never land inside a UTF-8 sequence" {
     // and a save wrote invalid UTF-8. Every column must be a real boundary.
     const alloc = std.testing.allocator;
     var app_local: App = .{};
-    app_local.allocator = std.heap.page_allocator;
+    app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
         app_local.workspace.buffer = undefined;
@@ -3071,9 +3050,9 @@ test "appendSlot failure is a clean no-op (nothing added, nothing popped)" {
     // popped an EMPTY list here (ReleaseSafe panic).
     {
         var app_local: App = .{};
-        app_local.allocator = std.heap.page_allocator; // slots array untouched; append must fail before any store
+        defer app_local.workspace.slots.deinit(alloc);
         const a: *App = &app_local;
-        var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = 0 });
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
         app_local.allocator = failing.allocator();
         const b = try alloc.create(Buffer);
         b.* = try Buffer.init(alloc, "x");

@@ -7,15 +7,16 @@
     they are data/layout, not behavior, and focus's own platform files use them directly.
   Hard check B (graphics API): a "gdip.<fn>(" call may only appear in src/c.zig,
     src/platform/**.zig, src/render*.zig and the whitelist. The GDI+/D2D/DWrite bindings
-    ARE the renderer backend's implementation detail (plan §4.4 keeps them there).
-  Hard check C: files under src/{platform,input,widgets,render} must not import upward.
+    ARE the renderer backend's implementation detail (plan s4.4 keeps them there).
+  Hard check C: files under src/{platform,input,widgets,render,palette,editor} and
+    top-level src/{render,buffer}.zig must not import upward.
 
   Whitelist: EMPTY from the end of P4 on - palette.zig and notify.zig now call the
              platform layer like everything else, so nothing may hide behind it.
   Test scaffold (P5): src/test_render.zig builds its own offscreen DCs and reads the
              pixels back, so it is a boundary file next to src/render* - the pixel
              suite is what proves the backends, and it needs the raw objects.
-  Metrics:   per-file line counts, main.zig lines, whitelist hit counts (curve only).
+  Metrics:   per-file physical and non-empty line counts, key module totals, whitelist hits.
 
   Usage:
     .\tools\check_layers.ps1              # strict: exit 1 when a hard check fails
@@ -34,14 +35,15 @@ $srcRoot = Split-Path $SrcDir -Parent
 $wl = @()
 if ($Whitelist -ne '') { $wl = $Whitelist.Split(',') | ForEach-Object { $_.Trim() } }
 
+# Strip // comments only outside char literals, double-quoted strings, and Zig \\ multiline strings.
+$rxComment = [regex]'(''(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^''\\\r\n])*''|"(?:\\.|[^"\\\r\n])*"|\\\\[^\r\n]*)|(//[^\r\n]*)'
 function Get-CodeText([string]$path) {
-  # strip line comments before matching: "w.Foo(" inside a comment is not a dependency
-  $raw = Get-Content -Raw -LiteralPath $path
-  $out = New-Object System.Text.StringBuilder
-  foreach ($line in ($raw -split "`n")) {
-    [void]$out.AppendLine(($line -replace '//.*$', ''))
-  }
-  return $out.ToString()
+  $raw = [System.IO.File]::ReadAllText($path)
+  return $rxComment.Replace($raw, {
+    param($m)
+    if ($m.Groups[2].Success) { return '' }
+    return $m.Value
+  })
 }
 
 $rxCall = [regex]'\b(w|gdip)\.([A-Za-z_][A-Za-z0-9_]*)\s*\('
@@ -92,20 +94,36 @@ Write-Output ('  violations: ' + $violB.Count + ' file(s), ' + $bTotal + ' call(
 foreach ($k in ($violB.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value) }
 
 $upRules = @{}
-$upRules['platform'] = @('app.zig','paint.zig','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','notify.zig','keymap.zig','editor_manager.zig')
-$upRules['input']    = @('app.zig','paint.zig','draw.zig','widgets/','overlay.zig','palette.zig','notify.zig')
-$upRules['render']   = @('app.zig','paint.zig','draw.zig','widgets/','overlay.zig','palette.zig','notify.zig')
-$upRules['widgets']  = @()
+$upRules['platform']   = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','keymap.zig','editor_manager.zig')
+$upRules['input']      = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
+$upRules['render']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
+$upRules['widgets']    = @()
+$upRules['palette']    = @('paint.zig','widgets/','overlay.zig','editor_manager.zig','actions.zig','main.zig','deferred.zig','build_run.zig','history.zig','theme_manager.zig','config.zig')
+$upRules['editor']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','keymap.zig','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
+$upRules['render.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig','actions.zig','editor_manager.zig','main.zig','input/','editor.zig','editor/','buffer.zig')
+$upRules['buffer.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','editor.zig','editor/','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
+
 $upViolations = @()
-foreach ($dir in $upRules.Keys) {
-  $d = Join-Path $SrcDir $dir
-  if (-not (Test-Path $d)) { continue }
-  foreach ($f in (Get-ChildItem -Path $d -Recurse -File -Filter '*.zig')) {
-    $t = Get-Content -Raw -LiteralPath $f.FullName
+foreach ($ruleTarget in ($upRules.Keys | Sort-Object)) {
+  $d = Join-Path $SrcDir $ruleTarget
+  if (-not (Test-Path -LiteralPath $d)) { continue }
+  $ruleFiles = if (Test-Path -LiteralPath $d -PathType Leaf) {
+    @(Get-Item -LiteralPath $d)
+  } else {
+    Get-ChildItem -Path $d -Recurse -File -Filter '*.zig' | Sort-Object FullName
+  }
+  foreach ($f in $ruleFiles) {
+    $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
+    $t = Get-CodeText $f.FullName
     foreach ($m in [regex]::Matches($t, '@import\("([^"]+)"\)')) {
       $imp = $m.Groups[1].Value
-      foreach ($bad in $upRules[$dir]) {
-        if ($imp -like "*$bad*") { $upViolations += ("$($f.Name) -> $imp (rule: $dir)") }
+      foreach ($bad in $upRules[$ruleTarget]) {
+        $isBad = if ($bad.EndsWith('/')) {
+          ($imp -like "$bad*") -or ($imp -like "*/$bad*")
+        } else {
+          ($imp -eq $bad) -or ($imp -like "*/$bad")
+        }
+        if ($isBad) { $upViolations += ("$rel -> $imp (rule: $ruleTarget)") }
       }
     }
   }
@@ -113,18 +131,42 @@ foreach ($dir in $upRules.Keys) {
 Write-Output '[hard-C] upward imports'
 if ($upViolations.Count -eq 0) { Write-Output '  none' } else { $upViolations | ForEach-Object { Write-Output ('  ' + $_) } }
 
-Write-Output '[metrics] line counts (no thresholds)'
-$lines = @{}
+Write-Output '[metrics] line counts (physical/non-empty; no thresholds)'
+$physLines = @{}
+$nonEmptyLines = @{}
 foreach ($f in $files) {
-  $n = (Get-Content -LiteralPath $f.FullName | Measure-Object -Line).Lines
+  $rawLines = [System.IO.File]::ReadAllLines($f.FullName)
+  $phys = $rawLines.Count
+  $nonEmpty = 0
+  foreach ($ln in $rawLines) {
+    if ($ln.Trim().Length -gt 0) { $nonEmpty++ }
+  }
   $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
-  $lines[$rel] = $n
+  $physLines[$rel] = $phys
+  $nonEmptyLines[$rel] = $nonEmpty
 }
-$top = $lines.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 8
-Write-Output ('  top: ' + (($top | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '))
-$mainLines = (Get-Content (Join-Path $SrcDir 'main.zig') | Measure-Object -Line).Lines
-$total = ($lines.Values | Measure-Object -Sum).Sum
-Write-Output ("  main.zig=$mainLines  files=$($files.Count)  total=$total")
+$top = $physLines.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 8
+Write-Output ('  top: ' + (($top | ForEach-Object { "$($_.Key)=$($_.Value)/$($nonEmptyLines[$_.Key])" }) -join ', '))
+$mainPhys = if ($physLines.ContainsKey('src/main.zig')) { $physLines['src/main.zig'] } else { 0 }
+$mainNe = if ($nonEmptyLines.ContainsKey('src/main.zig')) { $nonEmptyLines['src/main.zig'] } else { 0 }
+$renderPhys = if ($physLines.ContainsKey('src/render.zig')) { $physLines['src/render.zig'] } else { 0 }
+$renderNe = if ($nonEmptyLines.ContainsKey('src/render.zig')) { $nonEmptyLines['src/render.zig'] } else { 0 }
+$bufPhys = if ($physLines.ContainsKey('src/buffer.zig')) { $physLines['src/buffer.zig'] } else { 0 }
+$bufNe = if ($nonEmptyLines.ContainsKey('src/buffer.zig')) { $nonEmptyLines['src/buffer.zig'] } else { 0 }
+$palPhys = ($physLines.GetEnumerator() | Where-Object { $_.Key -like 'src/palette/*' } | Measure-Object -Property Value -Sum).Sum
+if ($null -eq $palPhys) { $palPhys = 0 }
+$palNe = ($nonEmptyLines.GetEnumerator() | Where-Object { $_.Key -like 'src/palette/*' } | Measure-Object -Property Value -Sum).Sum
+if ($null -eq $palNe) { $palNe = 0 }
+$edPhys = ($physLines.GetEnumerator() | Where-Object { $_.Key -like 'src/editor/*' } | Measure-Object -Property Value -Sum).Sum
+if ($null -eq $edPhys) { $edPhys = 0 }
+$edNe = ($nonEmptyLines.GetEnumerator() | Where-Object { $_.Key -like 'src/editor/*' } | Measure-Object -Property Value -Sum).Sum
+if ($null -eq $edNe) { $edNe = 0 }
+$totalPhys = ($physLines.Values | Measure-Object -Sum).Sum
+if ($null -eq $totalPhys) { $totalPhys = 0 }
+$totalNe = ($nonEmptyLines.Values | Measure-Object -Sum).Sum
+if ($null -eq $totalNe) { $totalNe = 0 }
+Write-Output ("  key: main.zig=$mainPhys/$mainNe  render.zig=$renderPhys/$renderNe  buffer.zig=$bufPhys/$bufNe  palette/=$palPhys/$palNe  editor/=$edPhys/$edNe")
+Write-Output ("  totals: files=$($files.Count)  physical=$totalPhys  non_empty=$totalNe")
 
 $hardFail = ($violA.Count -gt 0) -or ($violB.Count -gt 0) -or ($upViolations.Count -gt 0)
 if ($hardFail -and -not $Baseline) { Write-Output 'RESULT: FAIL (see above)'; exit 1 }
