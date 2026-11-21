@@ -39,7 +39,9 @@ pub fn nextCodepointLossy(bytes: []const u8, i: *usize) ?u21 {
         if (std.unicode.utf8Decode(bytes[i.* .. i.* + seq_len])) |cp| {
             i.* += seq_len;
             return cp;
-        } else |_| {}
+        } else |_| {
+            // Best-effort: malformed UTF-8 sequence falls through to emit U+FFFD and advance 1 byte.
+        }
     }
     i.* += 1;
     return 0xFFFD;

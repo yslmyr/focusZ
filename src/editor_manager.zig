@@ -9,8 +9,8 @@ const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
 const i18n = @import("i18n.zig");
 const build = @import("build_system.zig");
-const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
+const SmallBuf = @import("small_buf.zig").SmallBuf;
 const app_mod = @import("app.zig");
 
 const App = app_mod.App;
@@ -399,7 +399,10 @@ pub fn startAsyncLoad(a: *App, path: []const u8) bool {
 }
 
 pub fn finishAsyncLoad(a: *App, hwnd: w.HWND) void {
-    finishAsyncLoadInner(a, hwnd) catch {};
+    finishAsyncLoadInner(a, hwnd) catch |err| {
+        platform.trace("finishAsyncLoad failed: {}", .{err});
+        a.notify.push(i18n.t(.n_open_failed));
+    };
 }
 
 /// The fallible body of finishAsyncLoad. The errdefers below are the single
@@ -620,8 +623,7 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
 
 pub fn activateBuffer(a: *App, idx: usize) void {
     a.workspace.active = idx;
-    highlight.active_lang = if (a.workspace.slots.items[idx].path) |fp| langs_data.detect(fp) else null; // DEPRECATED global (tests)
-    a.workspace.slots.items[idx].buffer.lang = highlight.active_lang; // per-document state
+    a.workspace.slots.items[idx].buffer.lang = if (a.workspace.slots.items[idx].path) |fp| langs_data.detect(fp) else null;
     a.workspace.buffer = a.workspace.slots.items[idx].buffer;
     a.workspace.editor = a.workspace.slots.items[idx].editor;
     // The wrap row table is content-keyed on the ACTIVE buffer's edit serial:
@@ -804,14 +806,13 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     const alloc = a.allocator;
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
-    var scratch: [8192]u8 = undefined;
+    var scratch: SmallBuf(u8, 8192) = .{};
+    defer scratch.deinit();
     const tab = @max(1, a.painter.tab_size);
     const total_lines = a.workspace.buffer.lineCount();
     var line: usize = 0;
     while (line < total_lines) : (line += 1) {
-        var c_heap: ?[]u8 = null;
-        defer if (c_heap) |h| a.workspace.buffer.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(line, &scratch, &c_heap);
+        const content = a.workspace.buffer.lineContentInto(line, &scratch);
         var spaces: usize = 0;
         var i: usize = 0;
         while (i < content.len and (content[i] == ' ' or content[i] == '\t')) : (i += 1) {
@@ -861,7 +862,10 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
                 p.desired_col,
             );
         }
-    } else |_| {}
+    } else |err| {
+        platform.trace("convertIndentation replaceAll failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+    }
 }
 
 // ---- copy/cut/paste (VS Code multi-cursor + whole-line semantics) ----
@@ -1040,7 +1044,10 @@ pub fn doCut(a: *App, hwnd: w.HWND) void {
                 ps[i] = .{ .del_start = lstart, .del_end = lend, .new_cursor = lstart, .new_anchor = lstart };
             }
         }
-        ed.applyEditAcrossCursors(buf, ps) catch {};
+        ed.applyEditAcrossCursors(buf, ps) catch |err| {
+            platform.trace("doCut applyEditAcrossCursors failed: {}", .{err});
+            a.notify.push(i18n.t(.n_op_failed));
+        };
     }
     storeCopyMeta(a, &payload);
     afterEdit(a, hwnd);
@@ -1097,8 +1104,21 @@ pub fn doCutLineSide(a: *App, hwnd: w.HWND, to_end: bool) void {
             .last_copy_segments = payload.segments,
             .last_copy_whole_line = false,
         };
-    } else |_| {}
-    if (to_end) ed.deleteToLineEnd(buf) catch {} else ed.deleteToLineStart(buf) catch {};
+    } else |err| {
+        platform.trace("doCutLineSide payload failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+    }
+    if (to_end) {
+        ed.deleteToLineEnd(buf) catch |err| {
+            platform.trace("doCutLineSide deleteToLineEnd failed: {}", .{err});
+            a.notify.push(i18n.t(.n_op_failed));
+        };
+    } else {
+        ed.deleteToLineStart(buf) catch |err| {
+            platform.trace("doCutLineSide deleteToLineStart failed: {}", .{err});
+            a.notify.push(i18n.t(.n_op_failed));
+        };
+    }
     afterEdit(a, hwnd);
 }
 
@@ -1223,7 +1243,10 @@ pub fn doPaste(a: *App, hwnd: w.HWND) void {
     const text0 = clipboardPaste(a, a.allocator) orelse return;
     defer a.allocator.free(text0);
     if (text0.len > 0) {
-        applyPasteText(a.workspace.editor, a.workspace.buffer, text0, &a.clipboard_meta) catch {};
+        applyPasteText(a.workspace.editor, a.workspace.buffer, text0, &a.clipboard_meta) catch |err| {
+            platform.trace("doPaste applyPasteText failed: {}", .{err});
+            a.notify.push(i18n.t(.n_op_failed));
+        };
         afterEdit(a, hwnd);
     }
 }
@@ -1288,7 +1311,9 @@ pub fn saveSession(a: *App) void {
     if (placed) |p| {
         var pbuf: [96]u8 = undefined;
         const pline = std.fmt.bufPrint(&pbuf, "win:{d},{d},{d},{d},{d}\n", .{ p.x, p.y, p.w, p.h, @intFromBool(p.maximized) }) catch "";
-        if (pline.len > 0) list.appendSlice(alloc, pline) catch {};
+        if (pline.len > 0) list.appendSlice(alloc, pline) catch |err| {
+            platform.trace("saveSession win append failed: {}", .{err});
+        };
     }
     if (a.workspace.slots.items.len > 0) {
         // Dynamic buffer : the old fixed 64KB stack buffer truncated the
@@ -1302,11 +1327,15 @@ pub fn saveSession(a: *App) void {
         if (a.layout.project_root) |pr| {
             var pbuf: [1200]u8 = undefined;
             const pline = std.fmt.bufPrint(&pbuf, "project:{s}\n", .{pr}) catch "";
-            if (pline.len > 0) list.appendSlice(alloc, pline) catch {};
+            if (pline.len > 0) list.appendSlice(alloc, pline) catch |err| {
+                platform.trace("saveSession project append failed: {}", .{err});
+            };
         }
         var abuf: [32]u8 = undefined;
         const active_line = std.fmt.bufPrint(&abuf, "active:{d}\n", .{a.workspace.active}) catch "";
-        list.appendSlice(alloc, active_line) catch {};
+        list.appendSlice(alloc, active_line) catch |err| {
+            platform.trace("saveSession active append failed: {}", .{err});
+        };
     }
     if (list.items.len == 0) return; // nothing persistent
     const n = list.items.len;
@@ -1717,7 +1746,7 @@ test "doCutLineSide cleans up on OOM and convertIndentation frees with buffer al
         try t.expectEqualStrings("alpha\ngamma", buf.copyRange(0, buf.len, &out));
     }
 
-    // 2. convertIndentation frees lineContentBig heap buffer using buf.allocator (not a.allocator).
+    // 2. convertIndentation frees lineContentInto/SmallBuf heap buffer using buf.allocator (not a.allocator).
     var buf_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(buf_gpa.deinit() == 0);
     const buf_alloc = buf_gpa.allocator();

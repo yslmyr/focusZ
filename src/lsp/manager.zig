@@ -20,7 +20,9 @@ const viewport = @import("../viewport.zig");
 const editor_manager = @import("../editor_manager.zig");
 const protocol = @import("protocol.zig");
 const w = @import("../c.zig").w;
+const i18n = @import("../i18n.zig");
 const Buffer = @import("../buffer.zig").Buffer;
+const SmallBuf = @import("../small_buf.zig").SmallBuf;
 
 const App = app_mod.App;
 
@@ -91,7 +93,9 @@ fn detectPyright(cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 {
                         if (platform.fileAttributes(&cli_w) != w.INVALID_FILE_ATTRIBUTES) {
                             if (std.fmt.bufPrint(cmd_out, "\"{s}\" \"{s}\" --stdio", .{ node_path, cli_len })) |cmd| {
                                 return cmd;
-                            } else |_| {}
+                            } else |_| {
+                                // Best-effort: candidate command exceeds caller buffer; keep probing other versions.
+                            }
                         }
                     }
                 }
@@ -179,10 +183,6 @@ fn bufferText(a: *App, buf: *Buffer) ?[]u8 {
     return text;
 }
 
-/// Root-key buffer (UI thread only — rootFor's result must outlive the
-/// call because Server.matches compares against it lazily).
-var root_key_buf: [2048]u8 = undefined;
-
 /// Root for a file under `def`: the explicit project root when set, else
 /// the file's directory (per-language root markers are v2 — the explicit
 /// root + file-dir cover the E2E'd cases). The key is ABSOLUTE (review
@@ -191,10 +191,10 @@ var root_key_buf: [2048]u8 = undefined;
 /// session restore re-runs loadConfig — two live servers for one file,
 /// diagnostics racing between them (seen live: two node children of one
 /// editor process).
-fn rootFor(a: *App, path: []const u8) ?[]const u8 {
+fn rootFor(a: *App, path: []const u8, buf: []u8) ?[]const u8 {
     if (a.layout.project_root) |pr| return pr;
     const dir = std.fs.path.dirname(path) orelse return null;
-    return client_mod.absPathInto(dir, &root_key_buf) orelse dir;
+    return client_mod.absPathInto(dir, buf) orelse dir;
 }
 
 /// Find a running server for (def, root), else lazily start one. Null =
@@ -271,7 +271,8 @@ fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
 
 fn serverForPath(a: *App, path: []const u8) ?*Server {
     const def = definitionFor(a, path) orelse return null;
-    const root = rootFor(a, path) orelse return null;
+    var root_buf: [2048]u8 = undefined;
+    const root = rootFor(a, path, &root_buf) orelse return null;
     return serverFor(a, def, root);
 }
 
@@ -317,7 +318,9 @@ pub fn tick(a: *App) void {
         if (s.client.knowsDocument(p)) continue;
         if (bufferText(a, slot.buffer)) |text| {
             defer a.allocator.free(text);
-            s.client.documentOpened(p, def.language_id, text) catch {};
+            s.client.documentOpened(p, def.language_id, text) catch |err| {
+                platform.trace("lsp tick documentOpened failed: {}", .{err});
+            };
         }
     }
     // Empty-completion retry (warmup): `compl_retries` counts REMAINING
@@ -493,11 +496,14 @@ fn storeDiags(a: *App, doc: *const client_mod.DocDiags) void {
 /// if this is the first file of that language).
 pub fn onOpen(a: *App, path: []const u8, buf: *Buffer) void {
     const def = definitionFor(a, path) orelse return;
-    const root = rootFor(a, path) orelse return;
+    var root_buf: [2048]u8 = undefined;
+    const root = rootFor(a, path, &root_buf) orelse return;
     const s = serverFor(a, def, root) orelse return;
     if (bufferText(a, buf)) |text| {
         defer a.allocator.free(text);
-        s.client.documentOpened(path, def.language_id, text) catch {};
+        s.client.documentOpened(path, def.language_id, text) catch |err| {
+            platform.trace("lsp onOpen documentOpened failed: {}", .{err});
+        };
     }
 }
 
@@ -532,7 +538,9 @@ fn flushDidChange(a: *App) void {
     }
     const path = a.lsp_pending_path[0..a.lsp_pending_path_len];
     const s = serverForPath(a, path) orelse return;
-    s.client.documentChanged(path, a.lsp_pending_buf.items) catch {};
+    s.client.documentChanged(path, a.lsp_pending_buf.items) catch |err| {
+        platform.trace("lsp flushDidChange documentChanged failed: {}", .{err});
+    };
 }
 
 /// editor_manager hook: buffer closed.
@@ -545,7 +553,8 @@ pub fn onClose(a: *App, path: []const u8) void {
         a.lsp_pending_buf.clearRetainingCapacity();
     }
     const def = definitionFor(a, path).?;
-    const root = rootFor(a, path);
+    var root_buf: [2048]u8 = undefined;
+    const root = rootFor(a, path, &root_buf);
     for (a.lsp_servers.items) |*s| {
         // Only close-document on a server that handles this language and
         // (when we know the root) the same project.
@@ -553,7 +562,9 @@ pub fn onClose(a: *App, path: []const u8) void {
         if (root) |r| {
             if (!s.matches(def, r)) continue;
         }
-        s.client.documentClosed(path) catch {};
+        s.client.documentClosed(path) catch {
+            // Best-effort: didClose notification may drop if server exited.
+        };
     }
     // Drop its diagnostics (swap-remove) — compare in absolute form
     // (P0-4): the stored paths came from URIs and are always absolute.
@@ -611,12 +622,11 @@ fn fireCompletion(a: *App) void {
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
     const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| buf.allocator.free(h);
-    const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
+    const content = buf.lineContentInto(lc.line, &lb);
     const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
-    a.compl_request_serial = client_mod.nextComplSerial();
+    a.compl_request_serial = a.nextLspComplSerial();
     // Ownership (review P1): remember which FILE this request belongs to —
     // late answers must never pop a popup or insert labels into a
     // different document after the user switched tabs.
@@ -627,7 +637,9 @@ fn fireCompletion(a: *App) void {
         @memcpy(a.compl_path[0..n], key[0..n]);
         a.compl_path_len = n;
     }
-    s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch {};
+    s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch {
+        // Best-effort: completion is advisory; drop request on transport/OOM failure.
+    };
 }
 
 /// True when the in-flight completion still belongs to the ACTIVE file
@@ -709,7 +721,10 @@ pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
         }
         g_start = g_end;
     }
-    ed.applyEditAcrossCursors(buf, plans) catch {};
+    ed.applyEditAcrossCursors(buf, plans) catch |err| {
+        platform.trace("lsp acceptCompletion applyEditAcrossCursors failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+    };
     closeCompletion(a, hwnd);
     editor_manager.afterEdit(a, hwnd);
 }
@@ -752,13 +767,16 @@ pub fn requestDefinition(a: *App) void {
     const s = serverForPath(a, path) orelse return;
     const buf = a.workspace.buffer;
     const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| buf.allocator.free(h);
-    const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
+    const content = buf.lineContentInto(lc.line, &lb);
     const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
-    a.lsp_def_req = client_mod.nextDefSerial();
-    s.client.definition(a.lsp_def_req, path, @intCast(lc.line), col16) catch {};
+    a.lsp_def_req = a.nextLspDefSerial();
+    s.client.definition(a.lsp_def_req, path, @intCast(lc.line), col16) catch |err| {
+        platform.trace("lsp requestDefinition failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+        a.lsp_def_req = 0;
+    };
 }
 
 /// Land a definition answer: open the target file and jump to line/col.
@@ -769,10 +787,9 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
     const target_line = @min(line, buf.lineCount() -| 1);
     const line_start = buf.lineColToByte(target_line, 0);
     const line_len = buf.lineLenNoNewline(target_line);
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| buf.allocator.free(h);
-    const content = buf.lineContentBig(target_line, &lb, &lb_heap);
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
+    const content = buf.lineContentInto(target_line, &lb);
     // UTF-16 units -> BYTE offset (review 2026-11-04 P0-1): the old call used
     // byteToUtf16Units (the inverse), which happens to be the identity on
     // ASCII lines but lands mid-multibyte-character on CJK/emoji lines.
@@ -1014,7 +1031,7 @@ test "lsp manager: jumpToDefinitionResult applies def_col via UTF-16 conversion 
     const alloc = std.testing.allocator;
     const Editor = @import("../editor.zig").Editor;
 
-    // Distinct buffer allocator to verify lineContentBig frees with buf.allocator (not a.allocator).
+    // Distinct buffer allocator to verify lineContentInto/SmallBuf frees with buf.allocator (not a.allocator).
     var buf_arena = std.heap.ArenaAllocator.init(alloc);
     defer buf_arena.deinit();
 

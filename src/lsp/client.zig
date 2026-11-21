@@ -18,12 +18,6 @@ const platform = @import("../platform/mod.zig");
 const protocol = @import("protocol.zig");
 const w = @import("../c.zig").w;
 
-/// Cached CWD (filled once — focusZ never changes its own working
-/// directory; UI-thread callers only). Keeps absPathInto cheap enough for
-/// per-gutter-row lookups.
-var cwd_cache: [1024 * 3]u8 = undefined;
-var cwd_cache_len: usize = 0;
-
 /// LSP URIs must be ABSOLUTE (a relative rootUri makes the TS server fail
 /// initialize with ENOENT — seen live). Joins the CWD when needed.
 /// REVIEW 2026-11-04 P0-4: this is also the canonical PATH KEY — diagnostics
@@ -35,13 +29,12 @@ pub fn absPathInto(path: []const u8, out: []u8) ?[]const u8 {
         @memcpy(out[0..path.len], path);
         return out[0..path.len];
     }
-    if (cwd_cache_len == 0) {
-        var cwd_w: [1024]u16 = undefined;
-        const n = platform.getCurrentDirectory(1024, &cwd_w);
-        if (n == 0 or n >= 1024) return null;
-        cwd_cache_len = @import("../wchar.zig").utf16LeToUtf8Bounded(&cwd_cache, cwd_w[0..n]) catch return null;
-    }
-    const cwd = cwd_cache[0..cwd_cache_len];
+    var cwd_w: [1024]u16 = undefined;
+    const n = platform.getCurrentDirectory(cwd_w.len, &cwd_w);
+    if (n == 0 or n >= cwd_w.len) return null;
+    var cwd_u8: [1024 * 3]u8 = undefined;
+    const cwd_len = @import("../wchar.zig").utf16LeToUtf8Bounded(&cwd_u8, cwd_w[0..n]) catch return null;
+    const cwd = cwd_u8[0..cwd_len];
     const total = cwd.len + 1 + path.len;
     if (total > out.len) return null;
     @memcpy(out[0..cwd.len], cwd);
@@ -397,7 +390,7 @@ pub const Client = struct {
 
         // Pre-prepare opened_paths entry so post-send OOM cannot skip recording didOpen.
         var staged_path: ?[]u8 = null;
-        errdefer if (staged_path) |p| self.alloc.free(p);
+        defer if (staged_path) |p| self.alloc.free(p);
         if (!self.knowsDocument(path_abs)) {
             staged_path = try self.alloc.dupe(u8, path_abs);
             platform.acquireSrwLockExclusive(&self.out_lock);
@@ -451,7 +444,9 @@ pub const Client = struct {
                 self.opened_paths.appendAssumeCapacity(owned);
                 staged_path = null;
             } else if (!exists) {
-                self.opened_paths.append(self.alloc, owned) catch {};
+                self.opened_paths.append(self.alloc, owned) catch |err| {
+                    platform.trace("lsp client opened_paths.append failed: {}", .{err});
+                };
                 if (self.opened_paths.items.len > 0 and self.opened_paths.items[self.opened_paths.items.len - 1].ptr == owned.ptr) {
                     staged_path = null;
                 }
@@ -628,7 +623,9 @@ pub const Client = struct {
 
     fn writeTransport(self: *Client, bytes: []const u8, timeout_ms: u32) void {
         if (self.test_out) |sink| {
-            sink.appendSlice(self.alloc, bytes) catch {};
+            sink.appendSlice(self.alloc, bytes) catch {
+                // Best-effort: test transport sink drops writes under OOM injection.
+            };
             return;
         }
         if (self.proc.stdin_write != null and platform.processAlive(&self.proc)) {
@@ -765,7 +762,9 @@ pub const Client = struct {
                 if (buildNotifyJson(&js, "initialized", "{}")) {
                     if (frame(init_out.written(), &init_frame, self.alloc)) |_| {
                         built_init = true;
-                    } else |_| {}
+                    } else |err| {
+                        platform.trace("lsp client initialized frame build failed: {}", .{err});
+                    }
                 }
             }
             platform.acquireSrwLockExclusive(&self.write_lock);
@@ -998,7 +997,9 @@ pub const Client = struct {
         platform.acquireSrwLockExclusive(&self.write_lock);
         defer platform.releaseSrwLockExclusive(&self.write_lock);
         if (self.state.load(.acquire) == .starting) {
-            self.pending_out.appendSlice(self.alloc, fbuf.items) catch {};
+            self.pending_out.appendSlice(self.alloc, fbuf.items) catch |err| {
+                platform.trace("lsp client replyServerRequest pending_out failed: {}", .{err});
+            };
             return;
         }
         self.writeTransport(fbuf.items, 500);
@@ -1184,30 +1185,6 @@ pub const Client = struct {
     }
 };
 
-/// Serial sources, kind-tagged by range: hover 1000-1999, definition
-/// 2000-2999, completion 3000-3999 (each wraps within its band).
-var hover_serial_source: u64 = 1000;
-var def_serial_source: u64 = 2000;
-var compl_serial_source: u64 = 3000;
-
-pub fn nextHoverSerial() u64 {
-    hover_serial_source += 1;
-    if (hover_serial_source >= 2000) hover_serial_source = 1001;
-    return hover_serial_source;
-}
-
-pub fn nextDefSerial() u64 {
-    def_serial_source += 1;
-    if (def_serial_source >= 3000) def_serial_source = 2001;
-    return def_serial_source;
-}
-
-pub fn nextComplSerial() u64 {
-    compl_serial_source += 1;
-    if (compl_serial_source >= 4000) compl_serial_source = 3001;
-    return compl_serial_source;
-}
-
 /// Probe the machine for a runnable TypeScript server command line
 /// (TTextEditor's DetectInstalledServers route for volta/npm layouts:
 /// node.exe + cli.mjs, bypassing the .cmd/.sh shims CreateProcess can't
@@ -1220,7 +1197,9 @@ pub fn detectTypeScriptServer(command_out: []u8, ts_path_out: ?[]u8) ?[]const u8
     if (env_n > 0 and env_n < env_w.len) {
         if (wchar_mod.utf16LeToUtf8Bounded(command_out, env_w[0..env_n])) |n| {
             if (n > 0) return command_out[0..n];
-        } else |_| {}
+        } else |_| {
+            // Best-effort: oversized/invalid FOCUSZ_TS_LSP env override falls through to auto-detection.
+        }
     }
     var home_w: [520]u16 = undefined;
     const home_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("USERPROFILE"), &home_w);
@@ -1286,7 +1265,9 @@ pub fn detectTypeScriptServer(command_out: []u8, ts_path_out: ?[]u8) ?[]const u8
                                     }
                                     if (std.fmt.bufPrint(command_out, "\"{s}\" \"{s}\" --stdio", .{ node_path, cli })) |cmd| {
                                         return cmd;
-                                    } else |_| {}
+                                    } else |_| {
+                                        // Best-effort: candidate command exceeds caller buffer; keep probing other versions.
+                                    }
                                 }
                             }
                         }

@@ -18,8 +18,8 @@ const build = @import("build_system.zig");
 const regex = @import("regex.zig");
 const theme = @import("theme.zig");
 const theme_manager = @import("theme_manager.zig");
-const highlight = @import("highlight.zig");
 const langs_data = @import("langs_data.zig");
+const SmallBuf = @import("small_buf.zig").SmallBuf;
 const editor_manager = @import("editor_manager.zig");
 const paint = @import("paint.zig");
 const search = @import("search.zig");
@@ -40,6 +40,23 @@ const VK_OEM_COMMA: u32 = 0xBC;
 const VK_OEM_4: u32 = 0xDB; // [
 const VK_OEM_6: u32 = 0xDD; // ]
 
+fn reportErr(a: *App, op: []const u8, err: anyerror, key: i18n.Key) void {
+    platform.trace("actions {s} failed: {}", .{ op, err });
+    a.notify.push(i18n.t(key));
+}
+
+fn reportEditErr(a: *App, op: []const u8, err: anyerror) void {
+    reportErr(a, op, err, .n_op_failed);
+}
+
+fn reportOpenErr(a: *App, op: []const u8, err: anyerror) void {
+    reportErr(a, op, err, .n_open_failed);
+}
+
+fn reportRefreshErr(a: *App, op: []const u8, err: anyerror) void {
+    reportErr(a, op, err, .n_refresh_failed);
+}
+
 /// Palette callbacks: the palette passes its App pointer to every host
 /// callback, so these are plain functions again (no context plumbing).
 pub fn paletteCommand(a: *App, cmd: commands.Command) void {
@@ -47,7 +64,10 @@ pub fn paletteCommand(a: *App, cmd: commands.Command) void {
 }
 
 pub fn paletteOpenFile(a: *App, path: []const u8) void {
-    editor_manager.openFile(a, path) catch {};
+    editor_manager.openFile(a, path) catch |err| {
+        reportOpenErr(a, "paletteOpenFile", err);
+        return;
+    };
     editor_manager.afterEdit(a, a.window.hwnd);
 }
 
@@ -94,11 +114,10 @@ pub fn loadUiLangPref(allocator: std.mem.Allocator) ?i18n.Setting {
     return i18n.parseSetting(content);
 }
 
-/// Palette callback target: switch language, refresh the runtime dialog
-/// labels, persist, and repaint the localized chrome.
+/// Palette callback target: switch language, persist, and repaint the
+/// localized chrome (confirm.zig reads i18n.lang dynamically).
 pub fn applyUiLanguage(a: *App, s: i18n.Setting) void {
     _ = i18n.applySetting(s);
-    @import("widgets/confirm.zig").refreshLabels();
     saveUiLangPref(s);
     var msg: [96]u8 = undefined;
     const note = i18n.bufFmt(&msg, .n_lang, .{i18n.settingLabel(s)});
@@ -113,7 +132,6 @@ pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
     // (rectification re-review #3).
     for (&langs_data.langs) |*l| {
         if (std.mem.eql(u8, l.name, name)) {
-            highlight.active_lang = l; // DEPRECATED global (tests)
             a.workspace.buffer.lang = l;
             a.renderer.invalidateStrips(); // language changed with the same content: strips must not survive
             if (a.window.hwnd != null) paint.invalidate(a, a.window.hwnd.?);
@@ -125,7 +143,7 @@ pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
 pub fn openPaletteFiles(a: *App) void {
     search.refreshFileList(
         a,
-    ) catch {};
+    ) catch |err| reportRefreshErr(a, "openPaletteFiles", err);
     a.palette.file_list = a.search.file_list;
     a.palette.open(.files);
 }
@@ -176,7 +194,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .reload_workspace => {
             search.refreshFileList(
                 a,
-            ) catch {};
+            ) catch |err| reportRefreshErr(a, "reload_workspace", err);
             search.freeSearchCache(a);
         },
         .choose_theme => {
@@ -189,7 +207,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .edit_current_theme => {
             // Open every available theme (focus opens the ACTIVE one; we have
             // no persistent theme setting yet, so offer the first found).
-            if (a.themes.list.len > 0) editor_manager.openFile(a, a.themes.list[0]) catch {};
+            if (a.themes.list.len > 0) editor_manager.openFile(a, a.themes.list[0]) catch |err| reportOpenErr(a, "edit_current_theme", err);
         },
         .choose_language => a.palette.open(.languages),
         .choose_interface_language => a.palette.open(.ui_langs),
@@ -204,7 +222,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 defer a.allocator.free(path);
                 editor_manager.openFile(a, path) catch {
                     // project config may live in the CWD
-                    editor_manager.openFile(a, rel) catch {};
+                    editor_manager.openFile(a, rel) catch |err| reportOpenErr(a, @tagName(action), err);
                 };
             }
         },
@@ -278,10 +296,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .cut => editor_manager.doCut(a, hwnd),
         .paste => editor_manager.doPaste(a, hwnd),
-        .undo => a.workspace.editor.undo() catch {}, // flags surface in afterEdit (r6 P1-4)
-        .redo => a.workspace.editor.redo() catch {},
-        .cursor_undo => a.workspace.editor.cursorUndo(a.workspace.buffer) catch {},
-        .select_word => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
+        .undo => a.workspace.editor.undo() catch |err| reportEditErr(a, "undo", err), // flags surface in afterEdit (r6 P1-4)
+        .redo => a.workspace.editor.redo() catch |err| reportEditErr(a, "redo", err),
+        .cursor_undo => a.workspace.editor.cursorUndo(a.workspace.buffer) catch |err| reportEditErr(a, "cursor_undo", err),
+        .select_word => a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch |err| reportEditErr(a, "select_word", err),
         .select_all => a.workspace.editor.selectAll(),
         .swap_selections => a.workspace.editor.swapSelections(),
         .toggle_expand => a.workspace.editor.collapseSelection(),
@@ -339,16 +357,16 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .move_down_to_empty_line => a.workspace.editor.moveToEmptyLine(a.workspace.buffer, false, shift),
 
         // ---- deletion ----
-        .delete_left_char => a.workspace.editor.backspace() catch {},
+        .delete_left_char => a.workspace.editor.backspace() catch |err| reportEditErr(a, "delete_left_char", err),
         .delete_left_by_character_type, .delete_left_by_character_type_fast, .delete_left_through_word, .delete_left_through_word_throttled => {
-            a.workspace.editor.deleteWordLeft(a.workspace.buffer) catch {};
+            a.workspace.editor.deleteWordLeft(a.workspace.buffer) catch |err| reportEditErr(a, "delete_word_left", err);
         },
-        .delete_right_char => a.workspace.editor.deleteForward() catch {},
+        .delete_right_char => a.workspace.editor.deleteForward() catch |err| reportEditErr(a, "delete_right_char", err),
         .delete_right_by_character_type, .delete_right_by_character_type_fast, .delete_right_through_word, .delete_right_through_word_throttled => {
-            a.workspace.editor.deleteWordRight(a.workspace.buffer) catch {};
+            a.workspace.editor.deleteWordRight(a.workspace.buffer) catch |err| reportEditErr(a, "delete_word_right", err);
         },
-        .delete_to_start_of_line => a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch {},
-        .delete_to_end_of_line => a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch {},
+        .delete_to_start_of_line => a.workspace.editor.deleteToLineStart(a.workspace.buffer) catch |err| reportEditErr(a, "delete_to_start_of_line", err),
+        .delete_to_end_of_line => a.workspace.editor.deleteToLineEnd(a.workspace.buffer) catch |err| reportEditErr(a, "delete_to_end_of_line", err),
         .cut_to_start_of_line => editor_manager.doCutLineSide(a, hwnd, false),
         .cut_to_end_of_line => editor_manager.doCutLineSide(a, hwnd, true),
 
@@ -381,7 +399,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             );
         },
 
-        .strip_trailing_whitespace => a.workspace.editor.stripTrailingWhitespace(a.workspace.buffer) catch {},
+        .strip_trailing_whitespace => a.workspace.editor.stripTrailingWhitespace(a.workspace.buffer) catch |err| reportEditErr(a, "strip_trailing_whitespace", err),
 
         // ---- editors open/close ----
         .close_editor => {
@@ -489,8 +507,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 a.workspace.closed_paths[idx] = &.{};
                 a.workspace.closed_next = idx;
                 a.workspace.closed_len -= 1;
-            } else |_| {
+            } else |err| {
                 // failed reopen keeps the history entry for a later retry
+                reportOpenErr(a, "reopen_closed_editor", err);
             }
         },
 
@@ -551,21 +570,21 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .switch_to_pane_4 => editor_manager.activatePane(a, @min(3, a.layout.panes.items.len - 1)),
 
         // ---- multi-cursor / selection ----
-        .select_word_or_create_another_cursor => _ = a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch {},
+        .select_word_or_create_another_cursor => a.workspace.editor.selectWordOrAddCursor(a.workspace.buffer) catch |err| reportEditErr(a, "select_word_or_create_another_cursor", err),
         .revert_select_word_or_create_another_cursor => a.workspace.editor.removeLastExtraCursor(),
-        .move_selection_to_next_word => a.workspace.editor.moveSelectionToNextWord(a.workspace.buffer) catch {},
-        .select_all_occurrences => a.workspace.editor.selectAllOccurrences(a.workspace.buffer) catch {},
+        .move_selection_to_next_word => a.workspace.editor.moveSelectionToNextWord(a.workspace.buffer) catch |err| reportEditErr(a, "move_selection_to_next_word", err),
+        .select_all_occurrences => a.workspace.editor.selectAllOccurrences(a.workspace.buffer) catch |err| reportEditErr(a, "select_all_occurrences", err),
         .create_cursor_above => a.workspace.editor.createCursorRelative(a.workspace.buffer, true),
         .create_cursor_below => a.workspace.editor.createCursorRelative(a.workspace.buffer, false),
         .create_cursors_around => {
             a.workspace.editor.createCursorRelative(a.workspace.buffer, true);
             a.workspace.editor.createCursorRelative(a.workspace.buffer, false);
         },
-        .align_cursors => a.workspace.editor.alignCursors(a.workspace.buffer) catch {}, // overflow noted at the primitive, surfaced in afterEdit (r6 P1-4)
-        .change_case_to_upper => a.workspace.editor.changeCase(a.workspace.buffer, .upper) catch {},
-        .change_case_to_lower => a.workspace.editor.changeCase(a.workspace.buffer, .lower) catch {},
-        .change_case_to_caps => a.workspace.editor.changeCase(a.workspace.buffer, .caps) catch {},
-        .change_case_cycle => a.workspace.editor.changeCaseCycle(a.workspace.buffer) catch {},
+        .align_cursors => a.workspace.editor.alignCursors(a.workspace.buffer) catch |err| reportEditErr(a, "align_cursors", err), // overflow noted at the primitive, surfaced in afterEdit (r6 P1-4)
+        .change_case_to_upper => a.workspace.editor.changeCase(a.workspace.buffer, .upper) catch |err| reportEditErr(a, "change_case_to_upper", err),
+        .change_case_to_lower => a.workspace.editor.changeCase(a.workspace.buffer, .lower) catch |err| reportEditErr(a, "change_case_to_lower", err),
+        .change_case_to_caps => a.workspace.editor.changeCase(a.workspace.buffer, .caps) catch |err| reportEditErr(a, "change_case_to_caps", err),
+        .change_case_cycle => a.workspace.editor.changeCaseCycle(a.workspace.buffer) catch |err| reportEditErr(a, "change_case_cycle", err),
         .add_cursors_to_line_ends => a.workspace.editor.addCursorsToLineEnds(a.workspace.buffer),
         .add_cursors_to_line_starts => a.workspace.editor.addCursorsToLineStarts(a.workspace.buffer),
         .column_select_up => viewport.columnSelectStep(a, .up),
@@ -575,25 +594,25 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .remove_additional_cursors => a.workspace.editor.clearExtraCursors(),
 
         // ---- line ops ----
-        .duplicate_lines => a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {},
-        .delete_line_and_go_up => a.workspace.editor.deleteLineAndGoUp(a.workspace.buffer) catch {},
-        .delete_line => a.workspace.editor.deleteLine(a.workspace.buffer) catch {},
-        .move_selected_lines_up => a.workspace.editor.moveLines(a.workspace.buffer, true) catch {},
-        .move_selected_lines_down => a.workspace.editor.moveLines(a.workspace.buffer, false) catch {},
-        .join_lines => a.workspace.editor.joinLines(a.workspace.buffer) catch {},
-        .join_lines_no_spaces_in_between => a.workspace.editor.joinLinesTight(a.workspace.buffer) catch {},
-        .sort_lines => a.workspace.editor.sortLines(a.workspace.buffer) catch {},
-        .indent_or_go_to_next_tabstop => a.workspace.editor.indentOrNextTabstop(a.workspace.buffer, a.painter.tab_size) catch {},
+        .duplicate_lines => a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch |err| reportEditErr(a, "duplicate_lines", err),
+        .delete_line_and_go_up => a.workspace.editor.deleteLineAndGoUp(a.workspace.buffer) catch |err| reportEditErr(a, "delete_line_and_go_up", err),
+        .delete_line => a.workspace.editor.deleteLine(a.workspace.buffer) catch |err| reportEditErr(a, "delete_line", err),
+        .move_selected_lines_up => a.workspace.editor.moveLines(a.workspace.buffer, true) catch |err| reportEditErr(a, "move_selected_lines_up", err),
+        .move_selected_lines_down => a.workspace.editor.moveLines(a.workspace.buffer, false) catch |err| reportEditErr(a, "move_selected_lines_down", err),
+        .join_lines => a.workspace.editor.joinLines(a.workspace.buffer) catch |err| reportEditErr(a, "join_lines", err),
+        .join_lines_no_spaces_in_between => a.workspace.editor.joinLinesTight(a.workspace.buffer) catch |err| reportEditErr(a, "join_lines_no_spaces_in_between", err),
+        .sort_lines => a.workspace.editor.sortLines(a.workspace.buffer) catch |err| reportEditErr(a, "sort_lines", err),
+        .indent_or_go_to_next_tabstop => a.workspace.editor.indentOrNextTabstop(a.workspace.buffer, a.painter.tab_size) catch |err| reportEditErr(a, "indent_or_go_to_next_tabstop", err),
         .unindent, .indent => {
             if (action == .indent) {
-                a.workspace.editor.indentLinesWithWidth(a.workspace.buffer, a.painter.tab_size) catch {};
+                a.workspace.editor.indentLinesWithWidth(a.workspace.buffer, a.painter.tab_size) catch |err| reportEditErr(a, "indent", err);
             } else {
-                a.workspace.editor.unindentLinesWithWidth(a.workspace.buffer, a.painter.tab_size) catch {};
+                a.workspace.editor.unindentLinesWithWidth(a.workspace.buffer, a.painter.tab_size) catch |err| reportEditErr(a, "unindent", err);
             }
         },
-        .autoindent_region => a.workspace.editor.autoindentRegion(a.workspace.buffer) catch {},
-        .toggle_comment => a.workspace.editor.toggleComment(a.workspace.buffer) catch {},
-        .toggle_block_comment => a.workspace.editor.toggleBlockComment(a.workspace.buffer) catch {},
+        .autoindent_region => a.workspace.editor.autoindentRegion(a.workspace.buffer) catch |err| reportEditErr(a, "autoindent_region", err),
+        .toggle_comment => a.workspace.editor.toggleComment(a.workspace.buffer) catch |err| reportEditErr(a, "toggle_comment", err),
+        .toggle_block_comment => a.workspace.editor.toggleBlockComment(a.workspace.buffer) catch |err| reportEditErr(a, "toggle_block_comment", err),
         .select_line => a.workspace.editor.selectLine(a.workspace.buffer),
 
         // ---- viewport ----
@@ -660,15 +679,15 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
 
         // ---- buffers / files ----
-        .break_line => a.workspace.editor.insertNewlineAutoIndent(a.workspace.buffer) catch {},
-        .new_line_below_without_breaking => a.workspace.editor.newLineBelow(a.workspace.buffer) catch {},
-        .new_line_above_without_breaking => a.workspace.editor.newLineAbove(a.workspace.buffer) catch {},
+        .break_line => a.workspace.editor.insertNewlineAutoIndent(a.workspace.buffer) catch |err| reportEditErr(a, "break_line", err),
+        .new_line_below_without_breaking => a.workspace.editor.newLineBelow(a.workspace.buffer) catch |err| reportEditErr(a, "new_line_below_without_breaking", err),
+        .new_line_above_without_breaking => a.workspace.editor.newLineAbove(a.workspace.buffer) catch |err| reportEditErr(a, "new_line_above_without_breaking", err),
         .create_new_file, .create_new_file_in_side_pane => {
             if (action == .create_new_file_in_side_pane) editor_manager.splitPane(a, false);
             // focus create_new_file makes an empty UNTITLED buffer. Passing ""
             // to openFile asked CreateFileW to open the empty path, which
             // always fails, so the command silently did nothing.
-            editor_manager.newUntitledBuffer(a) catch {};
+            editor_manager.newUntitledBuffer(a) catch |err| reportEditErr(a, "newUntitledBuffer", err);
         },
         .cursor_go_back => @import("history.zig").goBack(a, hwnd),
         .lsp_goto_definition => @import("lsp/manager.zig").requestDefinition(a),
@@ -682,14 +701,15 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             const protocol = @import("lsp/protocol.zig");
             const buf = a.workspace.buffer;
             const lc = buf.byteToLineCol(a.workspace.editor.focusCursor().cursor);
-            var lb: [8192]u8 = undefined;
-            var lb_heap: ?[]u8 = null;
-            defer if (lb_heap) |h| buf.allocator.free(h);
-            const content = buf.lineContentBig(lc.line, &lb, &lb_heap);
+            var lb: SmallBuf(u8, 8192) = .{};
+            defer lb.deinit();
+            const content = buf.lineContentInto(lc.line, &lb);
             const col16: u32 = @intCast(protocol.byteToUtf16Units(content[0..@min(lc.col, content.len)]));
-            const serial = @import("lsp/client.zig").nextHoverSerial();
+            const serial = a.nextLspHoverSerial();
             a.lsp_hover_serial = serial;
-            c0.hover(serial, slot_path, @intCast(lc.line), col16) catch {};
+            c0.hover(serial, slot_path, @intCast(lc.line), col16) catch {
+                // Best-effort: hover tooltip is advisory; omit on transport/OOM failure.
+            };
         },
         .cursor_go_forward => @import("history.zig").goForward(a, hwnd),
         .go_to_previous_buffer => editor_manager.activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
@@ -826,7 +846,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                     if (a.workspace.slots.items[a.workspace.active].path) |old_path| a.allocator.free(old_path);
                     a.workspace.slots.items[a.workspace.active].path = picked_dup;
                     editor_manager.updateTitle(a, hwnd);
-                } else |_| {}
+                } else |_| {
+                    // Best-effort: keep existing case-equivalent path string on OOM and proceed with save.
+                }
                 editor_manager.saveFileNotify(a);
                 return;
             }

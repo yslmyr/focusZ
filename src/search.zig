@@ -11,6 +11,7 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const SearchFile = app_mod.SearchFile;
 const w = @import("c.zig").w;
+const i18n = @import("i18n.zig");
 const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
@@ -287,7 +288,10 @@ pub fn runSearch(
 pub fn openSearchPalette(a: *App) void {
     refreshFileList(
         a,
-    ) catch {};
+    ) catch |err| {
+        platform.trace("openSearchPalette refreshFileList failed: {}", .{err});
+        a.notify.push(i18n.t(.n_refresh_failed));
+    };
     buildSearchCache(
         a,
     );
@@ -309,7 +313,11 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
     // CAME FROM (this file's line) — anchoring after the switch would
     // record the target file's old caret (step-#5 review P1-1).
     @import("history.zig").pushCurrentBeforeJump(a);
-    openFile(a, res.file) catch {};
+    openFile(a, res.file) catch |err| {
+        platform.trace("search openFile failed: {}", .{err});
+        a.notify.push(i18n.t(.n_open_failed));
+        return;
+    };
     // belt & braces: re-assert activation AND focus on the editor
     if (a.window.hwnd != null) {
         _ = platform.setForegroundWindow(a.window.hwnd);
@@ -503,7 +511,9 @@ pub fn openProjectPalette(a: *App) void {
     if (root_len == 0 or root_len >= root_w.len) return;
     root_w[root_len] = 0;
 
-    appendUtf8(alloc, &list, root_w[0..root_len]) catch {};
+    appendUtf8(alloc, &list, root_w[0..root_len]) catch |err| {
+        platform.trace("openProjectPalette appendUtf8 root failed: {}", .{err});
+    };
 
     var parent_buf: [1024]u16 = @splat(0);
     @memcpy(parent_buf[0..root_len], root_w[0..root_len]);
@@ -533,7 +543,9 @@ pub fn openProjectPalette(a: *App) void {
                 @memcpy(probe[plen + 1 ..][0..name.len], name);
                 probe[plen + 1 + name.len] = 0;
                 if (hasProjectMarker(&probe, plen + 1 + name.len)) {
-                    appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch {};
+                    appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch |err| {
+                        platform.trace("openProjectPalette appendUtf8 candidate failed: {}", .{err});
+                    };
                 }
             }
         }
@@ -576,8 +588,40 @@ pub fn onProjectPick(a: *App, dir: []const u8) void {
     @import("config.zig").loadConfig(a);
     refreshFileList(
         a,
-    ) catch {};
+    ) catch |err| {
+        platform.trace("onProjectPick refreshFileList failed: {}", .{err});
+        a.notify.push(i18n.t(.n_refresh_failed));
+    };
     if (a.window.hwnd != null) {
         afterEdit(a, a.window.hwnd);
     }
+}
+
+test "onSearchPick openFile failure does not move cursor in unrelated active buffer" {
+    const t = std.testing;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var buf = try Buffer.init(t.allocator, "line0\nline1\nline2");
+    defer buf.deinit();
+    var ed = Editor.init(t.allocator, &buf);
+    defer ed.deinit();
+    ed.setSinglePos(9);
+
+    var a: App = .{};
+    a.allocator = t.allocator;
+    defer a.deferred.deinit(t.allocator);
+    defer a.workspace.slots.deinit(t.allocator);
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buf, .editor = &ed });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    onSearchPick(&a, .{
+        .file = "C:\\__nonexistent_focusz_search_target_99999__.txt",
+        .line = 1,
+        .text = "line0",
+        .kind = .file,
+    });
+    try t.expectEqual(@as(usize, 9), ed.focusCursor().cursor);
 }

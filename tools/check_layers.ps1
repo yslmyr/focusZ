@@ -9,7 +9,12 @@
     src/platform/**.zig, src/render*.zig and the whitelist. The GDI+/D2D/DWrite bindings
     ARE the renderer backend's implementation detail (plan s4.4 keeps them there).
   Hard check C: files under src/{platform,input,widgets,render,palette,editor} and
-    top-level src/{render,buffer}.zig must not import upward.
+    top-level src/{render,buffer}.zig must not import upward; pure leaf files
+    src/small_buf.zig and src/num.zig may only import "std".
+  Hard check D: raw `extern "<dll>"` declarations are only allowed in $isCore.
+  Hard check E: non-graphics OS calls via `gdip.<os_fn>(` are only allowed in $isCore.
+  Hard check F: COM `lpVtbl` references are only allowed in src/render*,
+    src/platform/*, src/c.zig, and src/test_render.zig.
 
   Whitelist: EMPTY from the end of P4 on - palette.zig and notify.zig now call the
              platform layer like everything else, so nothing may hide behind it.
@@ -47,10 +52,16 @@ function Get-CodeText([string]$path) {
 }
 
 $rxCall = [regex]'\b(w|gdip)\.([A-Za-z_][A-Za-z0-9_]*)\s*\('
+$rxExtern = [regex]'\bextern\s+"[^"]+"'
+$rxGdipOs = [regex]'\bgdip\.(GetEnvironmentVariableW|CreateFileW|SetFilePointer|WriteFile|CloseHandle|GetDC|ReleaseDC|GetDeviceCaps|PostMessageW|SendMessageW|SetTimer|KillTimer|CreateWindowExW|DestroyWindow|CreateProcessW)\s*\('
+$rxLpVtbl = [regex]'\blpVtbl\b'
 $files = Get-ChildItem -Path $SrcDir -Recurse -File -Filter '*.zig' | Sort-Object FullName
 $allowedHits = @{}
 $violA = @{}
 $violB = @{}
+$violD = @{}
+$violE = @{}
+$violF = @{}
 foreach ($f in $files) {
   $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
   $code = Get-CodeText $f.FullName
@@ -59,7 +70,6 @@ foreach ($f in $files) {
   foreach ($m in $rxCall.Matches($code)) {
     if ($m.Groups[1].Value -eq 'w') { $nw++ } else { $ng++ }
   }
-  if (($nw + $ng) -eq 0) { continue }
   # Core boundaries: raw declarations (c.zig), the platform layer, the file-system
   # boundary (file_io.zig - plan 4.1 keeps it) and the process/pipe boundary
   # (build_system.zig, focus build_system_windows.jai's counterpart; renamed 8a84a8b).
@@ -69,13 +79,27 @@ foreach ($f in $files) {
             ($rel -eq 'src/test_render.zig')
   $isWhitelisted = $wl -contains $f.Name
   $isRenderBackend = ($rel -like 'src/render*')
-  if ($isCore) {
-    $allowedHits[$rel] = "w=$nw gdip=$ng"
-  } elseif ($isWhitelisted) {
-    $allowedHits[($rel + ' (whitelist)')] = "w=$nw gdip=$ng"
-  } else {
-    if ($nw -gt 0) { $violA[$rel] = $nw }
-    if ($ng -gt 0 -and -not $isRenderBackend) { $violB[$rel] = $ng }
+  $isComAllowed = $isRenderBackend -or ($rel -like 'src/platform/*') -or
+                  ($rel -eq 'src/c.zig') -or ($rel -eq 'src/test_render.zig')
+  if (($nw + $ng) -gt 0) {
+    if ($isCore) {
+      $allowedHits[$rel] = "w=$nw gdip=$ng"
+    } elseif ($isWhitelisted) {
+      $allowedHits[($rel + ' (whitelist)')] = "w=$nw gdip=$ng"
+    } else {
+      if ($nw -gt 0) { $violA[$rel] = $nw }
+      if ($ng -gt 0 -and -not $isRenderBackend) { $violB[$rel] = $ng }
+    }
+  }
+  if (-not $isCore) {
+    $nd = $rxExtern.Matches($code).Count
+    if ($nd -gt 0) { $violD[$rel] = $nd }
+    $ne = $rxGdipOs.Matches($code).Count
+    if ($ne -gt 0) { $violE[$rel] = $ne }
+  }
+  if (-not $isComAllowed) {
+    $nf = $rxLpVtbl.Matches($code).Count
+    if ($nf -gt 0) { $violF[$rel] = $nf }
   }
 }
 
@@ -97,7 +121,7 @@ $upRules = @{}
 $upRules['platform']   = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','keymap.zig','editor_manager.zig')
 $upRules['input']      = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
 $upRules['render']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
-$upRules['widgets']    = @()
+$upRules['widgets']    = @('main.zig','config.zig','theme_manager.zig','file_io.zig','search.zig')
 $upRules['palette']    = @('paint.zig','widgets/','overlay.zig','editor_manager.zig','actions.zig','main.zig','deferred.zig','build_run.zig','history.zig','theme_manager.zig','config.zig')
 $upRules['editor']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','keymap.zig','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
 $upRules['render.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig','actions.zig','editor_manager.zig','main.zig','input/','editor.zig','editor/','buffer.zig')
@@ -115,7 +139,7 @@ foreach ($ruleTarget in ($upRules.Keys | Sort-Object)) {
   foreach ($f in $ruleFiles) {
     $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
     $t = Get-CodeText $f.FullName
-    foreach ($m in [regex]::Matches($t, '@import\("([^"]+)"\)')) {
+    foreach ($m in [regex]::Matches($t, '@import\(\s*"([^"]+)"\s*\)')) {
       $imp = $m.Groups[1].Value
       foreach ($bad in $upRules[$ruleTarget]) {
         $isBad = if ($bad.EndsWith('/')) {
@@ -128,8 +152,41 @@ foreach ($ruleTarget in ($upRules.Keys | Sort-Object)) {
     }
   }
 }
+$leafFiles = @('src/small_buf.zig', 'src/num.zig')
+$leafViolations = @()
+foreach ($lfRel in $leafFiles) {
+  $lfPath = Join-Path $srcRoot ($lfRel -replace '/', '\')
+  if (-not (Test-Path -LiteralPath $lfPath -PathType Leaf)) { continue }
+  $t = Get-CodeText $lfPath
+  foreach ($m in [regex]::Matches($t, '@import\(\s*"([^"]+)"\s*\)')) {
+    $imp = $m.Groups[1].Value
+    if ($imp -ne 'std') {
+      $leafViolations += ("$lfRel -> $imp (rule: pure-leaf)")
+    }
+  }
+}
 Write-Output '[hard-C] upward imports'
 if ($upViolations.Count -eq 0) { Write-Output '  none' } else { $upViolations | ForEach-Object { Write-Output ('  ' + $_) } }
+Write-Output '[hard-C-leaf] pure-leaf imports (small_buf.zig, num.zig)'
+if ($leafViolations.Count -eq 0) { Write-Output '  none' } else { $leafViolations | ForEach-Object { Write-Output ('  ' + $_) } }
+
+Write-Output '[hard-D] raw extern "<dll>" outside core'
+$dTotal = ($violD.Values | Measure-Object -Sum).Sum
+if ($null -eq $dTotal) { $dTotal = 0 }
+Write-Output ('  violations: ' + $violD.Count + ' file(s), ' + $dTotal + ' decl(s)')
+foreach ($k in ($violD.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value) }
+
+Write-Output '[hard-E] non-graphics gdip.<os_fn>() outside core'
+$eTotal = ($violE.Values | Measure-Object -Sum).Sum
+if ($null -eq $eTotal) { $eTotal = 0 }
+Write-Output ('  violations: ' + $violE.Count + ' file(s), ' + $eTotal + ' call(s)')
+foreach ($k in ($violE.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value) }
+
+Write-Output '[hard-F] COM lpVtbl outside render*/platform/*/c.zig/test_render.zig'
+$fTotal = ($violF.Values | Measure-Object -Sum).Sum
+if ($null -eq $fTotal) { $fTotal = 0 }
+Write-Output ('  violations: ' + $violF.Count + ' file(s), ' + $fTotal + ' ref(s)')
+foreach ($k in ($violF.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value) }
 
 Write-Output '[metrics] line counts (physical/non-empty; no thresholds)'
 $physLines = @{}
@@ -168,7 +225,7 @@ if ($null -eq $totalNe) { $totalNe = 0 }
 Write-Output ("  key: main.zig=$mainPhys/$mainNe  render.zig=$renderPhys/$renderNe  buffer.zig=$bufPhys/$bufNe  palette/=$palPhys/$palNe  editor/=$edPhys/$edNe")
 Write-Output ("  totals: files=$($files.Count)  physical=$totalPhys  non_empty=$totalNe")
 
-$hardFail = ($violA.Count -gt 0) -or ($violB.Count -gt 0) -or ($upViolations.Count -gt 0)
+$hardFail = ($violA.Count -gt 0) -or ($violB.Count -gt 0) -or ($upViolations.Count -gt 0) -or ($leafViolations.Count -gt 0) -or ($violD.Count -gt 0) -or ($violE.Count -gt 0) -or ($violF.Count -gt 0)
 if ($hardFail -and -not $Baseline) { Write-Output 'RESULT: FAIL (see above)'; exit 1 }
 if ($hardFail) { Write-Output 'RESULT: baseline recorded (violations expected until P4)' } else { Write-Output 'RESULT: PASS' }
 exit 0

@@ -103,7 +103,9 @@ fn emit(work: *ThreadWork, s: []const u8) void {
     if (s.len == 0) return;
     work.lock();
     defer work.unlock();
-    work.pending.appendSlice(work.alloc, s) catch {};
+    work.pending.appendSlice(work.alloc, s) catch |err| {
+        platform.trace("build_system emit appendSlice failed: {}", .{err});
+    };
 }
 
 /// Append one output chunk, CR-stripped and UTF-8-sanitized: children on

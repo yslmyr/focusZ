@@ -128,7 +128,9 @@ fn parseBinding(line: []const u8, out: *std.ArrayList(KeyBinding), alloc: std.me
     const action = actionByName(action_str) orelse return; // unknown action: ignore
 
     const combo = parseKeyCombo(key_str) orelse return;
-    out.append(alloc, .{ .vk = combo.vk, .ctrl = combo.ctrl, .shift = combo.shift, .alt = combo.alt, .action = action }) catch {};
+    out.append(alloc, .{ .vk = combo.vk, .ctrl = combo.ctrl, .shift = combo.shift, .alt = combo.alt, .action = action }) catch |err| {
+        platform.trace("config parseBinding append failed: {}", .{err});
+    };
 }
 
 fn parseBool(v: []const u8) ?bool {
@@ -187,7 +189,9 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                             .extensions = &.{},
                             .language_id = &.{},
                         };
-                    } else |_| {}
+                    } else |err| {
+                        platform.trace("config lsp section name dupe failed: {}", .{err});
+                    }
                 } else lsp_cur = null;
             } else if (section == .keymap and line.len >= 2 and line[0] == '[' and line[line.len - 1] == ']') {
                 in_keymap_context = true; // [global], [editors], ...
@@ -255,7 +259,9 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                         // far past any sane tab width (adversarial review r2,
                         // P1-2).
                         cfg.tab_size = @max(1, @min(64, n));
-                    } else |_| {}
+                    } else |_| {
+                        // Best-effort: invalid tab_size leaves the previous/default value intact.
+                    }
                 }
             },
             .keymap => {
@@ -289,7 +295,9 @@ pub fn parse(content: []const u8, cfg: *ParsedConfig, alloc: std.mem.Allocator) 
                         cfg.build_commands.items.len - 1
                     else
                         0; // defaults-only: binds the synthesized command 0
-                    cfg.build_key_bindings.append(alloc, .{ .combo = combo, .index = index }) catch {};
+                    cfg.build_key_bindings.append(alloc, .{ .combo = combo, .index = index }) catch |err| {
+                        platform.trace("config build_key_bindings append failed: {}", .{err});
+                    };
                 }
             },
             .other => {},
@@ -376,8 +384,13 @@ pub fn loadConfig(a: *App) void {
         exe_dir = dir;
         for ([_][]const u8{ "global.focus-config", "focus-config" }) |rel| {
             if (std.fs.path.join(alloc, &.{ dir, rel })) |p| {
-                cand.append(alloc, p) catch alloc.free(p);
-            } else |_| {}
+                cand.append(alloc, p) catch |err| {
+                    platform.trace("config candidate append failed: {}", .{err});
+                    alloc.free(p);
+                };
+            } else |err| {
+                platform.trace("config exe-dir path.join failed: {}", .{err});
+            }
         }
     }
     // Dedupe (rectification re-review #config:345): with the CWD == exe dir

@@ -10,6 +10,7 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const w = @import("c.zig").w;
 const i18n = @import("i18n.zig");
+const platform = @import("platform/mod.zig");
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -143,7 +144,9 @@ pub fn drainBuildOutput(a: *App, hwnd: w.HWND) void {
     };
     work.unlock();
     defer a.allocator.free(bytes);
-    a.build.out.appendSlice(a.allocator, bytes) catch {};
+    a.build.out.appendSlice(a.allocator, bytes) catch |err| {
+        platform.trace("build drainBuildOutput appendSlice failed: {}", .{err});
+    };
     a.build.text = a.build.out.items;
     invalidate(a, hwnd);
 }
@@ -166,7 +169,9 @@ pub fn finishBuild(a: *App, hwnd: w.HWND) void {
         const bytes = work.pending.toOwnedSlice(a.allocator) catch &.{};
         work.unlock();
         defer if (bytes.len > 0) a.allocator.free(bytes);
-        a.build.out.appendSlice(a.allocator, bytes) catch {};
+        a.build.out.appendSlice(a.allocator, bytes) catch |err| {
+            platform.trace("build finishBuild trailing appendSlice failed: {}", .{err});
+        };
     }
 
     var sbuf: [256]u8 = undefined;
@@ -183,7 +188,9 @@ pub fn finishBuild(a: *App, hwnd: w.HWND) void {
         std.fmt.bufPrint(&sbuf, "\nexit code {d} in {d:.1}s", .{ work.build_exit_code, secs }) catch ""
     else
         std.fmt.bufPrint(&sbuf, "\nFinished in {d:.1}s", .{secs}) catch "";
-    a.build.out.appendSlice(a.allocator, summary) catch {};
+    a.build.out.appendSlice(a.allocator, summary) catch |err| {
+        platform.trace("build finishBuild summary appendSlice failed: {}", .{err});
+    };
     a.build.text = a.build.out.items;
 
     a.build.error_count = build.parseErrors(a.build.text, &a.build.errors);
