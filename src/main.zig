@@ -552,6 +552,7 @@ fn runBenchmark(allocator: std.mem.Allocator) !void {
 // isn't quantized to the default 15.6ms (which caps animation at ~64fps and
 // jitters). WIN32_LEAN_AND_MEAN excludes mmsystem.h, so declare it directly.
 extern "winmm" fn timeBeginPeriod(uPeriod: u32) u32;
+extern "winmm" fn timeEndPeriod(uPeriod: u32) u32;
 
 // The exe links as a GUI (WINDOWS) subsystem binary (build.zig) so launching
 // it from Explorer never pops a console window. When it is started from a
@@ -605,6 +606,7 @@ pub fn main() !void {
     // text looks blurry (one reason focus looks sharper).
     platform.setup();
     _ = timeBeginPeriod(1);
+    defer _ = timeEndPeriod(1);
 
     const allocator = a.allocator;
 

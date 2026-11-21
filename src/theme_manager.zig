@@ -51,8 +51,13 @@ pub fn configFilePath(alloc: std.mem.Allocator, rel: []const u8) ?[]u8 {
 /// resolved relative to the executable's directory (see configFilePath).
 pub fn refreshThemeList(a: *App) void {
     const alloc = a.allocator;
-    for (a.themes.list) |t| alloc.free(t);
-    if (a.themes.list.len > 0) alloc.free(a.themes.list);
+    const old_list = a.themes.list;
+    if (old_list.len > 0 and a.palette.theme_list.ptr == old_list.ptr) {
+        a.palette.theme_list = &.{};
+    }
+    for (old_list) |t| alloc.free(t);
+    if (old_list.len > 0) alloc.free(old_list);
+    a.themes.list = &.{};
     var list = std.ArrayList([]u8).empty;
     // Closest first: themes/ ships next to the editor, so both
     // zig-editor/focused.exe and zig-editor/zig-out/bin/focused.exe find the
@@ -67,7 +72,9 @@ pub fn refreshThemeList(a: *App) void {
         const found = file_io.listFilesRecursive(alloc, @ptrCast(&wbuf), 1) catch continue;
         for (found) |f| {
             if (std.mem.endsWith(u8, f, ".focus-theme")) {
-                list.append(alloc, f) catch {};
+                list.append(alloc, f) catch {
+                    alloc.free(f);
+                };
             } else {
                 alloc.free(f);
             }
@@ -75,7 +82,11 @@ pub fn refreshThemeList(a: *App) void {
         alloc.free(found);
         if (list.items.len > 0) break;
     }
-    a.themes.list = list.toOwnedSlice(alloc) catch &.{};
+    a.themes.list = list.toOwnedSlice(alloc) catch blk: {
+        for (list.items) |item| alloc.free(item);
+        list.deinit(alloc);
+        break :blk &.{};
+    };
 }
 
 /// Apply a .focus-theme file and rebuild resources.

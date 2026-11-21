@@ -221,6 +221,7 @@ pub fn paint(a: *App, hdc: w.HDC) void {
         a.painter.scroll_frame_clean = false;
         a.painter.last_painted_px = -1;
         platform.invalidate(.{ .handle = a.window.hwnd });
+        return;
     }
     // Consume the pending invalidation; the default next paint is full
     // unless a new incremental request arrives first.

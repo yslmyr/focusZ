@@ -19,12 +19,9 @@ const asRenderTarget = text.asRenderTarget;
 const d2derr_recreate_target = render.d2derr_recreate_target;
 const forcedBackend = render.forcedBackend;
 
-/// Drop the D2D device chain and go back to the GDI+ backend. Used when a
-/// renderer turns out to be needed for external-DC drawing (see
-/// createForHdc); the app's main renderer never takes this path.
-pub fn revertToGdip(self: *Renderer) void {
-    self.destroyBackBuffer();
-    strips.releaseAll(self);
+/// Release every D2D/D3D/DXGI device-chain COM object on `self`. Safe on
+/// partially initialized chains and regardless of `self.backend`.
+pub fn releaseComDeviceObjects(self: *Renderer) void {
     if (self.strip_bmp_d2d) |b| comRelease(b);
     self.strip_bmp_d2d = null;
     if (self.strip_ctx) |x| comRelease(x);
@@ -43,6 +40,15 @@ pub fn revertToGdip(self: *Renderer) void {
     self.dxgi_dev = null;
     if (self.d3d_dev) |x| comRelease(x);
     self.d3d_dev = null;
+}
+
+/// Drop the D2D device chain and go back to the GDI+ backend. Used when a
+/// renderer turns out to be needed for external-DC drawing (see
+/// createForHdc); the app's main renderer never takes this path.
+pub fn revertToGdip(self: *Renderer) void {
+    self.destroyBackBuffer();
+    strips.releaseAll(self);
+    releaseComDeviceObjects(self);
     if (self.text_format) |f| comRelease(f);
     self.text_format = null;
     self.backend = .gdip;
@@ -91,20 +97,7 @@ pub fn releaseDeviceChain(self: *Renderer) void {
     }
     self.destroyBackBuffer();
     strips.releaseAll(self);
-    if (self.swapchain) |sc| comRelease(sc);
-    self.swapchain = null;
-    if (self.strip_ctx) |x| comRelease(x);
-    self.strip_ctx = null;
-    if (self.dctx) |x| comRelease(x);
-    self.dctx = null;
-    if (self.d2d_dev) |x| comRelease(x);
-    self.d2d_dev = null;
-    if (self.d3d_ctx) |x| comRelease(x);
-    self.d3d_ctx = null;
-    if (self.dxgi_dev) |x| comRelease(x);
-    self.dxgi_dev = null;
-    if (self.d3d_dev) |x| comRelease(x);
-    self.d3d_dev = null;
+    releaseComDeviceObjects(self);
 }
 
 /// Rebuild after device loss (TDR / driver update). D2D comes back when
@@ -155,6 +148,12 @@ pub fn tryInitD2d(self: *Renderer) void {
         if (hr != 0 or dev == null) return;
     }
     self.d3d_dev = dev;
+    var ok = false;
+    defer if (!ok) {
+        releaseComDeviceObjects(self);
+        self.backend = .gdip;
+    };
+
     var immediate: ?*gdip.ID3D11DeviceContext = null;
     dev.?.lpVtbl[0].GetImmediateContext.?(dev.?, &immediate);
     self.d3d_ctx = immediate;
@@ -184,20 +183,23 @@ pub fn tryInitD2d(self: *Renderer) void {
     asRenderTarget(ctx.?).lpVtbl[0].SetTextAntialiasMode.?(asRenderTarget(ctx.?), gdip.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     asRenderTarget(sctx.?).lpVtbl[0].SetTextAntialiasMode.?(asRenderTarget(sctx.?), gdip.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
+    // The app may already have sized a GDI+ back buffer (startup() runs
+    // before the first paint but after nothing guarantees ordering); destroy
+    // it while backend is still .gdip, then re-issue under D2D.
+    if (self.back_req_w > 0 and self.back_req_h > 0 and self.backend == .gdip) {
+        self.destroyBackBuffer();
+    }
     self.backend = .d2d;
 
-    // The app may already have sized a GDI+ back buffer (startup() runs
-    // before the first paint but after nothing guarantees ordering); that
-    // memory DC is useless to D2D, so re-issue the recorded request.
     if (self.back_req_w > 0 and self.back_req_h > 0) {
-        self.destroyBackBuffer();
         if (!self.resizeBackBuffer(self.back_req_dc, self.back_req_w, self.back_req_h)) {
-            self.backend = .gdip; // fall back whole, not half-switched
-            self.destroyBackBuffer();
+            self.revertToGdip(); // fall back whole, releasing D2D COM objects
             _ = self.resizeBackBuffer(self.back_req_dc, self.back_req_w, self.back_req_h);
+            ok = true;
             return;
         }
     }
+    ok = true;
 }
 
 /// The D2D frame surface. Windowed renderers draw on a canvas texture
@@ -456,6 +458,7 @@ pub fn readbackPixelsD2d(self: *Renderer, alloc: std.mem.Allocator) ![]u32 {
     var mapped = gdip.D2D1_MAPPED_RECT{ .pitch = 0, .bits = null };
     if (staging.?.lpVtbl[0].Map.?(staging, gdip.D2D1_MAP_OPTIONS_READ, &mapped) != 0)
         return error.ReadbackFailed;
+    defer _ = staging.?.lpVtbl[0].Unmap.?(staging);
 
     const pixels = try alloc.alloc(u32, @intCast(wpx * hpx));
     errdefer alloc.free(pixels);
@@ -466,7 +469,6 @@ pub fn readbackPixelsD2d(self: *Renderer, alloc: std.mem.Allocator) ![]u32 {
         const src_u32: [*]const u32 = @ptrCast(@alignCast(src_row));
         @memcpy(pixels[y * row ..][0..row], src_u32[0..row]);
     }
-    _ = staging.?.lpVtbl[0].Unmap.?(staging);
     return pixels;
 }
 

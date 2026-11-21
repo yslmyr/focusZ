@@ -118,6 +118,7 @@ pub const Renderer = struct {
     // A6 split: the D2D device chain lives in render/d2d.zig as plain fns
     // on Renderer, wired in as decl aliases (self.method() resolves
     // identically).
+    pub const releaseComDeviceObjects = @import("render/d2d.zig").releaseComDeviceObjects;
     pub const revertToGdip = @import("render/d2d.zig").revertToGdip;
     pub const endFrameDraw = @import("render/d2d.zig").endFrameDraw;
     pub const presentSwapchain = @import("render/d2d.zig").presentSwapchain;
@@ -564,27 +565,8 @@ pub const Renderer = struct {
         self.releaseResources();
         self.destroyBackBuffer();
         strips.releaseAll(self);
-        if (self.backend == .d2d) {
-            if (self.strip_bmp_d2d) |b| comRelease(b);
-            self.strip_bmp_d2d = null;
-            if (self.strip_ctx) |x| comRelease(x);
-            self.strip_ctx = null;
-            if (self.swapchain) |sc| comRelease(sc);
-            self.swapchain = null;
-            if (self.canvas_tex) |t| comRelease(t);
-            self.canvas_tex = null;
-            if (self.dctx) |x| comRelease(x);
-            self.dctx = null;
-            if (self.d2d_dev) |x| comRelease(x);
-            self.d2d_dev = null;
-            if (self.d3d_ctx) |x| comRelease(x);
-            self.d3d_ctx = null;
-            if (self.dxgi_dev) |x| comRelease(x);
-            self.dxgi_dev = null;
-            if (self.d3d_dev) |x| comRelease(x);
-            self.d3d_dev = null;
-            self.backend = .gdip;
-        }
+        self.releaseComDeviceObjects();
+        self.backend = .gdip;
         if (self.measure_graphics) |g| _ = gdip.GdipDeleteGraphics(g);
         if (self.graphics) |g| _ = gdip.GdipDeleteGraphics(g);
         if (self.token != 0) _ = gdip.GdiplusShutdown(self.token);
@@ -690,18 +672,28 @@ pub const Renderer = struct {
         var typo_fmt: ?*gdip.GpStringFormat = null;
         if (gdip.GdipStringFormatGetGenericTypographic(&typo_fmt) != gdip.Ok)
             return error.GdiplusFailed;
+        defer if (typo_fmt) |tf| {
+            _ = gdip.GdipDeleteStringFormat(tf);
+        };
         // Clone it so we can add MeasureTrailingSpaces WITHOUT mutating the
         // process-wide shared format. GDI+ ignores trailing whitespace when
         // measuring by default, which misplaced the caret after spaces/tabs.
         var fmt: ?*gdip.GpStringFormat = null;
         if (gdip.GdipCloneStringFormat(typo_fmt, &fmt) != gdip.Ok)
             return error.GdiplusFailed;
+        errdefer if (fmt) |f| {
+            _ = gdip.GdipDeleteStringFormat(f);
+        };
         _ = gdip.GdipSetStringFormatFlags(fmt, gdip.StringFormatFlagsMeasureTrailingSpaces);
 
         // Private collection with the embedded Fira Code TTF.
         var collection: ?*gdip.GpFontCollection = null;
         if (gdip.GdipNewPrivateFontCollection(&collection) != gdip.Ok)
             return error.GdiplusFailed;
+        errdefer if (collection) |c| {
+            var coll: ?*gdip.GpFontCollection = c;
+            _ = gdip.GdipDeletePrivateFontCollection(&coll);
+        };
         if (gdip.GdipPrivateAddMemoryFont(collection, @ptrCast(&text.cascadia_mono_ttf), @intCast(text.cascadia_mono_ttf.len)) != gdip.Ok)
             return error.GdiplusFailed;
 
@@ -716,6 +708,9 @@ pub const Renderer = struct {
             if (gdip.GdipCreateFontFamilyFromName(fallback_family, null, &family) != gdip.Ok)
                 return error.GdiplusFailed;
         }
+        defer if (family) |fam| {
+            _ = gdip.GdipDeleteFontFamily(fam);
+        };
 
         if (gdip.GdipCreateFont(family, font_size_px, gdip.FontStyleRegular, gdip.UnitPixel, &self.font) != gdip.Ok)
             return error.GdiplusFailed;
@@ -759,12 +754,10 @@ pub const Renderer = struct {
         _ = gdip.GdipGetEmHeight(family, gdip.FontStyleRegular, &em);
         _ = gdip.GdipGetCellAscent(family, gdip.FontStyleRegular, &ascent);
         _ = gdip.GdipGetCellDescent(family, gdip.FontStyleRegular, &descent);
-        if (family) |fam| _ = gdip.GdipDeleteFontFamily(fam);
 
-        const asc_desc: f32 = @as(f32, @floatFromInt(ascent)) + @as(f32, @floatFromInt(descent));
-        const em_f: f32 = @floatFromInt(em);
-        self.line_height = (asc_desc / em_f) * font_size_px * text.line_height_scale;
+        self.line_height = text.calcLineHeight(ascent, descent, em, font_size_px);
 
+        if (self.string_format) |old_sf| _ = gdip.GdipDeleteStringFormat(old_sf);
         self.string_format = fmt;
         self.font_collection = collection;
         // New font/format: all cached widths and rendered strips are stale.

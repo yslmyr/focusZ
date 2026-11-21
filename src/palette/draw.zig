@@ -55,14 +55,6 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
     const hpx: i32 = size.h;
     if (wpx <= 0 or hpx <= 0) return;
 
-    // 32bpp top-down DIB: the surface UpdateLayeredWindow composites with
-    // per-pixel alpha — the shadow margin stays transparent, the content
-    // panel is opaque. The platform owns the GDI objects and the
-    // premultiplied blit (same surface as the notify popup).
-    var surf = platform.LayeredSurface.create(self.hwnd, hdc, wpx, hpx) orelse return;
-    defer surf.destroy();
-
-    self.renderer.createForHdc(surf.mem) catch return;
     const scale = self.renderer.dpi_scale;
     const lh = self.renderer.line_height;
     const row_h = self.rowHeight();
@@ -72,6 +64,16 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
     const cw = @as(f32, @floatFromInt(wpx)) - 2.0 * inset;
     const ch = @as(f32, @floatFromInt(hpx)) - 2.0 * inset;
     if (cw <= 0 or ch <= 0) return;
+
+    // 32bpp top-down DIB: the surface UpdateLayeredWindow composites with
+    // per-pixel alpha — the shadow margin stays transparent, the content
+    // panel is opaque. The platform owns the GDI objects and the
+    // premultiplied blit (same surface as the notify popup).
+    var surf = platform.LayeredSurface.create(self.hwnd, hdc, wpx, hpx) orelse return;
+    defer surf.destroy();
+
+    self.renderer.createForHdc(surf.mem) catch return;
+    defer self.renderer.releaseGraphics();
 
     // Soft drop shadow: stacked low-alpha rounded rects expanding from the
     // content edge out to the margin (GDI+ has no blur, so focus's shader

@@ -71,14 +71,15 @@ pub const CreateOptions = struct {
 pub fn createWindow(o: CreateOptions) !Window {
     const hinstance = w.GetModuleHandleW(null);
 
-    // Debug-only dodge: LoadImageW's shared icon handles are not always 8-aligned,
-    // and Zig's safe-mode pointer casts assert alignment (the value is a real
-    // HICON at C level, so ReleaseFast is fine without).
-    const dbg = builtin.optimize == .debug;
-    const icon_big = w.LoadImageW(hinstance, @ptrFromInt(o.icon_resource), w.IMAGE_ICON, 0, 0, w.LR_DEFAULTSIZE);
-    const sm_w = w.GetSystemMetrics(w.SM_CXSMICON);
-    const sm_h = w.GetSystemMetrics(w.SM_CYSMICON);
-    const icon_small = w.LoadImageW(hinstance, @ptrFromInt(o.icon_resource), w.IMAGE_ICON, sm_w, sm_h, w.LR_SHARED);
+    // Safety-mode dodge: LoadImageW's shared icon handles are not always aligned
+    // for HICON's pointer type, and Zig's safety modes (.debug and .safe)
+    // assert pointer alignment in @alignCast (at the C level the value is an
+    // opaque Win32 handle, so .fast/.small can cast safely).
+    const safe_mode = builtin.mode == .debug or builtin.mode == .safe;
+    const sm_w = if (safe_mode) 0 else w.GetSystemMetrics(w.SM_CXSMICON);
+    const sm_h = if (safe_mode) 0 else w.GetSystemMetrics(w.SM_CYSMICON);
+    const icon_big = if (safe_mode) null else w.LoadImageW(hinstance, @ptrFromInt(o.icon_resource), w.IMAGE_ICON, 0, 0, w.LR_DEFAULTSIZE);
+    const icon_small = if (safe_mode) null else w.LoadImageW(hinstance, @ptrFromInt(o.icon_resource), w.IMAGE_ICON, sm_w, sm_h, w.LR_SHARED);
 
     const wc = w.WNDCLASSEXW{
         .cbSize = @sizeOf(w.WNDCLASSEXW),
@@ -88,8 +89,8 @@ pub fn createWindow(o: CreateOptions) !Window {
         .hCursor = w.LoadCursorW(null, @ptrFromInt(32512)), // IDC_ARROW (mingw token-paste macro is unusable)
         .lpszClassName = o.class_name,
         .hbrBackground = null,
-        .hIcon = if (dbg) null else @ptrCast(@alignCast(icon_big)),
-        .hIconSm = if (dbg) null else @ptrCast(@alignCast(icon_small)),
+        .hIcon = if (safe_mode) null else @ptrCast(@alignCast(icon_big)),
+        .hIconSm = if (safe_mode) null else @ptrCast(@alignCast(icon_small)),
         .cbClsExtra = 0,
         .cbWndExtra = 0,
         .lpszMenuName = null,
@@ -460,9 +461,13 @@ pub fn processExitCode(p: *const StdioProcess) ?u32 {
 /// The child-side handles are closed here (EOF semantics); our ends live
 /// in the returned struct. Null when pipes/process could not be created.
 pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioProcess {
+    return spawnStdioProcessImpl(command, working_dir) catch null;
+}
+
+fn spawnStdioProcessImpl(command: []const u8, working_dir: []const u8) !StdioProcess {
     const wchar_mod = @import("../wchar.zig");
     var cl_buf: [4096:0]u16 = undefined;
-    if ((wchar_mod.toUtf16Z(cl_buf[0..], command) catch null) == null) return null;
+    _ = try wchar_mod.toUtf16Z(cl_buf[0..], command);
     var dir_buf: [1024:0]u16 = undefined;
     var dir_ptr: ?[*:0]const u16 = null;
     if (working_dir.len > 0) {
@@ -480,17 +485,19 @@ pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioPro
     };
 
     const mk = struct {
-        fn pair(name_suffix: u32, inbound: bool, sec: *w.SECURITY_ATTRIBUTES) ?PipeEnds {
+        fn pair(name_suffix: u32, inbound: bool, sec: *w.SECURITY_ATTRIBUTES) !PipeEnds {
             const serial = pipe_serial2.fetchAdd(1, .monotonic);
             var name8: [96]u8 = undefined;
-            const name = std.fmt.bufPrint(&name8, "\\\\.\\pipe\\focusZ_lsp_{d}_{d}_{d}", .{ w.GetCurrentProcessId(), name_suffix, serial }) catch return null;
+            const name = try std.fmt.bufPrint(&name8, "\\\\.\\pipe\\focusZ_lsp_{d}_{d}_{d}", .{ w.GetCurrentProcessId(), name_suffix, serial });
             var name_buf: [96:0]u16 = undefined;
-            if ((wchar_mod.toUtf16Z(name_buf[0..], name) catch null) == null) return null;
+            _ = try wchar_mod.toUtf16Z(name_buf[0..], name);
             // The OUTBOUND (our stdin write) end is opened overlapped so
             // writePipe can bound its waits (review 2026-11-04 P0-2: a
             // live-but-stuck server must not freeze a writer forever).
             // The inbound read end stays a plain blocking pipe.
             const open_mode: u32 = if (inbound) w.PIPE_ACCESS_INBOUND else w.PIPE_ACCESS_OUTBOUND | w.FILE_FLAG_OVERLAPPED;
+            // Parent ends stay non-inheritable so child processes never hold
+            // duplicate pipe ends open and break EOF semantics.
             const server = w.CreateNamedPipeW(
                 @ptrCast(name_buf[0..].ptr),
                 open_mode,
@@ -499,25 +506,24 @@ pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioPro
                 64 * 1024,
                 64 * 1024,
                 0,
-                sec,
+                null,
             );
-            if (server == w.INVALID_HANDLE_VALUE or server == null) return null;
+            if (server == w.INVALID_HANDLE_VALUE or server == null) return error.Win32Failed;
+            errdefer _ = w.CloseHandle(server);
+            if (w.SetHandleInformation(server, w.HANDLE_FLAG_INHERIT, 0) == 0) return error.Win32Failed;
             const client_access: u32 = if (inbound) w.GENERIC_WRITE else w.GENERIC_READ;
             const client = createFileW(@ptrCast(name_buf[0..].ptr), client_access, 0, sec, w.OPEN_EXISTING, 0, null);
-            if (client == w.INVALID_HANDLE_VALUE or client == null) {
-                _ = w.CloseHandle(server);
-                return null;
-            }
+            if (client == w.INVALID_HANDLE_VALUE or client == null) return error.Win32Failed;
             return .{ .ours = server, .child = client };
         }
     };
 
-    const out = mk.pair(1, true, &sa) orelse return null; // child stdout -> us
+    const out = try mk.pair(1, true, &sa); // child stdout -> us
     errdefer {
         _ = w.CloseHandle(out.ours);
         _ = w.CloseHandle(out.child);
     }
-    const inp = mk.pair(2, false, &sa) orelse return null; // us -> child stdin
+    const inp = try mk.pair(2, false, &sa); // us -> child stdin
     errdefer {
         _ = w.CloseHandle(inp.ours);
         _ = w.CloseHandle(inp.child);
@@ -534,23 +540,22 @@ pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioPro
         .dwFlags = w.STARTF_USESTDHANDLES,
         .hStdInput = inp.child,
         .hStdOutput = out.child,
-        .hStdError = if (nul != w.INVALID_HANDLE_VALUE and nul != null) nul else out.child,
+        .hStdError = if (have_nul) nul else out.child,
     };
     var pi = w.PROCESS_INFORMATION{ .hProcess = null, .hThread = null, .dwProcessId = 0, .dwThreadId = 0 };
 
     // Kill the tree if the editor dies (same job-object guard as builds).
     const job = w.CreateJobObjectW(null, null);
-    if (job == w.INVALID_HANDLE_VALUE or job == null) return null;
+    if (job == w.INVALID_HANDLE_VALUE or job == null) return error.Win32Failed;
+    errdefer _ = w.CloseHandle(job);
     var ji = std.mem.zeroes(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
     ji.BasicLimitInformation.LimitFlags = w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (w.SetInformationJobObject(job, w.JobObjectExtendedLimitInformation, &ji, @sizeOf(w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
-        _ = w.CloseHandle(job);
-        return null;
+        return error.Win32Failed;
     }
 
     if (w.CreateProcessW(null, @ptrCast(&cl_buf), null, null, 1, w.CREATE_NO_WINDOW, null, dir_ptr, &si, &pi) == 0) {
-        _ = w.CloseHandle(job);
-        return null;
+        return error.Win32Failed;
     }
     if (w.AssignProcessToJobObject(job, pi.hProcess) == 0) {
         // Same race note as build_system: reap the exit code either way.
@@ -559,7 +564,7 @@ pub fn spawnStdioProcess(command: []const u8, working_dir: []const u8) ?StdioPro
     // Child-side ends are the child's now; close ours so EOF works.
     _ = w.CloseHandle(inp.child);
     _ = w.CloseHandle(out.child);
-    if (nul != w.INVALID_HANDLE_VALUE and nul != null) _ = w.CloseHandle(nul);
+    if (have_nul) _ = w.CloseHandle(nul);
     _ = w.CloseHandle(pi.hThread);
     return .{ .hproc = pi.hProcess, .hjob = job, .stdin_write = inp.ours, .stdout_read = out.ours };
 }
@@ -593,9 +598,11 @@ pub const lsp_notify_code: u32 = w.WM_APP + 7; // LSP diagnostics/hover arrived
 /// Opaque watcher state; the app layer owns one per distinct directory.
 pub const DirWatcher = struct {
     dir: w.HANDLE = null,
+    event: w.HANDLE = null,
+    stop_event: w.HANDLE = null,
     thread: ?std.Thread = null,
-    /// Set by stop(); the thread checks it after each wake.
-    stopping: bool = false,
+    /// Set by stop(); checked atomically before waiting and posting.
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     notify_hwnd: w.HWND = null,
     /// The watched directory's path (for matching events to slots).
     dir_path: [520:0]u16 = @splat(0),
@@ -603,22 +610,37 @@ pub const DirWatcher = struct {
     const buffer_len = 64 * 1024;
 
     fn threadMain(self: *DirWatcher) void {
-        var buf: [buffer_len]u8 = undefined;
-        var bytes: w.DWORD = 0;
-        while (!self.stopping) {
+        var buf: [buffer_len]u8 align(4) = undefined;
+        var ovl = std.mem.zeroes(w.OVERLAPPED);
+        const handles = [2]w.HANDLE{ self.event, self.stop_event };
+        while (!self.stopping.load(.acquire)) {
+            _ = w.ResetEvent(self.event);
+            ovl = std.mem.zeroes(w.OVERLAPPED);
+            ovl.hEvent = self.event;
             const ok = w.ReadDirectoryChangesW(
                 self.dir,
                 &buf,
                 buf.len,
                 0, // non-recursive: one dir covers its files (focus external_watcher model)
                 w.FILE_NOTIFY_CHANGE_FILE_NAME | w.FILE_NOTIFY_CHANGE_LAST_WRITE | w.FILE_NOTIFY_CHANGE_SIZE,
-                &bytes,
                 null,
+                &ovl,
                 null,
             );
-            if (ok == 0) return; // directory handle died (unplugged/removed)
+            if (ok == 0 and w.GetLastError() != w.ERROR_IO_PENDING) return; // directory handle died (unplugged/removed)
+
+            const rc = w.WaitForMultipleObjects(2, &handles, 0, w.INFINITE);
+            if (rc != w.WAIT_OBJECT_0 or self.stopping.load(.acquire)) {
+                _ = w.CancelIoEx(self.dir, &ovl);
+                var cancel_bytes: w.DWORD = 0;
+                _ = w.GetOverlappedResult(self.dir, &ovl, &cancel_bytes, 1);
+                return;
+            }
+            var bytes: w.DWORD = 0;
+            if (w.GetOverlappedResult(self.dir, &ovl, &bytes, 0) == 0) return;
+
             // Parse the FILE_NOTIFY_INFORMATION chain. Offsets are relative
-            // to the record start; a zero next-entry offset ends the batch.
+            // to the record start; a zero NextEntryOffset (at +0) ends the batch.
             // ANY action posts (the handler re-stats and filters): trying
             // to pre-filter actions here lost events — the E2E test showed
             // batches whose FIRST record was not MODIFIED and whose next
@@ -628,14 +650,14 @@ pub const DirWatcher = struct {
             while (off + 12 <= bytes) {
                 const name_len = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
                 if (off + 12 + name_len > bytes) break;
-                if (!posted) {
+                if (!posted and !self.stopping.load(.acquire)) {
                     if (self.notify_hwnd) |h| {
                         _ = w.PostMessageW(h, watch_notify_code, 0, 0);
                     }
                     posted = true; // one post per batch: the handler re-stats
                 }
-                const next = std.mem.readInt(u32, buf[off + 4 ..][0..4], .little);
-                if (next == 0) break;
+                const next = std.mem.readInt(u32, buf[off + 0 ..][0..4], .little);
+                if (next == 0 or next > bytes - off) break;
                 off += next;
             }
         }
@@ -645,7 +667,12 @@ pub const DirWatcher = struct {
 /// Start watching `dir_path_w` (a native UTF-16 directory path, no trailing
 /// slash). Returns null when the dir cannot be opened (network/removed).
 pub fn startDirWatcher(dir_path_w: []const u16, notify_hwnd: w.HWND) ?*DirWatcher {
-    const self = w_global_alloc.create(DirWatcher) catch return null;
+    return startDirWatcherImpl(dir_path_w, notify_hwnd) catch null;
+}
+
+fn startDirWatcherImpl(dir_path_w: []const u16, notify_hwnd: w.HWND) !*DirWatcher {
+    const self = try w_global_alloc.create(DirWatcher);
+    errdefer w_global_alloc.destroy(self);
     self.* = .{};
     self.notify_hwnd = notify_hwnd;
     const n = @min(dir_path_w.len, self.dir_path.len - 1);
@@ -662,25 +689,30 @@ pub fn startDirWatcher(dir_path_w: []const u16, notify_hwnd: w.HWND) ?*DirWatche
         null,
     );
     if (@intFromPtr(self.dir) == 0 or @intFromPtr(self.dir) == std.math.maxInt(usize)) {
-        w_global_alloc.destroy(self);
-        return null;
+        return error.Win32Failed;
     }
-    // The flags need an event association to not block CancelIoEx paths;
-    // plain blocking ReadDirectoryChangesW (null OVERLAPPED) is fine for
-    // the thread, and stop() closes the handle which fails the pending
-    // call on modern Windows.
-    self.thread = std.Thread.spawn(.{}, DirWatcher.threadMain, .{self}) catch {
-        _ = w.CloseHandle(self.dir);
-        w_global_alloc.destroy(self);
-        return null;
-    };
+    errdefer _ = w.CloseHandle(self.dir);
+
+    self.event = w.CreateEventW(null, 1, 0, null);
+    if (self.event == null) return error.Win32Failed;
+    errdefer _ = w.CloseHandle(self.event);
+
+    self.stop_event = w.CreateEventW(null, 1, 0, null);
+    if (self.stop_event == null) return error.Win32Failed;
+    errdefer _ = w.CloseHandle(self.stop_event);
+
+    self.thread = try std.Thread.spawn(.{}, DirWatcher.threadMain, .{self});
     return self;
 }
 
 pub fn stopDirWatcher(dw: *DirWatcher) void {
-    dw.stopping = true;
-    if (dw.dir != null) _ = w.CloseHandle(dw.dir); // fails the pending read; the thread exits
+    dw.stopping.store(true, .seq_cst);
+    if (dw.stop_event != null) _ = w.SetEvent(dw.stop_event);
+    if (dw.dir != null) _ = w.CancelIoEx(dw.dir, null);
     if (dw.thread) |t| t.join();
+    if (dw.dir != null) _ = w.CloseHandle(dw.dir);
+    if (dw.event != null) _ = w.CloseHandle(dw.event);
+    if (dw.stop_event != null) _ = w.CloseHandle(dw.stop_event);
     w_global_alloc.destroy(dw);
 }
 
@@ -950,6 +982,18 @@ pub fn testInputEnabled() bool {
     return test_input_enabled;
 }
 
+fn writeAllToHandle(handle: w.HANDLE, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const chunk: u32 = @intCast(@min(bytes.len - off, 1 << 30));
+        var written: w.DWORD = 0;
+        if (w.WriteFile(handle, bytes.ptr + off, chunk, &written, null) == 0) return false;
+        if (written == 0) return false;
+        off += written;
+    }
+    return true;
+}
+
 /// Overwrite `path` with `bytes`; false on any failure.
 pub fn writeFile(path: [*:0]const u16, bytes: []const u8) bool {
     const h = w.CreateFileW(
@@ -961,11 +1005,9 @@ pub fn writeFile(path: [*:0]const u16, bytes: []const u8) bool {
         w.FILE_ATTRIBUTE_NORMAL,
         null,
     );
-    if (h == w.INVALID_HANDLE_VALUE) return false;
+    if (h == w.INVALID_HANDLE_VALUE or h == null) return false;
     defer _ = w.CloseHandle(h);
-    var written: w.DWORD = 0;
-    _ = w.WriteFile(h, bytes.ptr, @intCast(bytes.len), &written, null);
-    return written == bytes.len;
+    return writeAllToHandle(h, bytes);
 }
 
 // ---- IME (input method) window anchoring ----
@@ -1493,31 +1535,29 @@ pub fn keyNameToVk(name: []const u8) ?u32 {
 /// inline in core files (theme_manager, actions, editor_manager).
 pub fn writeSmallFile(path_w: [*:0]const u16, bytes: []const u8) bool {
     const handle = w.CreateFileW(path_w, w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
-    if (handle == w.INVALID_HANDLE_VALUE) return false;
+    if (handle == w.INVALID_HANDLE_VALUE or handle == null) return false;
     defer _ = w.CloseHandle(handle);
-    var written: u32 = 0;
-    _ = w.WriteFile(handle, bytes.ptr, @intCast(bytes.len), &written, null);
-    return true;
+    return writeAllToHandle(handle, bytes);
 }
 
 /// GetSaveFileNameW wrapped whole: the platform owns the OPENFILENAMEW
-/// idiom (double-NUL filter list, wide buffers, OFN_OVERWRITEPROMPT) and
-/// the wide->UTF-8 conversion. Returns a heap path the caller owns, or
+/// idiom (double-NUL filter list, wide buffers, OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR)
+/// and the wide->UTF-8 conversion. Returns a heap path the caller owns, or
 /// null on cancel/failure.
 pub fn saveFileDialog(alloc: std.mem.Allocator, owner: Handle, default_name: []const u8) ?[]u8 {
     const wchar = @import("../wchar.zig");
     var file_buf: [1024]u16 = @splat(0);
     _ = wchar.toUtf16Z(file_buf[0..], default_name) catch return null;
-    var filter: [64]u16 = @splat(0);
-    _ = wchar.toUtf16Z(filter[0..], "All Files (*.*)") catch return null; // trailing zeros complete the double-NUL filter list
+    const filter = std.unicode.utf8ToUtf16LeStringLiteral("All Files (*.*)\x00*.*\x00\x00");
 
     var ofn = std.mem.zeroes(w.OPENFILENAMEW);
     ofn.lStructSize = @sizeOf(w.OPENFILENAMEW);
     ofn.hwndOwner = owner;
     ofn.lpstrFile = &file_buf;
     ofn.nMaxFile = file_buf.len;
-    ofn.lpstrFilter = &filter;
-    ofn.Flags = 0x2; // OFN_OVERWRITEPROMPT
+    ofn.lpstrFilter = filter.ptr;
+    ofn.nFilterIndex = 1;
+    ofn.Flags = 0x2 | 0x8; // OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
     if (w.GetSaveFileNameW(&ofn) == 0) return null; // cancelled
     var flen: usize = 0;
     while (flen < file_buf.len and file_buf[flen] != 0) flen += 1;

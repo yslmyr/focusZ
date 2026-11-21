@@ -225,6 +225,8 @@ fn createPipePair(inbound: bool, inherit_client: bool) !PipePair {
         .lpSecurityDescriptor = null,
         .bInheritHandle = 1,
     };
+    // Parent end (server) is ALWAYS non-inheritable; child end (client) is
+    // inheritable iff inherit_client is set (both stdout and stdin).
     const open_mode: u32 = if (inbound) w.PIPE_ACCESS_INBOUND | w.FILE_FLAG_OVERLAPPED else w.PIPE_ACCESS_OUTBOUND;
     const server = w.CreateNamedPipeW(
         @ptrCast(name_buf[0..].ptr),
@@ -234,21 +236,22 @@ fn createPipePair(inbound: bool, inherit_client: bool) !PipePair {
         8192,
         8192,
         0,
-        if (inbound) null else &sa,
+        null,
     );
-    if (server == w.INVALID_HANDLE_VALUE) return error.PipeCreateFailed;
+    if (server == w.INVALID_HANDLE_VALUE or server == null) return error.PipeCreateFailed;
     errdefer _ = platform.closeHandle(server);
+    if (w.SetHandleInformation(server, w.HANDLE_FLAG_INHERIT, 0) == 0) return error.PipeCreateFailed;
     const client_access: u32 = if (inbound) w.GENERIC_WRITE else w.GENERIC_READ;
     const client = platform.createFileW(
         @ptrCast(name_buf[0..].ptr),
         client_access,
         0,
-        if (inbound and inherit_client) &sa else null,
+        if (inherit_client) &sa else null,
         w.OPEN_EXISTING,
         0,
         null,
     );
-    if (client == w.INVALID_HANDLE_VALUE) return error.PipeConnectFailed;
+    if (client == w.INVALID_HANDLE_VALUE or client == null) return error.PipeConnectFailed;
     return .{ .ours = server, .child = client };
 }
 
@@ -611,4 +614,49 @@ test "c8: UTF-8 codepoint split across chunks is reassembled" {
     emitChunk(&work, euro[1..]); // remaining two bytes
     flushCarry(&work);
     try std.testing.expectEqualStrings("a\u{20AC}", work.pending.items);
+}
+
+test "createPipePair sets child inheritable and parent non-inheritable for both stdout and stdin" {
+    const out_pair = try createPipePair(true, true);
+    defer {
+        _ = platform.closeHandle(out_pair.ours);
+        _ = platform.closeHandle(out_pair.child);
+    }
+    const in_pair = try createPipePair(false, true);
+    defer {
+        _ = platform.closeHandle(in_pair.ours);
+        _ = platform.closeHandle(in_pair.child);
+    }
+    const no_inherit = try createPipePair(false, false);
+    defer {
+        _ = platform.closeHandle(no_inherit.ours);
+        _ = platform.closeHandle(no_inherit.child);
+    }
+
+    var flags: w.DWORD = 0;
+    try std.testing.expect(w.GetHandleInformation(out_pair.ours, &flags) != 0);
+    try std.testing.expectEqual(@as(w.DWORD, 0), flags & w.HANDLE_FLAG_INHERIT);
+    try std.testing.expect(w.GetHandleInformation(out_pair.child, &flags) != 0);
+    try std.testing.expect((flags & w.HANDLE_FLAG_INHERIT) != 0);
+
+    try std.testing.expect(w.GetHandleInformation(in_pair.ours, &flags) != 0);
+    try std.testing.expectEqual(@as(w.DWORD, 0), flags & w.HANDLE_FLAG_INHERIT);
+    try std.testing.expect(w.GetHandleInformation(in_pair.child, &flags) != 0);
+    try std.testing.expect((flags & w.HANDLE_FLAG_INHERIT) != 0);
+
+    try std.testing.expect(w.GetHandleInformation(no_inherit.ours, &flags) != 0);
+    try std.testing.expectEqual(@as(w.DWORD, 0), flags & w.HANDLE_FLAG_INHERIT);
+    try std.testing.expect(w.GetHandleInformation(no_inherit.child, &flags) != 0);
+    try std.testing.expectEqual(@as(w.DWORD, 0), flags & w.HANDLE_FLAG_INHERIT);
+
+    // Verify stdin pipe data flows ours -> child cleanly.
+    const msg = "ok";
+    var wn: w.DWORD = 0;
+    try std.testing.expect(w.WriteFile(in_pair.ours, msg.ptr, msg.len, &wn, null) != 0);
+    try std.testing.expectEqual(@as(w.DWORD, msg.len), wn);
+    var rbuf: [4]u8 = undefined;
+    var rn: w.DWORD = 0;
+    try std.testing.expect(w.ReadFile(in_pair.child, &rbuf, msg.len, &rn, null) != 0);
+    try std.testing.expectEqual(@as(w.DWORD, msg.len), rn);
+    try std.testing.expectEqualStrings(msg, rbuf[0..rn]);
 }

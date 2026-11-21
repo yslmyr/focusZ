@@ -27,6 +27,15 @@ pub const cascadia_mono_ttf = @embedFile("../assets/CascadiaMono.ttf");
 // font metrics by the same constant for the line grid.
 pub const line_height_scale: f32 = 1.2;
 
+/// Compute pixel line height from GDI+ font metrics, guarding em == 0 or
+/// degenerate metrics against NaN/Inf -> @intFromFloat UB.
+pub fn calcLineHeight(ascent: u16, descent: u16, em: u16, font_size_px: f32) f32 {
+    if (em == 0) return font_size_px * line_height_scale;
+    const asc_desc: f32 = @as(f32, @floatFromInt(ascent)) + @as(f32, @floatFromInt(descent));
+    if (asc_desc <= 0) return font_size_px * line_height_scale;
+    return (asc_desc / @as(f32, @floatFromInt(em))) * font_size_px * line_height_scale;
+}
+
 // Text-measurement cache sizing (see Renderer.measure_cache).
 pub const measure_cache_size: usize = 8192; // power of two
 pub const MeasureEntry = struct { hash: u64 = 0, width: f32 = 0 };
@@ -164,16 +173,28 @@ pub fn ensureGraphicsGlobals() bool {
     if (dw_factory == null) {
         var f: ?*gdip.IDWriteFactory = null;
         if (gdip.DWriteCreateFactory(gdip.DWRITE_FACTORY_TYPE_SHARED, &iid_id_write_factory, @ptrCast(&f)) != 0) return false;
+        const f2 = comQueryInterface(f.?, &iid_id_write_factory2, gdip.IDWriteFactory2);
+        const f3 = comQueryInterface(f.?, &iid_id_write_factory3, gdip.IDWriteFactory3) orelse {
+            if (f2) |x| comRelease(x);
+            comRelease(f.?);
+            return false;
+        };
+        const f5 = comQueryInterface(f.?, &iid_id_write_factory5, gdip.IDWriteFactory5) orelse {
+            comRelease(f3);
+            if (f2) |x| comRelease(x);
+            comRelease(f.?);
+            return false;
+        };
         dw_factory = f;
-        dw_factory2 = comQueryInterface(f.?, &iid_id_write_factory2, gdip.IDWriteFactory2);
-        dw_factory3 = comQueryInterface(f.?, &iid_id_write_factory3, gdip.IDWriteFactory3);
-        dw_factory5 = comQueryInterface(f.?, &iid_id_write_factory5, gdip.IDWriteFactory5);
-        if (dw_factory3 == null or dw_factory5 == null) return false;
+        dw_factory2 = f2;
+        dw_factory3 = f3;
+        dw_factory5 = f5;
     }
 
     if (d2d_factory1 == null) {
         var base: ?*gdip.ID2D1Factory = null;
         if (gdip.D2D1CreateFactory(gdip.D2D1_FACTORY_TYPE_SINGLE_THREADED, &gdip.IID_ID2D1Factory, null, @ptrCast(&base)) != 0) return false;
+        defer comRelease(base.?);
         d2d_factory1 = comQueryInterface(base.?, &gdip.IID_ID2D1Factory1, gdip.ID2D1Factory1);
         if (d2d_factory1 == null) return false;
     }
@@ -184,25 +205,33 @@ pub fn ensureGraphicsGlobals() bool {
         // too; DWrite needs no on-disk font file this way).
         var loader: ?*gdip.IDWriteInMemoryFontFileLoader = null;
         if (dw_factory5.?.lpVtbl[0].CreateInMemoryFontFileLoader.?(dw_factory5.?, &loader) != 0) return false;
-        mem_loader = loader;
+        var ok = false;
+        defer if (!ok) comRelease(loader.?);
         if (dw_factory.?.lpVtbl[0].RegisterFontFileLoader.?(dw_factory.?, @ptrCast(loader)) != 0) return false;
+        defer if (!ok) {
+            _ = dw_factory.?.lpVtbl[0].UnregisterFontFileLoader.?(dw_factory.?, @ptrCast(loader));
+        };
 
         var file: ?*gdip.IDWriteFontFile = null;
         // owner == null: DWrite keeps its own reference to @embedFile data,
         // which lives for the whole process (dwrite_3.h contract).
         if (loader.?.lpVtbl[0].CreateInMemoryFontFileReference.?(loader.?, dw_factory.?, cascadia_mono_ttf.ptr, @intCast(cascadia_mono_ttf.len), null, &file) != 0) return false;
+        defer comRelease(file.?);
 
         var builder: ?*gdip.IDWriteFontSetBuilder = null;
         if (dw_factory3.?.lpVtbl[0].CreateFontSetBuilder.?(dw_factory3.?, &builder) != 0) return false;
+        defer comRelease(builder.?);
         const builder1 = comQueryInterface(builder.?, &iid_id_write_font_set_builder1, gdip.IDWriteFontSetBuilder1) orelse return false;
+        defer comRelease(builder1);
         if (builder1.lpVtbl[0].AddFontFile.?(builder1, file) != 0) return false;
 
         var set: ?*gdip.IDWriteFontSet = null;
         if (builder.?.lpVtbl[0].CreateFontSet.?(builder.?, &set) != 0) return false;
+        defer comRelease(set.?);
 
         var coll: ?*gdip.IDWriteFontCollection1 = null;
         if (dw_factory3.?.lpVtbl[0].CreateFontCollectionFromFontSet.?(dw_factory3.?, set, &coll) != 0) return false;
-        dwrite_font_collection = coll;
+        defer if (!ok) comRelease(coll.?);
 
         // Find the family the collection actually registered (Fira Code's
         // RIBBI family for the Retina weight is "Fira Code Retina").
@@ -218,6 +247,10 @@ pub fn ensureGraphicsGlobals() bool {
             }
         }
         if (dwrite_family[0] == 0) return false;
+
+        mem_loader = loader;
+        dwrite_font_collection = coll;
+        ok = true;
 
         // The embedded collection covers Latin/code only; build the fallback
         // chain so CJK and emoji render through system fonts instead of tofu
@@ -731,4 +764,23 @@ test "toUtf16 guards small buffers, astral boundaries, and invalid UTF-8" {
     try std.testing.expectEqual(@as(u16, 0xFFFD), bad_out[2]);
     try std.testing.expectEqual(@as(u16, 'b'), bad_out[3]);
     try std.testing.expectEqual(@as(u16, 0), bad_out[4]);
+}
+
+test "calcLineHeight guards zero em and zero ascent+descent against NaN" {
+    const px: f32 = 18.0;
+    const z_em = calcLineHeight(0, 0, 0, px);
+    try std.testing.expect(!std.math.isNan(z_em));
+    try std.testing.expect(!std.math.isInf(z_em));
+    try std.testing.expectApproxEqAbs(px * line_height_scale, z_em, 0.001);
+    const z_em_nonzero_asc = calcLineHeight(1000, 200, 0, px);
+    try std.testing.expect(!std.math.isNan(z_em_nonzero_asc));
+    try std.testing.expect(!std.math.isInf(z_em_nonzero_asc));
+    try std.testing.expectApproxEqAbs(px * line_height_scale, z_em_nonzero_asc, 0.001);
+    const z_asc = calcLineHeight(0, 0, 2048, px);
+    try std.testing.expectApproxEqAbs(px * line_height_scale, z_asc, 0.001);
+
+    const normal = calcLineHeight(1900, 500, 2048, px);
+    const want = (@as(f32, 2400.0) / 2048.0) * px * line_height_scale;
+    try std.testing.expectApproxEqAbs(want, normal, 0.001);
+    try std.testing.expect(@as(i32, @intFromFloat(z_em)) > 0);
 }
