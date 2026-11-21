@@ -10,6 +10,9 @@
 const std = @import("std");
 
 const platform = @import("../platform/mod.zig");
+const i18n = @import("../i18n.zig");
+const num = @import("../num.zig");
+const SmallBuf = @import("../small_buf.zig").SmallBuf;
 const render = @import("../render.zig");
 const editor = @import("../editor.zig");
 const Editor = editor.Editor;
@@ -139,12 +142,13 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
     const row_f = (ty - a.workspace.editor.viewport.scroll_yoff) / lineHeight(
         a,
     );
-    const row_i: usize = @intFromFloat(@max(0.0, row_f));
+    const row_i: usize = num.clampInt(usize, row_f);
     var line: usize = undefined;
     var seg_base: usize = 0;
 
     if (a.layout.line_wrap) {
-        var line_buf: [8192]u8 = undefined;
+        var line_sb: SmallBuf(u8, 8192) = .{};
+        defer line_sb.deinit();
         // The scroll position IS an absolute visual row: row_i is the offset
         // within the visible window, so the clicked absolute row is
         // scroll_line + row_i; the wrap row table maps it back to (logical
@@ -155,9 +159,7 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         const hit = viewport.rowToLineSeg(a, abs_row);
         line = hit.line;
         var seg_starts0: [256]usize = undefined;
-        var heap0: ?[]u8 = null;
-        defer if (heap0) |hh| a.workspace.buffer.allocator.free(hh);
-        const content0 = a.workspace.buffer.lineContentBig(line, &line_buf, &heap0);
+        const content0 = a.workspace.buffer.lineContentInto(line, &line_sb);
         const nsegs = viewport.wrapSegments(a, content0, viewport.wrapTextWidth(a), &seg_starts0);
         const seg_idx = if (nsegs > 0) @min(hit.seg, nsegs - 1) else 0;
         seg_base = seg_starts0[seg_idx];
@@ -181,7 +183,10 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
                 return true;
             },
             'D' => if (!ev.mods.ctrl and !ev.mods.shift) {
-                a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch {};
+                a.workspace.editor.duplicateLinesBelow(a.workspace.buffer) catch |err| {
+                    platform.trace("editors duplicateLinesBelow failed: {}", .{err});
+                    a.notify.push(i18n.t(.n_op_failed));
+                };
                 editor_manager.afterEdit(a, hwnd);
                 return true;
             },
@@ -202,12 +207,18 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
                 return true;
             },
             w.VK_UP => if (!ev.mods.ctrl and !ev.mods.shift) {
-                a.workspace.editor.moveLines(a.workspace.buffer, true) catch {};
+                a.workspace.editor.moveLines(a.workspace.buffer, true) catch |err| {
+                    platform.trace("editors moveLines up failed: {}", .{err});
+                    a.notify.push(i18n.t(.n_op_failed));
+                };
                 editor_manager.afterEdit(a, hwnd);
                 return true;
             },
             w.VK_DOWN => if (!ev.mods.ctrl and !ev.mods.shift) {
-                a.workspace.editor.moveLines(a.workspace.buffer, false) catch {};
+                a.workspace.editor.moveLines(a.workspace.buffer, false) catch |err| {
+                    platform.trace("editors moveLines down failed: {}", .{err});
+                    a.notify.push(i18n.t(.n_op_failed));
+                };
                 editor_manager.afterEdit(a, hwnd);
                 return true;
             },
@@ -220,13 +231,13 @@ pub fn systemKeyFallback(a: *App, ev: input_mod.Event) bool {
 fn removeCursorAt(a: *App, ed: *Editor, idx: usize) void {
     const all = ed.allCursors();
     if (all.len <= 1 or idx >= all.len) return;
-    var stack: [64]editor.CursorPos = undefined;
-    var heap: ?[]editor.CursorPos = null;
-    defer if (heap) |h| a.allocator.free(h);
+    var out_sb: SmallBuf(editor.CursorPos, 64) = .{};
+    defer out_sb.deinit();
     const keep_len = all.len - 1;
-    const out: []editor.CursorPos = if (keep_len <= stack.len) stack[0..keep_len] else blk: {
-        heap = a.allocator.alloc(editor.CursorPos, keep_len) catch return;
-        break :blk heap.?;
+    const out = out_sb.ensure(a.allocator, keep_len) catch |err| {
+        platform.trace("editors removeCursorAt alloc failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+        return;
     };
     @memcpy(out[0..idx], all[0..idx]);
     @memcpy(out[idx..keep_len], all[idx + 1 ..]);
@@ -237,7 +248,10 @@ fn removeCursorAt(a: *App, ed: *Editor, idx: usize) void {
     ed.pushCursorHistory();
     ed.col_sel = null;
     ed.word_match_whole = null;
-    ed.setCursors(out, new_prim, new_foc) catch {};
+    ed.setCursors(out, new_prim, new_foc) catch |err| {
+        platform.trace("editors removeCursorAt setCursors failed: {}", .{err});
+        a.notify.push(i18n.t(.n_op_failed));
+    };
 }
 
 /// WM_LBUTTONDBLCLK: select the word under the pointer (Alt adds word cursor).
@@ -263,7 +277,10 @@ pub fn mouseDoubleClick(a: *App, ev: input_mod.Event) bool {
                 .anchor = r.start,
                 .desired_col = dcol,
                 .seq = ed.nextSeq(),
-            }, true) catch {};
+            }, true) catch |err| {
+                platform.trace("editors mouseDoubleClick addCursor failed: {}", .{err});
+                a.notify.push(i18n.t(.n_op_failed));
+            };
         } else {
             ed.setSingleSelection(r.start, r.end);
         }
@@ -372,7 +389,10 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
             .anchor = pos,
             .desired_col = ht.col,
             .seq = ed.nextSeq(),
-        }, true) catch {};
+        }, true) catch |err| {
+            platform.trace("editors mouseDown addCursor failed: {}", .{err});
+            a.notify.push(i18n.t(.n_op_failed));
+        };
         a.window.add_drag_anchor = pos;
         a.window.drag_mode = .add_drag;
         a.window.mouse_dragging = true;

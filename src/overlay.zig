@@ -13,6 +13,7 @@ const w = @import("c.zig").w;
 const highlight = @import("highlight.zig");
 const platform = @import("platform/mod.zig");
 const i18n = @import("i18n.zig");
+const SmallBuf = @import("small_buf.zig").SmallBuf;
 
 const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
@@ -206,7 +207,8 @@ pub fn overlayPaste(a: *App) void {
 pub fn findNextMatch(a: *App) void {
     if (a.overlay.find_len == 0) return;
     const needle = a.overlay.find_text[0..a.overlay.find_len];
-    var line_buf: [8192]u8 = undefined;
+    var line_sb: SmallBuf(u8, 8192) = .{};
+    defer line_sb.deinit();
 
     // Search after the current selection (so F3 advances past the hit).
     const search_origin = a.workspace.editor.primary().end();
@@ -216,9 +218,7 @@ pub fn findNextMatch(a: *App) void {
         var line_i = if (pass == 0) start_line else 0;
         const end_line = if (pass == 0) a.workspace.buffer.lineCount() else start_line;
         while (line_i < end_line) : (line_i += 1) {
-            var content_heap: ?[]u8 = null;
-            defer if (content_heap) |h| a.workspace.buffer.allocator.free(h);
-            const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
+            const content = a.workspace.buffer.lineContentInto(line_i, &line_sb);
             const from = if (pass == 0 and line_i == start_line)
                 a.workspace.buffer.byteToLineCol(search_origin).col
             else
@@ -316,7 +316,10 @@ pub fn replaceNext(a: *App) void {
             // nested begin/end group + injection at every cursor.
             a.workspace.editor.setSingleSelection(sel_start + sel_len, sel_start);
             a.workspace.editor.beginUndoGroup();
-            a.workspace.editor.insertText(repl) catch {};
+            a.workspace.editor.insertText(repl) catch |err| {
+                platform.trace("overlay replaceNext insertText failed: {}", .{err});
+                a.notify.push(i18n.t(.n_op_failed));
+            };
             a.workspace.editor.endUndoGroup();
         }
     }
@@ -338,12 +341,11 @@ pub fn replaceAll(a: *App) void {
     var starts: [1024]usize = undefined;
     var count: usize = 0;
     var match_overflow = false; // set when the scan BREAKS on capacity, not when it exactly fills
-    var line_buf: [8192]u8 = undefined;
+    var line_sb: SmallBuf(u8, 8192) = .{};
+    defer line_sb.deinit();
     var line_i: usize = 0;
     outer: while (line_i < buf.lineCount()) : (line_i += 1) {
-        var content_heap: ?[]u8 = null;
-        defer if (content_heap) |h| buf.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(line_i, &line_buf, &content_heap);
+        const content = buf.lineContentInto(line_i, &line_sb);
         var from: usize = 0;
         while (std.mem.indexOf(u8, content[from..], needle)) |idx| {
             if (count >= starts.len) {
@@ -398,7 +400,7 @@ pub fn replaceAll(a: *App) void {
     }
 }
 
-test "overlay findNextMatch and replaceAll free lineContentBig with buffer allocator" {
+test "overlay findNextMatch and replaceAll free lineContentInto SmallBuf with buffer allocator" {
     const t = std.testing;
     const Buffer = @import("buffer.zig").Buffer;
     const Editor = @import("editor.zig").Editor;

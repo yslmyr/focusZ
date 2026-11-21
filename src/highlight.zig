@@ -270,9 +270,9 @@ pub fn tokenizeLineLang(line: []const u8, lang: ?*const langs_data.Lang, out: []
     return n;
 }
 
-fn kindOf(line: []const u8, word: []const u8) TokenKind {
+fn kindOf(lang: ?*const langs_data.Lang, line: []const u8, word: []const u8) TokenKind {
     var toks: [64]Token = undefined;
-    const n = tokenizeLine(line, &toks);
+    const n = tokenizeLineLang(line, lang, &toks);
     for (toks[0..n]) |t| {
         if (std.mem.eql(u8, line[t.start .. t.start + t.len], word)) return t.kind;
     }
@@ -282,7 +282,7 @@ fn kindOf(line: []const u8, word: []const u8) TokenKind {
 test "keywords and strings" {
     const line = "const x = \"hello\"; // note";
     var toks: [16]Token = undefined;
-    const n = tokenizeLine(line, &toks);
+    const n = tokenizeLineLang(line, null, &toks);
     try std.testing.expect(n >= 4);
     try std.testing.expectEqual(TokenKind.keyword, toks[0].kind);
     // find the string token
@@ -298,7 +298,7 @@ test "keywords and strings" {
 test "numbers" {
     const line = "x = 42 + 0xFF;";
     var toks: [16]Token = undefined;
-    const n = tokenizeLine(line, &toks);
+    const n = tokenizeLineLang(line, null, &toks);
     var nums: usize = 0;
     for (toks[0..n]) |t| {
         if (t.kind == .number) nums += 1;
@@ -314,7 +314,7 @@ test "token count is bounded by out.len and spans are not lost" {
         @memcpy(line_buf[n .. n + 5], "x=1; ");
     }
     var toks: [8]Token = undefined;
-    const cnt = tokenizeLine(line_buf[0..n], &toks);
+    const cnt = tokenizeLineLang(line_buf[0..n], null, &toks);
     try std.testing.expect(cnt <= toks.len);
     // merged spans must still cover the whole line
     const covered = toks[cnt - 1].start + toks[cnt - 1].len;
@@ -323,41 +323,39 @@ test "token count is bounded by out.len and spans are not lost" {
 
 test "types, values and function calls" {
     const line = "const Buffer = make(42, null);";
-    try std.testing.expectEqual(TokenKind.keyword, kindOf(line, "const"));
-    try std.testing.expectEqual(TokenKind.type, kindOf(line, "Buffer"));
-    try std.testing.expectEqual(TokenKind.function, kindOf(line, "make"));
-    try std.testing.expectEqual(TokenKind.number, kindOf(line, "42"));
-    try std.testing.expectEqual(TokenKind.value, kindOf(line, "null"));
+    try std.testing.expectEqual(TokenKind.keyword, kindOf(null, line, "const"));
+    try std.testing.expectEqual(TokenKind.type, kindOf(null, line, "Buffer"));
+    try std.testing.expectEqual(TokenKind.function, kindOf(null, line, "make"));
+    try std.testing.expectEqual(TokenKind.number, kindOf(null, line, "42"));
+    try std.testing.expectEqual(TokenKind.value, kindOf(null, line, "null"));
 }
 
 test "builtin types, constants, attributes and modifiers" {
-    try std.testing.expectEqual(TokenKind.type, kindOf("var n: u32 = 0;", "u32"));
-    try std.testing.expectEqual(TokenKind.value, kindOf("const MAX_LEN = 8;", "MAX_LEN"));
-    try std.testing.expectEqual(TokenKind.attribute, kindOf("const f = @import(\"a\");", "@import"));
-    try std.testing.expectEqual(TokenKind.identifier, kindOf("foo = bar;", "bar"));
+    try std.testing.expectEqual(TokenKind.type, kindOf(null, "var n: u32 = 0;", "u32"));
+    try std.testing.expectEqual(TokenKind.value, kindOf(null, "const MAX_LEN = 8;", "MAX_LEN"));
+    try std.testing.expectEqual(TokenKind.attribute, kindOf(null, "const f = @import(\"a\");", "@import"));
+    try std.testing.expectEqual(TokenKind.identifier, kindOf(null, "foo = bar;", "bar"));
 
     // Language keywords win over the shared modifier list (Zig's pub stays a
     // keyword); words missing from the language's table become modifiers.
-    const prev = active_lang;
-    defer active_lang = prev;
-    active_lang = langs_data.detect("x.c");
-    try std.testing.expectEqual(TokenKind.modifier, kindOf("static int x;", "static"));
-    try std.testing.expectEqual(TokenKind.keyword, kindOf("if (x) return;", "if"));
-    active_lang = langs_data.detect("x.zig");
-    try std.testing.expectEqual(TokenKind.keyword, kindOf("pub const x = 1;", "pub"));
-    try std.testing.expectEqual(TokenKind.type, kindOf("var n: u32 = 0;", "u32"));
+    const c_lang = langs_data.detect("x.c");
+    try std.testing.expectEqual(TokenKind.modifier, kindOf(c_lang, "static int x;", "static"));
+    try std.testing.expectEqual(TokenKind.keyword, kindOf(c_lang, "if (x) return;", "if"));
+    const zig_lang = langs_data.detect("x.zig");
+    try std.testing.expectEqual(TokenKind.keyword, kindOf(zig_lang, "pub const x = 1;", "pub"));
+    try std.testing.expectEqual(TokenKind.type, kindOf(zig_lang, "var n: u32 = 0;", "u32"));
 }
 
 test "punctuation and operations are split into runs" {
     const line = "a.b = c + d;";
-    try std.testing.expectEqual(TokenKind.punctuation, kindOf(line, "."));
-    try std.testing.expectEqual(TokenKind.operation, kindOf(line, "="));
-    try std.testing.expectEqual(TokenKind.operation, kindOf(line, "+"));
-    try std.testing.expectEqual(TokenKind.punctuation, kindOf(line, ";"));
+    try std.testing.expectEqual(TokenKind.punctuation, kindOf(null, line, "."));
+    try std.testing.expectEqual(TokenKind.operation, kindOf(null, line, "="));
+    try std.testing.expectEqual(TokenKind.operation, kindOf(null, line, "+"));
+    try std.testing.expectEqual(TokenKind.punctuation, kindOf(null, line, ";"));
 }
 
 test "char literal and block comment" {
-    try std.testing.expectEqual(TokenKind.char_literal, kindOf("x = 'a';", "'a'"));
-    try std.testing.expectEqual(TokenKind.multiline_comment, kindOf("/* note */ x;", "/* note */"));
-    try std.testing.expectEqual(TokenKind.comment, kindOf("x; // note", "// note"));
+    try std.testing.expectEqual(TokenKind.char_literal, kindOf(null, "x = 'a';", "'a'"));
+    try std.testing.expectEqual(TokenKind.multiline_comment, kindOf(null, "/* note */ x;", "/* note */"));
+    try std.testing.expectEqual(TokenKind.comment, kindOf(null, "x; // note", "// note"));
 }

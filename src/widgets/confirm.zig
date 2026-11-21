@@ -4,6 +4,7 @@
 //! App-coupled orchestration (requestQuit / the answer routing / pointer
 //! handling against the painted layout) lives in widgets/dialog.zig, which
 //! imports this file and re-exports it.
+const std = @import("std");
 const input = @import("../input/input.zig");
 const i18n = @import("../i18n.zig");
 
@@ -128,38 +129,47 @@ pub fn GenericConfirmDialog(comptime Details: type) type {
 /// dialog): Close and Quit dialogs use the SAME buttons — the two copies
 /// drifted is how key handling bugs would hide (architecture review
 /// 2026-09-26, B5).
-/// Runtime button tables: labels localize (i18n), the logic fields
-/// (result/tone/key_codes) are fixed. refreshLabels() refills them after a
-/// language change; the arrays live for the process lifetime.
-var unsaved_buttons_buf: [3]Button = .{
-    // English defaults so a bare init paints valid buttons before the
-    // startup i18n pass (and in tests that never apply a language).
-    .{ .label = "Save", .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
-    .{ .label = "Don't Save", .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
-    .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
-};
+/// Comptime localized button tables: the logic fields (result/tone/key_codes)
+/// are fixed and key codes stay English-letter based in both languages;
+/// unsavedButtons() / conflictButtons() select the slice from `i18n.lang`.
+fn makeUnsavedButtons(comptime l: i18n.Lang) [3]Button {
+    return .{
+        .{ .label = i18n.tFor(l, .b_save), .result = .ok_to_all, .tone = .warning, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('S'), input.KeyCode.fromAscii('A') } },
+        .{ .label = i18n.tFor(l, .b_dont_save), .result = .no_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('D'), input.KeyCode.fromAscii('N') } },
+        .{ .label = i18n.tFor(l, .b_cancel), .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
+    };
+}
+
+const unsaved_buttons_en = makeUnsavedButtons(.en);
+const unsaved_buttons_zh = makeUnsavedButtons(.zh);
+
 pub fn unsavedButtons() []const Button {
-    return unsaved_buttons_buf[0..];
+    return switch (i18n.lang) {
+        .en => &unsaved_buttons_en,
+        .zh => &unsaved_buttons_zh,
+    };
 }
 
-var conflict_buttons_buf: [2]Button = .{
-    .{ .label = "Cancel", .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
-    .{ .label = "Overwrite", .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
-};
+fn makeConflictButtons(comptime l: i18n.Lang) [2]Button {
+    return .{
+        .{ .label = i18n.tFor(l, .b_cancel), .result = .cancel, .tone = .neutral, .key_codes = &.{ .escape, input.KeyCode.fromAscii('C') } },
+        .{ .label = i18n.tFor(l, .b_overwrite), .result = .ok_to_all, .tone = .destructive, .key_codes = &.{ input.KeyCode.fromAscii('Y'), input.KeyCode.fromAscii('O') } },
+    };
+}
+
+const conflict_buttons_en = makeConflictButtons(.en);
+const conflict_buttons_zh = makeConflictButtons(.zh);
+
 pub fn conflictButtons() []const Button {
-    return conflict_buttons_buf[0..];
+    return switch (i18n.lang) {
+        .en => &conflict_buttons_en,
+        .zh => &conflict_buttons_zh,
+    };
 }
 
-/// Refill every button label from the i18n table (startup + language
-/// switch). Key codes stay English-letter based in both languages — the
-/// mnemonic letters work regardless of the label's script.
-pub fn refreshLabels() void {
-    unsaved_buttons_buf[0].label = i18n.t(.b_save);
-    unsaved_buttons_buf[1].label = i18n.t(.b_dont_save);
-    unsaved_buttons_buf[2].label = i18n.t(.b_cancel);
-    conflict_buttons_buf[0].label = i18n.t(.b_cancel);
-    conflict_buttons_buf[1].label = i18n.t(.b_overwrite);
-}
+/// Temporary deprecated no-op stub kept until callers are removed after merge;
+/// unsavedButtons() and conflictButtons() now switch directly on `i18n.lang`.
+pub fn refreshLabels() void {}
 
 /// The button (if any) whose key map contains `key`.
 pub fn answerForKey(buttons: []const Button, key: input.KeyCode) ?Result {
@@ -225,3 +235,32 @@ pub const SaveConflictDialog = GenericConfirmDialog(SaveConflictDetails);
 
 /// Which dialog is on screen (for paint + hit-testing).
 pub const ActiveDialog = enum { none, close, quit, save_conflict };
+
+test "confirm button tables switch dynamically with i18n.lang" {
+    const prev_lang = i18n.lang;
+    defer i18n.lang = prev_lang;
+
+    i18n.lang = .en;
+    const ub_en = unsavedButtons();
+    try std.testing.expectEqual(@as(usize, 3), ub_en.len);
+    try std.testing.expectEqualStrings(i18n.tFor(.en, .b_save), ub_en[0].label);
+    try std.testing.expectEqualStrings(i18n.tFor(.en, .b_dont_save), ub_en[1].label);
+    try std.testing.expectEqualStrings(i18n.tFor(.en, .b_cancel), ub_en[2].label);
+    const cb_en = conflictButtons();
+    try std.testing.expectEqual(@as(usize, 2), cb_en.len);
+    try std.testing.expectEqualStrings(i18n.tFor(.en, .b_cancel), cb_en[0].label);
+    try std.testing.expectEqualStrings(i18n.tFor(.en, .b_overwrite), cb_en[1].label);
+
+    i18n.lang = .zh;
+    const ub_zh = unsavedButtons();
+    try std.testing.expectEqual(@as(usize, 3), ub_zh.len);
+    try std.testing.expectEqualStrings(i18n.tFor(.zh, .b_save), ub_zh[0].label);
+    try std.testing.expectEqualStrings(i18n.tFor(.zh, .b_dont_save), ub_zh[1].label);
+    try std.testing.expectEqualStrings(i18n.tFor(.zh, .b_cancel), ub_zh[2].label);
+    const cb_zh = conflictButtons();
+    try std.testing.expectEqual(@as(usize, 2), cb_zh.len);
+    try std.testing.expectEqualStrings(i18n.tFor(.zh, .b_cancel), cb_zh[0].label);
+    try std.testing.expectEqualStrings(i18n.tFor(.zh, .b_overwrite), cb_zh[1].label);
+    try std.testing.expectEqual(Result.ok_to_all, answerForKey(ub_zh, input.KeyCode.fromAscii('S')).?);
+    try std.testing.expectEqual(Result.cancel, answerForKey(cb_zh, .escape).?);
+}

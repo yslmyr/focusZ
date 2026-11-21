@@ -13,6 +13,8 @@ const Pane = app_mod.Pane;
 const SplitterAxis = app_mod.SplitterAxis;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
+const SmallBuf = @import("small_buf.zig").SmallBuf;
+const num = @import("num.zig");
 
 pub const PaneRect = struct { x: f32, y: f32, w: f32, h: f32 };
 
@@ -117,7 +119,7 @@ pub fn noteScrollActivity(a: *App) void {
     const freq = qpcFreqCached(
         a,
     );
-    const secs: u64 = @intFromFloat(1.0 * @as(f32, @floatFromInt(freq)));
+    const secs = num.clampInt(u64, 1.0 * @as(f32, @floatFromInt(freq)));
     a.viewport.sb_hold_until = qpcNow() + secs;
     a.viewport.sb_fade_active = false;
     // The frame pump keeps the paints flowing while the tween runs, the
@@ -150,7 +152,7 @@ pub fn maxScrollPx(a: *App) f32 {
 pub fn rowFromPx(a: *App, px: f32) usize {
     const lh = lineHeight(a);
     if (lh <= 0) return 0;
-    return @intFromFloat(@max(0.0, @floor(px / lh)));
+    return num.floorInt(usize, px / lh);
 }
 
 /// Snap the pixel scroll to app.workspace.editor.viewport.scroll_line and stop any tween. Runs from
@@ -284,7 +286,7 @@ pub fn scrollFromTrackY(a: *App, y: i32) void {
         a,
     );
     if (max_px > 0) {
-        a.workspace.editor.viewport.scroll_line = @intFromFloat(frac * max_px / lineHeight(
+        a.workspace.editor.viewport.scroll_line = num.clampInt(usize, frac * max_px / lineHeight(
             a,
         ));
         clampScroll(
@@ -478,9 +480,9 @@ pub fn visibleRows(a: *App) usize {
     // whole rows. Counting the full r.h overestimates by one: at max scroll
     // the last line's bottom overflows the pane and gets clipped, leaving
     // the second-to-last line as the bottom-most fully visible row.
-    return @intFromFloat(@max(1.0, (r.h - padTop(a)) / lineHeight(
+    return num.clampIntMin(usize, (r.h - padTop(a)) / lineHeight(
         a,
-    )));
+    ), 1);
 }
 
 /// Split one line's content into wrap-segment START offsets (byte offsets
@@ -581,16 +583,12 @@ pub fn ensureWrapTable(a: *App) usize {
     }
     const text_w = wrapTextWidth(a);
     var total: usize = 0;
-    var lb: [8192]u8 = undefined;
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
     var line: usize = 0;
     while (line < lines) : (line += 1) {
         a.layout.wrap_first_row[line] = total;
-        // Per-line heap scope: one lb_heap across the loop leaked every
-        // >8KB line's allocation except the last (architecture review
-        // 2026-09-23, P1 折行表长行泄漏).
-        var lb_heap: ?[]u8 = null;
-        defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
-        const content = a.workspace.buffer.lineContentBig(line, &lb, &lb_heap);
+        const content = a.workspace.buffer.lineContentInto(line, &lb);
         var starts: [256]usize = undefined;
         total += wrapSegments(a, content, text_w, &starts);
     }
@@ -677,10 +675,9 @@ pub fn jumpToLineNoAnchor(a: *App, line: usize) void {
 pub fn cursorAbsRow(a: *App, lc: anytype) usize {
     if (!a.layout.line_wrap) return lc.line;
     const base = lineStartRow(a, lc.line);
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
-    const content = a.workspace.buffer.lineContentBig(lc.line, &lb, &lb_heap);
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
+    const content = a.workspace.buffer.lineContentInto(lc.line, &lb);
     const text_w = wrapTextWidth(a);
     var starts: [256]usize = undefined;
     const nsegs = wrapSegments(a, content, text_w, &starts);
@@ -694,10 +691,9 @@ const WrapSeg = struct { start: usize, seg: usize, nsegs: usize, seg_len: usize 
 
 fn wrapSegOf(a: *App, line: usize, col: usize) WrapSeg {
     const text_w = wrapTextWidth(a);
-    var lb: [8192]u8 = undefined;
-    var lb_heap: ?[]u8 = null;
-    defer if (lb_heap) |h| a.workspace.buffer.allocator.free(h);
-    const content = a.workspace.buffer.lineContentBig(line, &lb, &lb_heap);
+    var lb: SmallBuf(u8, 8192) = .{};
+    defer lb.deinit();
+    const content = a.workspace.buffer.lineContentInto(line, &lb);
     var starts: [256]usize = undefined;
     const nsegs = wrapSegments(a, content, text_w, &starts);
     var k: usize = 0;
@@ -875,29 +871,23 @@ pub fn measurePrefix(a: *App, content: []const u8, n: usize) f32 {
 /// Measure width of line prefix up to byte offset col (from line start offset).
 pub fn measurePrefixBytes(a: *App, line_start: usize, col: usize) f32 {
     // Heap path past 8KB: the click mapping reads the whole line via
-    // lineContentBig, so caret/IME measurement must cover the same span or
+    // lineContentInto, so caret/IME measurement must cover the same span or
     // long-line clicks, caret drawing and horizontal follow disagree
     // (architecture review 2026-09-23, P1 >8KB 测量范围).
-    var buf: [8192]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| a.allocator.free(h);
-    const slice = if (col <= buf.len) a.workspace.buffer.copyRange(line_start, line_start + col, &buf) else blk: {
-        heap = a.allocator.alloc(u8, col) catch {
-            var end = @min(line_start + buf.len, a.workspace.buffer.len);
-            while (end > line_start and end < a.workspace.buffer.len and (a.workspace.buffer.at(end) & 0xC0) == 0x80) {
-                end -= 1;
-            }
-            break :blk a.workspace.buffer.copyRange(line_start, end, &buf);
-        };
-        break :blk a.workspace.buffer.copyRange(line_start, line_start + col, heap.?);
+    var sb: SmallBuf(u8, 8192) = .{};
+    defer sb.deinit();
+    const slice = if (sb.ensure(a.allocator, col)) |dst|
+        a.workspace.buffer.copyRange(line_start, line_start + col, dst)
+    else |_| blk: {
+        var end = @min(line_start + sb.stack.len, a.workspace.buffer.len);
+        while (end > line_start and end < a.workspace.buffer.len and (a.workspace.buffer.at(end) & 0xC0) == 0x80) {
+            end -= 1;
+        }
+        break :blk a.workspace.buffer.copyRange(line_start, end, &sb.stack);
     };
-    var w16: [8192]u16 = undefined;
-    var w16_heap: ?[]u16 = null;
-    defer if (w16_heap) |h| a.allocator.free(h);
-    const w16_dst: []u16 = if (slice.len + 1 <= w16.len) w16[0..] else blk: {
-        w16_heap = a.allocator.alloc(u16, slice.len + 1) catch break :blk w16[0..];
-        break :blk w16_heap.?;
-    };
+    var w16_sb: SmallBuf(u16, 8192) = .{};
+    defer w16_sb.deinit();
+    const w16_dst = w16_sb.ensureLossy(a.allocator, slice.len + 1);
     const n16 = render.toUtf16(slice, w16_dst);
     return a.renderer.measureUtf16(w16_dst, n16);
 }
@@ -942,10 +932,9 @@ pub fn lineByteToX(a: *App, line: usize, col_byte: usize) f32 {
     const buf = a.workspace.buffer;
     if (buf.lineCount() == 0) return 0.0;
     const clamped_line = @min(line, buf.lineCount() - 1);
-    var line_buf: [8192]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| buf.allocator.free(h);
-    const content = buf.lineContentBig(clamped_line, &line_buf, &heap);
+    var line_sb: SmallBuf(u8, 8192) = .{};
+    defer line_sb.deinit();
+    const content = buf.lineContentInto(clamped_line, &line_sb);
     const col = snapUtf8Boundary(content, col_byte);
     if (col == 0) return 0.0;
     if (hasMeasurer(a)) {
@@ -970,22 +959,16 @@ pub fn xToLineByteFrom(a: *App, line: usize, base_col: usize, target_x: f32) usi
     const buf = a.workspace.buffer;
     if (buf.lineCount() == 0) return 0;
     const clamped_line = @min(line, buf.lineCount() - 1);
-    var line_buf: [8192]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| buf.allocator.free(h);
-    const content = buf.lineContentBig(clamped_line, &line_buf, &heap);
+    var line_sb: SmallBuf(u8, 8192) = .{};
+    defer line_sb.deinit();
+    const content = buf.lineContentInto(clamped_line, &line_sb);
     const base = snapUtf8Boundary(content, base_col);
     if (target_x <= 0.0) return base;
 
     if (hasMeasurer(a)) {
-        var w16: [8192]u16 = undefined;
-        var w16_heap: ?[]u16 = null;
-        defer if (w16_heap) |hh| a.allocator.free(hh);
-        const w16_dst: []u16 = if (content.len + 1 <= w16.len) w16[0..] else blk: {
-            const hh = a.allocator.alloc(u16, content.len + 1) catch break :blk w16[0..];
-            w16_heap = hh;
-            break :blk hh;
-        };
+        var w16_sb: SmallBuf(u16, 8192) = .{};
+        defer w16_sb.deinit();
+        const w16_dst = w16_sb.ensureLossy(a.allocator, content.len + 1);
         const n16 = render.toUtf16(content, w16_dst);
         var byte_pos: usize = base;
         var i: usize = 0;
@@ -1044,13 +1027,9 @@ pub fn applyColumnBox(a: *App, st: editor_mod.ColumnBoxState) void {
         }
     }
     const count = l1 - l0 + 1;
-    var stack: [64]editor_mod.CursorPos = undefined;
-    var heap: ?[]editor_mod.CursorPos = null;
-    defer if (heap) |h| a.allocator.free(h);
-    const out: []editor_mod.CursorPos = if (count <= stack.len) stack[0..count] else blk: {
-        heap = a.allocator.alloc(editor_mod.CursorPos, count) catch return;
-        break :blk heap.?;
-    };
+    var out_sb: SmallBuf(editor_mod.CursorPos, 64) = .{};
+    defer out_sb.deinit();
+    const out = out_sb.ensure(a.allocator, count) catch return;
     for (0..count) |i| {
         const ln = l0 + i;
         const line_start = buf.lineColToByte(ln, 0);
@@ -1100,10 +1079,9 @@ pub fn columnSelectStep(a: *App, dir: ColumnDir) void {
         },
         .left => {
             const cur_col = xToLineByte(a, st.active_line, st.active_px);
-            var line_buf: [8192]u8 = undefined;
-            var heap: ?[]u8 = null;
-            defer if (heap) |h| buf.allocator.free(h);
-            const content = buf.lineContentBig(st.active_line, &line_buf, &heap);
+            var line_sb: SmallBuf(u8, 8192) = .{};
+            defer line_sb.deinit();
+            const content = buf.lineContentInto(st.active_line, &line_sb);
             const end_x = lineByteToX(a, st.active_line, content.len);
             if (st.active_px > end_x + adv * 0.5) {
                 st.active_px = @max(0.0, st.active_px - adv);
@@ -1114,10 +1092,9 @@ pub fn columnSelectStep(a: *App, dir: ColumnDir) void {
         },
         .right => {
             const cur_col = xToLineByte(a, st.active_line, st.active_px);
-            var line_buf: [8192]u8 = undefined;
-            var heap: ?[]u8 = null;
-            defer if (heap) |h| buf.allocator.free(h);
-            const content = buf.lineContentBig(st.active_line, &line_buf, &heap);
+            var line_sb: SmallBuf(u8, 8192) = .{};
+            defer line_sb.deinit();
+            const content = buf.lineContentInto(st.active_line, &line_sb);
             if (cur_col < content.len) {
                 const clen = std.unicode.utf8ByteSequenceLength(content[cur_col]) catch 1;
                 const next_col = @min(content.len, cur_col + clen);
@@ -1126,12 +1103,11 @@ pub fn columnSelectStep(a: *App, dir: ColumnDir) void {
                 const l0 = @min(st.anchor_line, st.active_line);
                 const l1 = @max(st.anchor_line, st.active_line);
                 var box_max_x = lineByteToX(a, st.active_line, content.len);
+                var lb2: SmallBuf(u8, 8192) = .{};
+                defer lb2.deinit();
                 var ln = l0;
                 while (ln <= l1) : (ln += 1) {
-                    var lb2: [8192]u8 = undefined;
-                    var hp2: ?[]u8 = null;
-                    defer if (hp2) |h| buf.allocator.free(h);
-                    const c2 = buf.lineContentBig(ln, &lb2, &hp2);
+                    const c2 = buf.lineContentInto(ln, &lb2);
                     box_max_x = @max(box_max_x, lineByteToX(a, ln, c2.len));
                 }
                 if (st.active_px + 0.5 < box_max_x) {
@@ -1188,7 +1164,7 @@ test "pane splitter geometry exposes an adjustable split ratio" {
     }
 }
 
-test "viewport lineContentBig frees use buffer allocator and xToLineByteFrom handles >8KB lines" {
+test "viewport SmallBuf lineContentInto frees use buffer allocator and xToLineByteFrom handles >8KB lines" {
     const t = std.testing;
     const Buffer = @import("buffer.zig").Buffer;
     const Editor = editor_mod.Editor;
@@ -1228,7 +1204,7 @@ test "viewport lineContentBig frees use buffer allocator and xToLineByteFrom han
     a.window.client_w = 400;
     a.window.client_h = 400;
 
-    // Exercise every lineContentBig path in viewport.zig with distinct buf_alloc vs a.allocator.
+    // Exercise every SmallBuf + lineContentInto path in viewport.zig with distinct buf_alloc vs a.allocator.
     const px = lineByteToX(a, 0, 8500);
     try t.expectApproxEqAbs(@as(f32, 8500.0 * 8.0), px, 0.01);
     try t.expectEqual(@as(usize, 8500), xToLineByteFrom(a, 0, 0, px));

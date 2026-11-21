@@ -10,6 +10,8 @@ const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
 const CursorPos = @import("../editor.zig").CursorPos;
 const DeleteDir = Editor.DeleteDir;
+const SmallBuf = @import("../small_buf.zig").SmallBuf;
+const linops = @import("linops.zig");
 /// Multi-cursor helper routines operating on Editor's unified dynamic cursor slice.
 pub fn sortDescByCursor(list: []CursorPos) void {
     std.mem.sort(CursorPos, list, {}, struct {
@@ -68,28 +70,16 @@ pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const 
         }
     }
 
-    var deltas_stack: [64]isize = undefined;
-    var seqs_stack: [64]u64 = undefined;
-    var cursors_stack: [64]CursorPos = undefined;
-    var deltas_heap: ?[]isize = null;
-    var seqs_heap: ?[]u64 = null;
-    var cursors_heap: ?[]CursorPos = null;
-    defer if (deltas_heap) |h| self.allocator.free(h);
-    defer if (seqs_heap) |h| self.allocator.free(h);
-    defer if (cursors_heap) |h| self.allocator.free(h);
+    var deltas_sb: SmallBuf(isize, 64) = .{};
+    defer deltas_sb.deinit();
+    var seqs_sb: SmallBuf(u64, 64) = .{};
+    defer seqs_sb.deinit();
+    var cursors_sb: SmallBuf(CursorPos, 64) = .{};
+    defer cursors_sb.deinit();
 
-    const deltas: []isize = if (n <= 64) deltas_stack[0..n] else blk: {
-        deltas_heap = try self.allocator.alloc(isize, n);
-        break :blk deltas_heap.?;
-    };
-    const orig_seqs: []u64 = if (n <= 64) seqs_stack[0..n] else blk: {
-        seqs_heap = try self.allocator.alloc(u64, n);
-        break :blk seqs_heap.?;
-    };
-    const next_cursors: []CursorPos = if (n <= 64) cursors_stack[0..n] else blk: {
-        cursors_heap = try self.allocator.alloc(CursorPos, n);
-        break :blk cursors_heap.?;
-    };
+    const deltas = try deltas_sb.ensure(self.allocator, n);
+    const orig_seqs = try seqs_sb.ensure(self.allocator, n);
+    const next_cursors = try cursors_sb.ensure(self.allocator, n);
 
     const old_primary_seq = self.primary().seq;
     const old_focus_seq = self.focusCursor().seq;
@@ -173,13 +163,9 @@ pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const 
 pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
     const src = self.allCursors();
     const n = src.len;
-    var plans_stack: [64]CursorEditPlan = undefined;
-    var plans_heap: ?[]CursorEditPlan = null;
-    defer if (plans_heap) |h| self.allocator.free(h);
-    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
-        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
-        break :blk plans_heap.?;
-    };
+    var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
+    defer plans_sb.deinit();
+    const plans = try plans_sb.ensure(self.allocator, n);
     for (src, 0..) |cp, i| {
         const s = cp.start();
         const e = cp.end();
@@ -200,13 +186,9 @@ pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
 pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
     const src = self.allCursors();
     const n = src.len;
-    var plans_stack: [64]CursorEditPlan = undefined;
-    var plans_heap: ?[]CursorEditPlan = null;
-    defer if (plans_heap) |h| self.allocator.free(h);
-    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
-        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
-        break :blk plans_heap.?;
-    };
+    var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
+    defer plans_sb.deinit();
+    const plans = try plans_sb.ensure(self.allocator, n);
     for (src, 0..) |cp, i| {
         if (!cp.isEmpty()) {
             const s = cp.start();
@@ -253,13 +235,9 @@ pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
 fn deleteWordsAcrossCursors(self: *Editor, buf: *const Buffer, dir: DeleteDir) !void {
     const src = self.allCursors();
     const n = src.len;
-    var plans_stack: [64]CursorEditPlan = undefined;
-    var plans_heap: ?[]CursorEditPlan = null;
-    defer if (plans_heap) |h| self.allocator.free(h);
-    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
-        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
-        break :blk plans_heap.?;
-    };
+    var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
+    defer plans_sb.deinit();
+    const plans = try plans_sb.ensure(self.allocator, n);
     for (src, 0..) |cp, i| {
         if (!cp.isEmpty()) {
             const s = cp.start();
@@ -345,10 +323,8 @@ fn overlapsOtherCursor(all: []const CursorPos, start: usize, end: usize, skip_id
 fn scanRangeNextMatch(self: *const Editor, buf: *const Buffer, text: []const u8, range_start: usize, range_end: usize) ?usize {
     if (text.len == 0 or range_end <= range_start or range_end - range_start < text.len) return null;
     if (std.mem.indexOfScalar(u8, text, '\n') == null) {
-        var line_buf: [16384]u8 = undefined;
-        var heap: ?[]u8 = null;
-        var heap_cap: usize = 0;
-        defer if (heap) |h| self.allocator.free(h);
+        var line_sb: SmallBuf(u8, 16384) = .{};
+        defer line_sb.deinit();
 
         const start_line = buf.byteToLineCol(range_start).line;
         const end_line = buf.byteToLineCol(range_end - 1).line;
@@ -356,19 +332,8 @@ fn scanRangeNextMatch(self: *const Editor, buf: *const Buffer, text: []const u8,
         while (line_i <= end_line) : (line_i += 1) {
             const lstart = buf.lineColToByte(line_i, 0);
             const need = buf.lineLenNoNewline(line_i) + 1;
-            const content = if (need > line_buf.len) blk: {
-                if (need > heap_cap) {
-                    if (heap) |h| {
-                        self.allocator.free(h);
-                        heap = null;
-                        heap_cap = 0;
-                    }
-                    const new_heap = self.allocator.alloc(u8, need) catch break :blk buf.lineSlice(line_i, &line_buf);
-                    heap = new_heap;
-                    heap_cap = need;
-                }
-                break :blk buf.lineSlice(line_i, heap.?[0..need]);
-            } else buf.lineSlice(line_i, &line_buf);
+            const dst = line_sb.ensureLossy(self.allocator, need);
+            const content = buf.lineSlice(line_i, dst);
 
             const lo = if (line_i == start_line) range_start - lstart else 0;
             const hi = if (line_i == end_line) @min(content.len, range_end - lstart) else content.len;
@@ -456,10 +421,9 @@ pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
     }
 
     const fc = self.focusCursor();
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, fc.start(), fc.end(), &tmp, &heap);
+    var tmp: SmallBuf(u8, 16384) = .{};
+    defer tmp.deinit();
+    const text = linops.copyRangeInto(self, buf, fc.start(), fc.end(), &tmp);
     if (text.len == 0) return;
 
     if (self.word_match_whole == null) self.word_match_whole = false;
@@ -489,7 +453,7 @@ pub fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_
 fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) void {
     self.col_sel = null;
     self.pushCursorHistory();
-    const spans = @import("linops.zig").collectMergedLineSpans(self, buf, self.allocator) catch return;
+    const spans = linops.collectMergedLineSpans(self, buf, self.allocator) catch return;
     defer self.allocator.free(spans);
 
     var out: std.ArrayListUnmanaged(CursorPos) = .empty;
@@ -516,6 +480,7 @@ fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) voi
         if (out.items.len >= ed.max_cursors) break;
     }
     if (out.items.len == 0) return;
+    // Best-effort cursor placement: on OOM, existing cursors remain intact.
     self.setCursors(out.items, 0, out.items.len - 1) catch {};
 }
 
@@ -645,10 +610,9 @@ pub fn moveSelectionToNextWord(self: *Editor, buf: *const Buffer) !void {
         return;
     }
     self.pushCursorHistory();
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, hi_cp.start(), hi_cp.end(), &tmp, &heap);
+    var tmp: SmallBuf(u8, 16384) = .{};
+    defer tmp.deinit();
+    const text = linops.copyRangeInto(self, buf, hi_cp.start(), hi_cp.end(), &tmp);
     if (text.len == 0) return;
 
     if (self.word_match_whole == null) self.word_match_whole = false;
@@ -694,10 +658,9 @@ pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
         self.word_match_whole = false;
     }
 
-    var tmp: [16384]u8 = undefined;
-    var heap: ?[]u8 = null;
-    defer if (heap) |h| self.allocator.free(h);
-    const text = self.copyRangeBig(buf, pat_start, pat_end, &tmp, &heap);
+    var tmp: SmallBuf(u8, 16384) = .{};
+    defer tmp.deinit();
+    const text = linops.copyRangeInto(self, buf, pat_start, pat_end, &tmp);
     if (text.len == 0) return;
 
     var matches: std.ArrayListUnmanaged(CursorPos) = .empty;
@@ -738,13 +701,9 @@ pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
     if (!self.isMultiCursor()) return;
     const all = self.allCursors();
     const n = all.len;
-    var cols_stack: [64]usize = undefined;
-    var cols_heap: ?[]usize = null;
-    defer if (cols_heap) |h| self.allocator.free(h);
-    const cols: []usize = if (n <= 64) cols_stack[0..n] else blk: {
-        cols_heap = try self.allocator.alloc(usize, n);
-        break :blk cols_heap.?;
-    };
+    var cols_sb: SmallBuf(usize, 64) = .{};
+    defer cols_sb.deinit();
+    const cols = try cols_sb.ensure(self.allocator, n);
     var max_col: usize = 0;
     for (all, 0..) |cp, i| {
         cols[i] = buf.byteToLineCol(cp.cursor).col;
@@ -758,13 +717,9 @@ pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
     defer self.allocator.free(spaces);
     @memset(spaces, ' ');
 
-    var plans_stack: [64]CursorEditPlan = undefined;
-    var plans_heap: ?[]CursorEditPlan = null;
-    defer if (plans_heap) |h| self.allocator.free(h);
-    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
-        plans_heap = try self.allocator.alloc(CursorEditPlan, n);
-        break :blk plans_heap.?;
-    };
+    var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
+    defer plans_sb.deinit();
+    const plans = try plans_sb.ensure(self.allocator, n);
     for (all, 0..) |cp, i| {
         const pad = max_col - cols[i];
         plans[i] = .{
