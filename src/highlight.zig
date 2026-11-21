@@ -5,12 +5,6 @@
 const std = @import("std");
 const langs_data = @import("langs_data.zig");
 
-/// DEPRECATED global kept for the highlight tests' save/restore idiom; the
-/// production path passes the language EXPLICITLY per buffer (see
-/// Buffer.lang) — a global cannot represent split panes with different
-/// languages (architecture review 2026-09-23, P2 语言状态).
-pub var active_lang: ?*const langs_data.Lang = null;
-
 // Token model lives in the bottom-layer token.zig (render.zig classifies
 // colors without importing the tokenizer; architecture review 2026-09-26,
 // A5). Re-exported here for the tokenizer's users.
@@ -121,14 +115,8 @@ fn followedByParen(line: []const u8, from: usize) bool {
     return j < line.len and line[j] == '(';
 }
 
-/// Tokenize one line. Returns the number of tokens written to out.
+/// Tokenize one line with an explicit language (per-document state).
 /// Adjacent normal runs are merged into single tokens.
-pub fn tokenizeLine(line: []const u8, out: []Token) usize {
-    return tokenizeLineLang(line, active_lang, out);
-}
-
-/// Tokenize with an EXPLICIT language (the per-document state; the global
-/// above only backs this compatibility wrapper).
 pub fn tokenizeLineLang(line: []const u8, lang: ?*const langs_data.Lang, out: []Token) usize {
     var n: usize = 0;
     var i: usize = 0;

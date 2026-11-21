@@ -483,7 +483,7 @@ pub fn measureUtf16(self: anytype, buf: []const u16, n: usize) f32 {
         if (self.cache_alloc.alloc(MeasureEntry, measure_cache_size)) |cache| {
             @memset(cache, .{});
             self.measure_cache = cache;
-        } else |_| {}
+        } else |_| {} // best-effort cache alloc; measure directly on OOM
     }
     if (self.measure_cache.len > 0 and self.measure_cache[slot].hash == h) return self.measure_cache[slot].width;
 

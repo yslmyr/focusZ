@@ -442,20 +442,6 @@ pub const Buffer = struct {
         return out[0..n];
     }
 
-    /// Copy logical range [start, end) into out. Returns the copied slice.
-    /// Line content without the trailing newline; lines longer than `stack`
-    /// fall back to a heap copy from the Buffer's own allocator (free
-    /// `heap.*` with the same allocator when non-null). The single
-    /// stack/heap reader shared by paint, hit-testing and wrap navigation
-    /// (architecture review 2026-09-23: paint.lineContentBig and
-    /// viewport.wrapLineContent were hand-copied twins).
-    pub fn lineContentBig(self: *const Buffer, line: usize, stack: []u8, heap: *?[]u8) []const u8 {
-        const need = self.lineLenNoNewline(line);
-        if (need <= stack.len) return self.lineSlice(line, stack);
-        heap.* = self.allocator.alloc(u8, need) catch return self.lineSlice(line, stack);
-        return self.lineSlice(line, heap.*.?);
-    }
-
     /// Read line content (no trailing newline) using a SmallBuf(u8, N) backed by
     /// the Buffer's own allocator so cleanup never mismatches allocators.
     pub fn lineContentInto(self: *const Buffer, line: usize, buf: anytype) []const u8 {

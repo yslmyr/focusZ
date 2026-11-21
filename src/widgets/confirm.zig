@@ -167,10 +167,6 @@ pub fn conflictButtons() []const Button {
     };
 }
 
-/// Temporary deprecated no-op stub kept until callers are removed after merge;
-/// unsavedButtons() and conflictButtons() now switch directly on `i18n.lang`.
-pub fn refreshLabels() void {}
-
 /// The button (if any) whose key map contains `key`.
 pub fn answerForKey(buttons: []const Button, key: input.KeyCode) ?Result {
     for (buttons) |b| {
