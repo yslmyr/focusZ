@@ -53,10 +53,11 @@ pub fn caretPrefixWidth(a: *App, lc: anytype, col: usize) f32 {
         var lb: SmallBuf(u8, 8192) = .{};
         defer lb.deinit();
         const content = a.workspace.buffer.lineContentInto(lc.line, &lb);
-        var seg_starts: [256]usize = undefined;
-        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
+        var seg_buf: SmallBuf(usize, 256) = .{};
+        defer seg_buf.deinit();
+        const seg_starts = viewport.wrapSegmentsInto(a, content, text_w, &seg_buf);
         var k: usize = 0;
-        while (k + 1 < nsegs and seg_starts[k + 1] <= col) k += 1;
+        while (k + 1 < seg_starts.len and seg_starts[k + 1] <= col) k += 1;
         from_col = seg_starts[k];
     }
     return measurePrefixBytes(a, line_start + from_col, col - from_col);

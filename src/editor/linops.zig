@@ -36,10 +36,12 @@ pub fn copyRangeBig(self: *Editor, buf: *const Buffer, start: usize, end: usize,
 }
 
 /// Copy [start, end) from the buffer into a `SmallBuf(u8, N)` backed by `self.allocator`.
-pub fn copyRangeInto(self: *Editor, buf: *const Buffer, start: usize, end: usize, sb: anytype) []const u8 {
-    const dst = sb.ensure(self.allocator, end - start) catch
-        @panic("out of memory copying a large edit range ");
-    return buf.copyRange(start, end, dst);
+pub fn copyRangeInto(self: *Editor, buf: *const Buffer, start: usize, end: usize, sb: anytype) ![]const u8 {
+    const s = @min(start, buf.len);
+    const e = @min(end, buf.len);
+    const need = if (e > s) e - s else 0;
+    const dst = try sb.ensure(self.allocator, need);
+    return buf.copyRange(s, e, dst);
 }
 
 /// Line text of the line containing pos (with newline), for
@@ -171,7 +173,7 @@ pub fn duplicateLinesBelow(self: *Editor, buf: *const Buffer) !void {
 
         var tmp: SmallBuf(u8, 16384) = .{};
         defer tmp.deinit();
-        const text = copyRangeInto(self, buf, block_start, block_end, &tmp);
+        const text = try copyRangeInto(self, buf, block_start, block_end, &tmp);
         if (text.len == 0 and !has_trailing_nl) continue;
 
         if (need_leading_nl == 1) try self.insertAt(block_end, "\n");
@@ -226,7 +228,7 @@ pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
 
             var tmp_b: SmallBuf(u8, 16384) = .{};
             defer tmp_b.deinit();
-            const b_text = copyRangeInto(self, buf, b_start, b_end, &tmp_b);
+            const b_text = try copyRangeInto(self, buf, b_start, b_end, &tmp_b);
 
             if (has_trailing_nl) {
                 const owned_b = try self.allocator.dupe(u8, b_text);
@@ -237,7 +239,7 @@ pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
                 var tmp_a: SmallBuf(u8, 16384) = .{};
                 defer tmp_a.deinit();
                 const a_no_nl_end = if (b_start > a_start) b_start - 1 else a_start;
-                const a_text = copyRangeInto(self, buf, a_start, a_no_nl_end, &tmp_a);
+                const a_text = try copyRangeInto(self, buf, a_start, a_no_nl_end, &tmp_a);
                 const owned_b = try self.allocator.dupe(u8, b_text);
                 defer self.allocator.free(owned_b);
                 const owned_a = try self.allocator.dupe(u8, a_text);
@@ -270,7 +272,7 @@ pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
 
             var tmp_c: SmallBuf(u8, 16384) = .{};
             defer tmp_c.deinit();
-            const c_text = copyRangeInto(self, buf, c_start, c_end, &tmp_c);
+            const c_text = try copyRangeInto(self, buf, c_start, c_end, &tmp_c);
             const owned_c = try self.allocator.dupe(u8, c_text);
             defer self.allocator.free(owned_c);
 
@@ -282,7 +284,7 @@ pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
                 var tmp_b: SmallBuf(u8, 16384) = .{};
                 defer tmp_b.deinit();
                 const b_no_nl_end = if (c_start > b_start) c_start - 1 else b_start;
-                const b_text = copyRangeInto(self, buf, b_start, b_no_nl_end, &tmp_b);
+                const b_text = try copyRangeInto(self, buf, b_start, b_no_nl_end, &tmp_b);
                 const owned_b = try self.allocator.dupe(u8, b_text);
                 defer self.allocator.free(owned_b);
                 try self.deleteRangeRecorded(b_start, c_end);
@@ -691,7 +693,7 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
         if (!cp.isEmpty()) {
             const s = cp.start();
             const e = cp.end();
-            const text = copyRangeInto(self, buf, s, e, &tmp);
+            const text = try copyRangeInto(self, buf, s, e, &tmp);
             const has_inner_pair = text.len >= 4 and std.mem.startsWith(u8, text, "/*") and std.mem.endsWith(u8, text, "*/");
             const has_outer_pair = !has_inner_pair and s >= min_allowed_del + 2 and e + 2 <= buf.len and
                 buf.atByte(s - 2) == '/' and buf.atByte(s - 1) == '*' and
@@ -778,7 +780,7 @@ pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
                 const cl = found_close.?;
                 const inner_s = op + 2;
                 const inner_len = cl - inner_s;
-                const inner_text = copyRangeInto(self, buf, inner_s, cl, &tmp);
+                const inner_text = try copyRangeInto(self, buf, inner_s, cl, &tmp);
                 const off = pool.items.len;
                 try pool.appendSlice(self.allocator, inner_text);
                 spans[i] = .{ .off = off, .len = inner_len };
@@ -951,7 +953,7 @@ fn applyCaseTransform(self: *Editor, buf: *const Buffer, forced_mode: ?CaseMode)
         }
         const s = cp.start();
         const e = cp.end();
-        const text = copyRangeInto(self, buf, s, e, &tmp);
+        const text = try copyRangeInto(self, buf, s, e, &tmp);
         const off = pool.items.len;
         try pool.resize(self.allocator, off + text.len);
         transformCaseSlice(text, pool.items[off .. off + text.len], forced_mode);
@@ -1074,7 +1076,7 @@ pub fn sortLines(self: *Editor, buf: *const Buffer) !void {
         const block_end = buf.lineColToByte(sp.l2, std.math.maxInt(usize));
         var tmp: SmallBuf(u8, 16384) = .{};
         defer tmp.deinit();
-        const text = copyRangeInto(self, buf, block_start, block_end, &tmp);
+        const text = try copyRangeInto(self, buf, block_start, block_end, &tmp);
         if (text.len == 0) continue;
 
         var lines = std.ArrayList([]const u8).empty;
@@ -1095,6 +1097,10 @@ pub fn sortLines(self: *Editor, buf: *const Buffer) !void {
         }
         try self.deleteRangeRecorded(block_start, block_end);
         try self.insertAt(block_start, out.items);
+    }
+    for (cs) |*c| {
+        c.cursor = Editor.clampPosToBuffer(buf, c.cursor);
+        c.anchor = Editor.clampPosToBuffer(buf, c.anchor);
     }
     try self.setCursors(cs, orig_primary, orig_focus);
     self.normalizeCursors();
@@ -1324,9 +1330,9 @@ test "copyRangeInto and copyRangeBig free previous heap buffer across multi-curs
     {
         var sb: SmallBuf(u8, 16384) = .{};
         defer sb.deinit();
-        const s1 = copyRangeInto(&editor, &buf, 0, big1.len, &sb);
+        const s1 = try copyRangeInto(&editor, &buf, 0, big1.len, &sb);
         try std.testing.expectEqual(big1.len, s1.len);
-        const s2 = copyRangeInto(&editor, &buf, big1.len + 1, initial.len, &sb);
+        const s2 = try copyRangeInto(&editor, &buf, big1.len + 1, initial.len, &sb);
         try std.testing.expectEqual(big2.len, s2.len);
     }
 
@@ -1456,4 +1462,77 @@ test "autoindentRegion compares byte columns against indent_level * 4" {
         var out: [128]u8 = undefined;
         try std.testing.expectEqualStrings("fn main() {\n    a();\n    b();\n    c();\n}\n", buf.copyRange(0, buf.len, &out));
     }
+}
+
+test "sortLines clamps restored cursors and anchors to valid UTF-8 codepoint boundaries" {
+    const alloc = std.testing.allocator;
+    // "中\nzzzz": line 0 = "中\n" (bytes 0..4), line 1 = "zzzz" (bytes 4..8).
+    // Cursor at line 1 col 2 = abs byte 6 ("zz|zz").
+    // After sort -> "zzzz\n中": "zzzz\n" = bytes 0..5, '中' = bytes 5..8 (0xE4 0xB8 0xAD).
+    // Abs byte 6 would land on continuation byte 0xB8; clamping snaps back to byte 5 (0xE4).
+    {
+        var buf = try Buffer.init(alloc, "中\nzzzz");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, 6);
+        try editor.sortLines(&buf);
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("zzzz\n中", buf.copyRange(0, buf.len, &out));
+        const p = editor.primary();
+        try std.testing.expectEqual(@as(usize, 5), p.cursor);
+        try std.testing.expect((buf.at(p.cursor) & 0xC0) != 0x80);
+        try std.testing.expectEqual(@as(u8, 0xE4), buf.at(p.cursor));
+        // Typing at the clamped position keeps valid UTF-8.
+        editor.setSinglePos(p.cursor);
+        try editor.insertText("x");
+        const after = buf.copyRange(0, buf.len, &out);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(after));
+        try std.testing.expectEqualStrings("zzzz\nx中", after);
+    }
+    // Reversed selection (anchor at byte 6) and multi-cursor must also clamp both endpoints.
+    {
+        var buf = try Buffer.init(alloc, "中\nzzzz");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(6, 0);
+        try editor.sortLines(&buf);
+        try std.testing.expectEqual(@as(usize, 5), editor.primary().anchor);
+        try std.testing.expectEqual(@as(usize, 0), editor.primary().cursor);
+    }
+    {
+        var buf = try Buffer.init(alloc, "中\nzzzz");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        const cs = [_]ed.CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 },
+            .{ .cursor = 6, .anchor = 6, .seq = 2 },
+        };
+        try editor.setCursors(&cs, 1, 1);
+        try editor.sortLines(&buf);
+        try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+        try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].cursor);
+        try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].anchor);
+    }
+}
+
+test "copyRangeInto returns OutOfMemory instead of panicking and handles inverted range" {
+    const alloc = std.testing.allocator;
+    const big = try alloc.alloc(u8, 17_000);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    var buf = try Buffer.init(alloc, big);
+    defer buf.deinit();
+    var editor = Editor.init(std.testing.failing_allocator, &buf);
+    defer editor.deinit();
+
+    var sb: SmallBuf(u8, 16384) = .{};
+    defer sb.deinit();
+    // >16KB copy fails cleanly with OutOfMemory (no @panic).
+    try std.testing.expectError(error.OutOfMemory, copyRangeInto(&editor, &buf, 0, big.len, &sb));
+    // Inverted range returns empty slice without allocating or underflowing.
+    const empty = try copyRangeInto(&editor, &buf, 100, 10, &sb);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
 }

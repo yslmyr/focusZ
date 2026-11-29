@@ -27,6 +27,9 @@ test {
     _ = @import("input/input.zig");
     _ = @import("input/keymap.zig");
     _ = @import("viewport.zig");
+    _ = @import("projects.zig");
+    _ = @import("search.zig");
+    _ = @import("palette/filter.zig");
     _ = @import("lsp/protocol.zig");
     _ = @import("lsp/client.zig");
     _ = @import("lsp/e2e.zig");

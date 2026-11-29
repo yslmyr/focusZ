@@ -455,6 +455,11 @@ fn runMonitored(work: *ThreadWork, command: []const u8, working_dir: []const u8,
     return result;
 }
 
+fn recordPhaseResult(work: *ThreadWork, res: PhaseResult) void {
+    if (res == .killed) work.killed = true;
+    if (res == .timed_out) work.timed_out = true;
+}
+
 /// Build thread entry (focus: build_threadproc). Runs the build phase, then
 /// (only on success) the run phase. Posts WM_APP_BUILD_DONE as its LAST act —
 /// the UI thread joins and frees `work` on receipt.
@@ -466,6 +471,7 @@ pub fn threadMain(work: *ThreadWork) void {
         const h = std.fmt.bufPrint(&hdr, "> {s}\n", .{work.build_command}) catch "> build\n";
         emit(work, h);
         const res = runMonitored(work, work.build_command, work.build_working_dir, work.timeout_ms, &work.build_exit_code);
+        recordPhaseResult(work, res);
         if (res != .exited or work.build_exit_code != 0) {
             work.elapsed_ms = platform.nowTicks() - t0;
             _ = platform.postMessage(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
@@ -476,7 +482,8 @@ pub fn threadMain(work: *ThreadWork) void {
         var hdr: [4200]u8 = undefined;
         const h = std.fmt.bufPrint(&hdr, "\n> {s}\n", .{work.run_command}) catch "\n> run\n";
         emit(work, h);
-        _ = runMonitored(work, work.run_command, work.run_working_dir, -1, &work.run_exit_code);
+        const res = runMonitored(work, work.run_command, work.run_working_dir, -1, &work.run_exit_code);
+        recordPhaseResult(work, res);
     }
     work.elapsed_ms = platform.nowTicks() - t0;
     _ = platform.postMessage(work.hwnd, WM_APP_BUILD_DONE, 0, 0);
@@ -661,4 +668,62 @@ test "createPipePair sets child inheritable and parent non-inheritable for both 
     try std.testing.expect(w.ReadFile(in_pair.child, &rbuf, msg.len, &rn, null) != 0);
     try std.testing.expectEqual(@as(w.DWORD, msg.len), rn);
     try std.testing.expectEqualStrings(msg, rbuf[0..rn]);
+}
+
+test "P2-14: recordPhaseResult sets killed and timed_out flags and threadMain records run_exit_code" {
+    const alloc = std.testing.allocator;
+
+    var work_k = ThreadWork{
+        .alloc = alloc,
+        .hwnd = null,
+        .name = &.{},
+        .build_command = &.{},
+        .build_working_dir = &.{},
+        .run_command = &.{},
+        .run_working_dir = &.{},
+        .timeout_ms = -1,
+    };
+    recordPhaseResult(&work_k, .exited);
+    try std.testing.expect(!work_k.killed);
+    try std.testing.expect(!work_k.timed_out);
+    recordPhaseResult(&work_k, .killed);
+    try std.testing.expect(work_k.killed);
+    try std.testing.expect(!work_k.timed_out);
+
+    var work_t = ThreadWork{
+        .alloc = alloc,
+        .hwnd = null,
+        .name = &.{},
+        .build_command = &.{},
+        .build_working_dir = &.{},
+        .run_command = &.{},
+        .run_working_dir = &.{},
+        .timeout_ms = 50,
+    };
+    recordPhaseResult(&work_t, .timed_out);
+    try std.testing.expect(!work_t.killed);
+    try std.testing.expect(work_t.timed_out);
+
+    const bc = try alloc.dupe(u8, "cmd.exe /c exit 0");
+    defer alloc.free(bc);
+    const rc = try alloc.dupe(u8, "cmd.exe /c exit 7");
+    defer alloc.free(rc);
+    var work_run = ThreadWork{
+        .alloc = alloc,
+        .hwnd = null,
+        .name = &.{},
+        .build_command = bc,
+        .build_working_dir = &.{},
+        .run_command = rc,
+        .run_working_dir = &.{},
+        .timeout_ms = 5000,
+    };
+    defer work_run.pending.deinit(alloc);
+    const th = try std.Thread.spawn(.{}, threadMain, .{&work_run});
+    th.join();
+    try std.testing.expect(!work_run.killed);
+    try std.testing.expect(!work_run.timed_out);
+    try std.testing.expect(!work_run.launch_failed);
+    try std.testing.expectEqual(@as(u32, 0), work_run.build_exit_code);
+    try std.testing.expectEqual(@as(u32, 7), work_run.run_exit_code);
 }

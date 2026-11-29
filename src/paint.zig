@@ -175,11 +175,15 @@ pub fn paint(a: *App, hdc: w.HDC) void {
     // pump (WM_TIMER 2) advances the tween; paint only renders current state.
     a.viewport.sb_needs_repaint = false; // recomputed by the pane's scrollbar draw
 
-    // Advance the tween BEFORE rendering: frames are time-based (qpc), so a
-    // paint that arrives late — WM_TIMER is the lowest-priority message and
-    // input bursts coalesce it — still shows the elapsed-correct position
-    // instead of backtracking under the timer's feet.
+    // Advance active scroll tweens / hold scroll BEFORE rendering so both
+    // vertical and horizontal scroll offsets match the frame clock.
+    const prev_x = a.workspace.editor.viewport.scroll_x;
+    if (a.viewport.hold_scroll_dir != .none) _ = viewport.updateHoldSmoothScroll(a);
     if (a.workspace.editor.viewport.scroll_anim_active) _ = updateScrollTween(a);
+    if (viewport.updateScrollXTween(a) or a.workspace.editor.viewport.scroll_x != prev_x) {
+        a.painter.scroll_frame_clean = false;
+        a.painter.need_full = true;
+    }
 
     // Persistent back buffer: scroll ticks recompose the active pane;
     // other state changes render the full frame into it, and
@@ -207,13 +211,7 @@ pub fn paint(a: *App, hdc: w.HDC) void {
         a.painter.last_painted_px = a.workspace.editor.viewport.scroll_px;
     }
 
-    // Interactive frames (the incremental paths: scroll tween, scrollbar drag,
-    // scrollbar fade) present WITHOUT waiting for vblank: the 10ms frame pump
-    // already paces them, and blocking there only adds latency. Measured with
-    // FOCUSZ_FRAME_DUMP off (its 14.5MB/frame write dominates any A9 number):
-    // present p50 0.58ms with sync 0, frame dt p50 15.3ms / 65fps.
-    const animated = rendered_incrementally or a.workspace.editor.viewport.scroll_anim_active or
-        a.viewport.sb_dragging or a.viewport.sb_fade_active;
+    const animated = rendered_incrementally or viewport.isAnimating(a) or a.viewport.sb_dragging;
     if (!a.renderer.present(hdc, wpx, hpx, animated)) {
         // D2D device lost and recovery left no working surface: force a
         // full repaint next tick through whatever backend survived.
@@ -221,6 +219,7 @@ pub fn paint(a: *App, hdc: w.HDC) void {
         a.painter.invalidated = true;
         a.painter.scroll_frame_clean = false;
         a.painter.last_painted_px = -1;
+        a.window.redraw_requested = true;
         platform.invalidate(.{ .handle = a.window.hwnd });
         return;
     }
@@ -230,6 +229,7 @@ pub fn paint(a: *App, hdc: w.HDC) void {
     a.painter.inc_pending = .none;
     a.painter.need_full = false;
     a.painter.scroll_frame_clean = true; // back buffer matches current state
+    if (viewport.isAnimating(a)) a.window.redraw_requested = true;
     dumpFrame(a, wpx, hpx); // FOCUSZ_FRAME_DUMP: no-op unless set
 }
 
@@ -282,7 +282,15 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
         a.layout.draw_h = saved_h;
     }
 
-    drawPaneSplitters(a);
+    // Each pane draws its own clipped portion of the splitters inside
+    // drawPaneBody so incremental scroll bands stay pixel-exact; for a 3-pane
+    // 2x2 grid, also paint the splitter edge inside the empty 4th quadrant.
+    if (paneCount(a) == 3) {
+        const q = paneRect(a, 3);
+        a.renderer.pushClip(q.x, q.y, q.w, q.h);
+        defer a.renderer.popClip();
+        pane.drawPaneSplitters(a);
+    }
 
     // Build panel + status bar.
     {
@@ -305,30 +313,12 @@ pub fn paintFullFrame(a: *App, wpx: i32, hpx: i32) void {
     // No self-drawn window border: the native frame supplies the edge line.
 }
 
-/// Paint the draggable pane dividers. The line is deliberately kept outside
-/// the pane clips so it remains visible regardless of which pane is active.
-fn drawPaneSplitters(a: *App) void {
-    if (paneCount(a) < 2) return;
-    const line = @max(1.0, a.renderer.dpi_scale);
-    const brush = if (a.viewport.splitter_hot) a.renderer.cursor_brush else a.renderer.indent_guide_brush;
-    const first = paneRect(a, 0);
-    const second = paneRect(a, 1);
-    if (paneCount(a) == 2 and !a.layout.two_vertical) {
-        a.renderer.fillRect(second.x - line * 0.5, first.y, line, first.h, brush);
-    } else if (paneCount(a) == 2) {
-        a.renderer.fillRect(first.x, second.y - line * 0.5, first.w, line, brush);
-    } else {
-        const third = paneRect(a, 2);
-        a.renderer.fillRect(second.x - line * 0.5, first.y, line, first.h + third.h, brush);
-        a.renderer.fillRect(first.x, third.y - line * 0.5, first.w + second.w, line, brush);
-    }
-}
-
 /// Compute wrap segment start offsets for a line's content.
 /// Returns count; starts[0] = 0, starts[k] are byte offsets.
 /// Visual row offset of the cursor (col) when wrap is on: segments of
 /// lines [scroll_line, lc.line) plus the segment containing the column.
 pub const wrapSegments = viewport.wrapSegments;
+pub const wrapSegmentsInto = viewport.wrapSegmentsInto;
 
 // ---- caret geometry: the ONE place the caret's client position is computed --
 // The pane body paints the caret block with these coordinates, and the IME
@@ -352,14 +342,15 @@ pub fn scrollStepPaint(a: *App) bool {
     // panes. Recompose the whole frame in that case to avoid stale seams.
     if (@floor(r.x) != r.x or @floor(r.y) != r.y or
         @floor(r.w) != r.w or @floor(r.h) != r.h) return false;
-    // Fast path (focus reuses the last frame when only the viewport moves):
+    // Fast path (GDI+ reuses the last frame when only the viewport moves):
     // shift the back buffer by the whole-pixel delta and recompose just the
-    // exposed band plus the scrollbar column. A full recompose re-blits
-    // every strip (~15-25ms); this is one BitBlt and one or two rows.
+    // exposed band plus the scrollbar column. On D2D, GPU-native strip blits
+    // make a single-pass drawPaneBody faster than mid-frame EndDraw +
+    // CopyFromBitmap bounce + 4 partial band passes.
     const dy_f = a.workspace.editor.viewport.scroll_px - a.painter.last_painted_px;
     // (No wrap mode: wrapped segment layout does not tolerate the raw
     // pixel shift — recompose there.)
-    if (!a.layout.line_wrap and a.painter.scroll_frame_clean and dy_f == @trunc(dy_f) and dy_f != 0.0 and @abs(dy_f) < r.h) {
+    if (a.renderer.backend != .d2d and !a.layout.line_wrap and a.painter.scroll_frame_clean and dy_f == @trunc(dy_f) and dy_f != 0.0 and @abs(dy_f) < r.h) {
         const dyi: i32 = num.clampInt(i32, dy_f);
         const lh_: f32 = lineHeight(a);
         const x0: i32 = num.clampInt(i32, r.x);
@@ -392,37 +383,44 @@ pub fn scrollStepPaint(a: *App) bool {
         a.workspace.editor.viewport.scroll_yoff = activePaneYOff(a);
         // Exposed band, ROW-ALIGNED: a band that cuts through a row leaves
         // that row's upper half shifted and lower half fresh — sub-pixel AA
-        // differs at the seam. Extend the band outward to whole rows.
+        // differs at the seam. Extend the band outward to whole rows and
+        // include any shifted split-pane active border thickness.
         const top_y = r.y + padTop(a) + a.workspace.editor.viewport.scroll_yoff; // scroll_line's row top
+        const border_h: f32 = if (paneCount(a) > 1) @ceil(1.5 * a.renderer.dpi_scale) else 0.0;
+        var covered_bot_y: f32 = r.y + r.h;
         if (dyi > 0) {
-            const raw_top = r.y + r.h - @as(f32, @floatFromInt(dyi));
+            const raw_top = r.y + r.h - @as(f32, @floatFromInt(dyi)) - border_h;
             const row: f32 = @floor((raw_top - top_y) / lh_);
-            const band_y = @max(r.y, top_y + row * lh_);
+            const band_y = @max(r.y, @floor(top_y + row * lh_));
+            covered_bot_y = band_y;
             a.painter.band_clip = .{ .x = r.x, .y = band_y, .w = r.w, .h = r.y + r.h - band_y };
         } else {
-            const raw_bot = r.y + @as(f32, @floatFromInt(-dyi));
+            const raw_bot = r.y + @as(f32, @floatFromInt(-dyi)) + border_h;
             const row: f32 = @floor((raw_bot - top_y) / lh_) + 1.0;
-            const band_b = @min(r.y + r.h, top_y + row * lh_);
+            const band_b = @min(r.y + r.h, @ceil(top_y + row * lh_));
             a.painter.band_clip = .{ .x = r.x, .y = r.y, .w = r.w, .h = band_b - r.y };
         }
         pane.drawPaneBody(a, true);
-        // Partially-scrolled edge rows: their strips straddle the pane
-        // edges, and shifted strip pixels vs a fresh draw differ by
-        // sub-pixel AA at those boundaries. The top edge row only exists
-        // when the target position cuts through a row (scroll_yoff < 0).
-        if (a.workspace.editor.viewport.scroll_yoff < 0) {
-            a.painter.band_clip = .{ .x = r.x, .y = r.y, .w = r.w, .h = lineHeight(a) };
+        // Partially-scrolled top edge row + padTop + top split border: row-align
+        // downward past max(padTop, border_h) so we never bisect row 0.
+        if (a.workspace.editor.viewport.scroll_yoff < 0 or dyi > 0) {
+            const top_need = r.y + @max(padTop(a), border_h);
+            const top_row: f32 = @floor((top_need - top_y) / lh_) + 1.0;
+            const top_b = @min(r.y + r.h, @ceil(top_y + top_row * lh_));
+            a.painter.band_clip = .{ .x = r.x, .y = r.y, .w = r.w, .h = top_b - r.y };
             pane.drawPaneBody(a, true);
         }
-        // Bottom edge band: scrolling up repaints only the exposed band at
-        // the TOP, so the pane's bottom partial row keeps stale shifted
-        // pixels — and when the target is row-aligned (scroll_yoff == 0)
-        // a clean repaint draws nothing there at all. Recompose the band in
-        // both of those cases (scrolling down already repaints it as its
-        // exposed band).
+        // Bottom edge band: scrolling up repaints only the TOP exposed band,
+        // so the pane's bottom partial row (and split border) keeps stale
+        // shifted pixels. Row-align outward and skip when Pass 1 already covered it.
         if (a.workspace.editor.viewport.scroll_yoff < 0 or dyi < 0) {
-            a.painter.band_clip = .{ .x = r.x, .y = r.y + r.h - lineHeight(a), .w = r.w, .h = lineHeight(a) };
-            pane.drawPaneBody(a, true);
+            const bot_need = r.y + r.h - 1.0 - border_h;
+            const bot_row: f32 = @floor((bot_need - top_y) / lh_);
+            const bot_y = @max(r.y, @floor(top_y + bot_row * lh_));
+            if (bot_y < covered_bot_y) {
+                a.painter.band_clip = .{ .x = r.x, .y = bot_y, .w = r.w, .h = r.y + r.h - bot_y };
+                pane.drawPaneBody(a, true);
+            }
         }
         // scrollbar column: the thumb moved with the scroll, so the column
         // beneath it must be recomposed over the full pane height

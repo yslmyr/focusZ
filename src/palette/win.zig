@@ -76,35 +76,23 @@ pub fn create(self: *Palette, host: *anyopaque, allocator: std.mem.Allocator, th
     ) orelse return error.Win32Failed;
 }
 
-/// Show the palette in a mode, positioned under the owner's title bar.
-pub fn open(self: *Palette, m: Mode) void {
+fn resizeWindowToList(self: *Palette, show_activate: bool) void {
     if (self.hwnd == null) return;
-    self.mode = m;
-    self.theme_committing = false;
-    self.text_len = 0;
-    self.char_combiner = .{}; // don't pair surrogates across open/close cycles
-    self.select_idx = 0;
-    self.result_count = 0;
-    self.total_matches = 0;
-    self.scroll = 0;
-    self.hover_idx = null;
-    self.press_idx = null;
-    self.tracking_leave = false;
-    self.case_override = null;
-    self.whole_word = false;
-    self.regex_search = false;
-
     var ow: w.RECT = undefined;
     _ = platform.getWindowRect(self.owner, &ow);
     const scale = self.renderer.dpi_scale;
     const width: i32 = num.clampInt(i32, @min(@as(f32, @floatFromInt(ow.right - ow.left)) * 0.72, 760.0 * scale));
     // input row + list rows (+ options footer for search)
     const row_h = self.rowHeight();
-    const list_rows: usize = switch (m) {
+    const list_rows: usize = switch (self.mode) {
         .search => list_cap,
-        else => @min(self.itemCount(), list_cap),
+        .files => blk: {
+            const c = @min(self.matchCount(), list_cap);
+            break :blk if (c == 0 and self.files_loading) 1 else c;
+        },
+        else => @min(self.matchCount(), list_cap),
     };
-    const footer_h: f32 = if (m == .search) 2.0 * scale + self.renderer.line_height else 0.0;
+    const footer_h: f32 = if (self.mode == .search) 2.0 * scale + self.renderer.line_height else 0.0;
     const height: i32 = num.clampInt(
         i32,
         8.0 * scale + row_h + // input row (padded like list rows)
@@ -119,7 +107,30 @@ pub fn open(self: *Palette, m: Mode) void {
     const mrg: i32 = num.clampInt(i32, shadow_margin * scale);
 
     platform.showWindowRaw(self.hwnd, w.SW_SHOWNOACTIVATE);
-    _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x - mrg, y - mrg, width + 2 * mrg, height + 2 * mrg, w.SWP_SHOWWINDOW);
+    const flags: u32 = if (show_activate) w.SWP_SHOWWINDOW else (w.SWP_SHOWWINDOW | w.SWP_NOACTIVATE);
+    _ = platform.setWindowPos(self.hwnd, w.HWND_TOP, x - mrg, y - mrg, width + 2 * mrg, height + 2 * mrg, flags);
+}
+
+/// Show the palette in a mode, positioned under the owner's title bar.
+pub fn open(self: *Palette, m: Mode) void {
+    if (self.hwnd == null) return;
+    self.mode = m;
+    self.theme_committing = false;
+    self.text_len = 0;
+    self.invalidateFilterCache();
+    self.char_combiner = .{}; // don't pair surrogates across open/close cycles
+    self.select_idx = 0;
+    self.result_count = 0;
+    self.total_matches = 0;
+    self.scroll = 0;
+    self.hover_idx = null;
+    self.press_idx = null;
+    self.tracking_leave = false;
+    self.case_override = null;
+    self.whole_word = false;
+    self.regex_search = false;
+
+    resizeWindowToList(self, true);
     _ = platform.setFocus(self.hwnd);
     self.visible = true;
     platform.invalidateRect(self.hwnd);
@@ -127,8 +138,26 @@ pub fn open(self: *Palette, m: Mode) void {
     if (m == .themes) self.previewSelected();
 }
 
+/// Refresh an open `.files` palette when background indexing completes.
+pub fn onFilesUpdated(self: *Palette) void {
+    self.invalidateFilterCache();
+    if (!self.visible or self.mode != .files or self.hwnd == null) return;
+    const count = self.matchCount();
+    if (count == 0) {
+        self.select_idx = 0;
+        self.scroll = 0;
+    } else {
+        if (self.select_idx >= count) self.select_idx = count - 1;
+        self.clampScroll();
+    }
+    resizeWindowToList(self, false);
+    platform.invalidateRect(self.hwnd);
+    platform.updateWindowRaw(self.hwnd);
+}
+
 pub fn close(self: *Palette, focus_owner: bool) void {
     self.visible = false;
+    self.invalidateFilterCache();
     if (self.hwnd != null) platform.showWindowRaw(self.hwnd, w.SW_HIDE);
     // Leaving the theme list without committing (Esc / focus loss) must put
     // the pre-open theme back; self.commit() sets self.theme_committing first.
@@ -350,7 +379,9 @@ pub fn proc(self: *Palette, h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPA
                 // text_len+4 precheck diverged at the edge and silently
                 // dropped).
                 if (s.len > 0 and field.insert(&self.text_buf, &self.text_len, s)) {
+                    self.invalidateFilterCache();
                     self.select_idx = 0;
+                    self.scroll = 0;
                     if (self.mode == .search) {
                         self.rerunSearch(); // live
                     } else {

@@ -91,7 +91,7 @@ pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
     // undo() treats our own deletion as foreign drift and burns the whole
     // ledger (fixes-recheck r5 P0: backspace→Ctrl+Z destroyed history).
     self.last_seen_serial = self.buffer.edit_serial;
-    self.setSinglePos(s);
+    if (self.undo_group == 0) self.setSinglePos(s);
     self.dirty = true;
     self.stampUndoAfter();
 }

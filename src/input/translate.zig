@@ -109,7 +109,10 @@ pub fn fromKey(vk: u32, lparam: isize, mods: Mods, system: bool) Event {
         .repeat = (lparam & (1 << 30)) != 0,
         .system = system,
         .mods = mods,
-        .text_input_count = @intFromBool(key.isPrintable()),
+        // WM_SYSKEYDOWN (Alt+<key>) emits WM_SYSCHAR, never WM_CHAR; arming a
+        // text_input suppression unit here would swallow the next real character
+        // typed within suppress_ttl_ms (P2-22).
+        .text_input_count = if (system) 0 else @intFromBool(key.isPrintable()),
     };
 }
 
@@ -186,9 +189,16 @@ pub fn fromMouseLeave() Event {
     return .{ .kind = .mouse_leave, .pressed = false };
 }
 
-/// WM_MOUSEHWHEEL (tilt wheel) -> horizontal wheel event.
-pub fn fromHorizontalWheel(wparam: usize) Event {
-    return .{ .kind = .wheel, .axis = .horizontal, .wheel_delta = wheelDelta(wparam) };
+/// WM_MOUSEHWHEEL (tilt wheel) -> horizontal wheel event with screen coords.
+pub fn fromHorizontalWheel(wparam: usize, lparam: isize) Event {
+    const at = screenPoint(lparam);
+    return .{
+        .kind = .wheel,
+        .axis = .horizontal,
+        .wheel_delta = wheelDelta(wparam),
+        .screen_x = at.x,
+        .screen_y = at.y,
+    };
 }
 
 test "vk translation covers named keys, letters and F-keys" {
@@ -247,6 +257,10 @@ test "printable key presses announce their text echo, key-up does not" {
     const sys = fromKey(w.VK_F4, 0, .{ .alt = true }, true);
     try t.expect(sys.system);
     try t.expectEqual(@as(u8, 0), sys.text_input_count);
+    // P2-22: printable WM_SYSKEYDOWN (Alt+F, Alt+J, ...) never emits WM_CHAR.
+    const sys_printable = fromKey('F', 0, .{ .alt = true }, true);
+    try t.expect(sys_printable.system);
+    try t.expectEqual(@as(u8, 0), sys_printable.text_input_count);
     const up = fromKeyUp('A', .{}, false);
     try t.expect(!up.pressed);
     try t.expectEqual(KeyCode.fromAscii('A'), up.key);
@@ -260,10 +274,15 @@ test "double click, leave and horizontal wheel translate" {
     try t.expectEqual(KeyCode.mouse_left, dc.button);
     try t.expectEqual(@as(i32, 10), dc.x);
     try t.expectEqual(EventKind.mouse_leave, fromMouseLeave().kind);
-    const hw = fromHorizontalWheel(@as(usize, @as(u16, @bitCast(@as(i16, -120)))) << 16);
+    const neg_x: u16 = @bitCast(@as(i16, -240));
+    const pos_y: u16 = @bitCast(@as(i16, 180));
+    const lp: isize = @intCast((@as(usize, pos_y) << 16) | @as(usize, neg_x));
+    const hw = fromHorizontalWheel(@as(usize, @as(u16, @bitCast(@as(i16, -120)))) << 16, lp);
     try t.expectEqual(EventKind.wheel, hw.kind);
     try t.expectEqual(eventAxis.horizontal, hw.axis);
     try t.expectEqual(@as(i16, -120), hw.wheel_delta);
+    try t.expectEqual(@as(i32, -240), hw.screen_x);
+    try t.expectEqual(@as(i32, 180), hw.screen_y);
     try t.expectEqual(eventAxis.vertical, fromWheel(0, 0).axis);
 }
 

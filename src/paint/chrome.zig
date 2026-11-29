@@ -130,8 +130,15 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
     a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), sb_h, a.renderer.overlay_bg_brush);
     a.renderer.fillRect(0, sb_y, @as(f32, @floatFromInt(wpx)), 1.0 * a.renderer.dpi_scale, a.renderer.gutter_brush);
 
-    var buf: [128]u8 = undefined;
-    const left = formatStatusPos(a, &buf);
+    var left_buf: [192]u8 = undefined;
+    const left = blk: {
+        if (@import("../projects.zig").activeProjectName(a)) |proj| {
+            var pos_buf: [128]u8 = undefined;
+            const pos_txt = formatStatusPos(a, &pos_buf);
+            break :blk std.fmt.bufPrint(&left_buf, "[{s}]  {s}", .{ proj, pos_txt }) catch pos_txt;
+        }
+        break :blk formatStatusPos(a, &left_buf);
+    };
     // Vertical centering (user report: the text sat low and its box even
     // crossed the bar's bottom edge): drawText's y is the TOP of a
     // line_height cell (the renderer centers the glyph box inside it), so
@@ -154,7 +161,8 @@ pub fn paintStatusBar(a: *App, wpx: i32, hpx: i32) void {
         std.fmt.bufPrint(&errbuf, " [{d} problems]", .{lsp_errs}) catch ""
     else
         "";
-    const right = std.fmt.bufPrint(buf[64..], "{s}{s}{s}{s}{s}  {d} lines", .{
+    var right_buf: [192]u8 = undefined;
+    const right = std.fmt.bufPrint(&right_buf, "{s}{s}{s}{s}{s}  {d} lines", .{
         name,
         if (a.workspace.editor.dirty) " *" else "",
         if (a.workspace.disk_modified) " [modified on disk]" else "",

@@ -58,7 +58,11 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
     // moment a non-editors widget owns the keyboard — disarm on first
     // dispatch, so no key can ever complete an editor chord while a modal
     // is up.
-    if (widget_before != .editors and a.keymap.chord != .none) a.keymap.chord = .none;
+    if (widget_before != .editors) {
+        if (a.keymap.chord != .none) a.keymap.chord = .none;
+        if (a.viewport.hold_scroll_dir != .none) viewport.stopHoldSmoothScroll(a);
+        a.viewport.hold_scroll_suppress_key = 0;
+    }
     switch (widget_before) {
         .dialog => {
             if (dialog.handleEvent(a, ev)) return true;
@@ -126,15 +130,87 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
     };
 }
 
+fn holdScrollSpec(action: @import("../commands.zig").CommandId) ?struct { dir: app_mod.SmoothScrollDir, fast: bool } {
+    return switch (action) {
+        .scroll_viewport_up => .{ .dir = .up, .fast = false },
+        .scroll_viewport_up_fast => .{ .dir = .up, .fast = true },
+        .scroll_viewport_down => .{ .dir = .down, .fast = false },
+        .scroll_viewport_down_fast => .{ .dir = .down, .fast = true },
+        .scroll_viewport_left => .{ .dir = .left, .fast = false },
+        .scroll_viewport_right => .{ .dir = .right, .fast = false },
+        else => null,
+    };
+}
+
+fn isReleasedHoldMod(vk: u32, held: input_mod.Mods) bool {
+    return switch (vk) {
+        0x10, 0xA0, 0xA1 => held.shift, // VK_SHIFT, VK_LSHIFT, VK_RSHIFT
+        0x11, 0xA2, 0xA3 => held.ctrl, // VK_CONTROL, VK_LCONTROL, VK_RCONTROL
+        0x12, 0xA4, 0xA5 => held.alt, // VK_MENU, VK_LMENU, VK_RMENU
+        0x5B, 0x5C => held.meta, // VK_LWIN, VK_RWIN
+        else => false,
+    };
+}
+
+fn holdModsMatch(ev_mods: input_mod.Mods, held: input_mod.Mods) bool {
+    return ev_mods.shift == held.shift and
+        ev_mods.ctrl == held.ctrl and
+        ev_mods.alt == held.alt and
+        ev_mods.meta == held.meta;
+}
+
 /// Keyboard: the focus key table (config bindings -> chord -> defaults).
 /// The legacy VK fall-through switch that used to sit after it is gone
 /// (architecture review 2026-09-26, A4): its live branches moved into
 /// keymap.editors_defaults as declarative rows, so an unmatched
 /// non-system key is simply not ours.
 fn keyEvent(a: *App, ev: input_mod.Event) bool {
-    // A release never runs a command; it only carries the modifier state
-    // change into the frame.
-    if (!ev.pressed) return false;
+    // A release never runs a command; it stops any active hold smooth-scroll
+    // matching either the initiating key or any held modifier (P1-11: releasing
+    // Alt before J on Alt+J must stop scrolling immediately and suppress OS
+    // key-repeats of J until J is released).
+    if (!ev.pressed) {
+        const rel_key: u32 = if (ev.vk != 0) ev.vk else @backingInt(ev.key);
+        if (a.viewport.hold_scroll_suppress_key != 0 and rel_key != 0 and rel_key == a.viewport.hold_scroll_suppress_key) {
+            a.viewport.hold_scroll_suppress_key = 0;
+        }
+        if (a.viewport.hold_scroll_dir != .none and rel_key != 0) {
+            if (rel_key == a.viewport.hold_scroll_key) {
+                viewport.stopHoldSmoothScroll(a);
+                return true;
+            }
+            if (isReleasedHoldMod(rel_key, a.viewport.hold_scroll_mods)) {
+                const held_key = a.viewport.hold_scroll_key;
+                viewport.stopHoldSmoothScroll(a);
+                a.viewport.hold_scroll_suppress_key = held_key;
+                return true;
+            }
+        }
+        return false;
+    }
+    const ev_key: u32 = if (ev.vk != 0) ev.vk else @backingInt(ev.key);
+    if (a.viewport.hold_scroll_suppress_key != 0) {
+        if (ev_key != 0 and ev_key == a.viewport.hold_scroll_suppress_key and ev.repeat) {
+            // Returning true lets Input.noteKeyboardOutcome suppress the
+            // matching WM_CHAR echo so a still-held scroll key never types.
+            return true;
+        }
+        if (!ev.repeat) {
+            a.viewport.hold_scroll_suppress_key = 0;
+        }
+    }
+    // Belt-and-suspenders: if a modifier key-up was missed and a key-down for
+    // hold_scroll_key arrives with mismatched modifiers, stop and suppress it.
+    if (a.viewport.hold_scroll_dir != .none and
+        ev_key != 0 and
+        ev_key == a.viewport.hold_scroll_key and
+        !holdModsMatch(ev.mods, a.viewport.hold_scroll_mods))
+    {
+        const held_key = a.viewport.hold_scroll_key;
+        viewport.stopHoldSmoothScroll(a);
+        a.viewport.hold_scroll_suppress_key = held_key;
+        return true;
+    }
     a.window.last_input_tick = platform.nowTicks();
     // Install the triggering event's modifiers: commands read a.input.mods
     // (what used to be GetKeyState(VK_SHIFT)), so with a batched press/release
@@ -159,6 +235,14 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
         return true;
     }
     if (decision.action) |action| {
+        if (a.window.hwnd != null and !platform.testInputEnabled()) {
+            if (holdScrollSpec(action)) |spec| {
+                const hold_key: u32 = if (ev.vk != 0) ev.vk else @backingInt(ev.key);
+                viewport.startHoldSmoothScroll(a, spec.dir, spec.fast, hold_key);
+                a.window.redraw_requested = true;
+                return true;
+            }
+        }
         @import("../actions.zig").execute(a, action);
         return true;
     }
@@ -175,38 +259,85 @@ fn keyEvent(a: *App, ev: input_mod.Event) bool {
     return false;
 }
 
-/// Per-frame widget maintenance, driven by the frame-pump timer: advance the
-/// scroll tween and the scrollbar fade, or stop the timer when nothing
-/// animates (focus runs a continuous vsynced loop; the port approximates it
-/// with a 10ms timer + a synchronous UpdateWindow, so bursts of input can
-/// neither starve nor clump frames).
-pub fn update(a: *App) void {
+/// Per-frame animation and scroll step: drives hold smooth-scroll, vertical
+/// and horizontal scroll tweens, scrollbar fade-out, redraw_requested
+/// tracking, and idle timer teardown. Returns true when a paint was requested.
+pub fn stepFrame(a: *App) bool {
     const hwnd = a.window.hwnd;
-    const busy = a.workspace.editor.viewport.scroll_anim_active or a.viewport.sb_dragging or
+    const vp = &a.workspace.editor.viewport;
+    const busy = vp.scroll_anim_active or vp.scroll_x_anim_active or
+        a.viewport.hold_scroll_dir != .none or a.viewport.sb_dragging or
         a.viewport.sb_hold_until != 0 or a.viewport.sb_fade_active;
     if (!busy) {
-        platform.killTimer(.{ .handle = hwnd }, .frame_pump);
-        return;
+        if (a.viewport.frame_pump_armed) {
+            a.viewport.frame_pump_armed = false;
+            a.viewport.frame_pump_deadline_qpc = 0;
+            platform.killTimer(.{ .handle = hwnd }, .frame_pump);
+        }
+        return false;
     }
-    // The tick that LANDS the tween must paint too. Once scroll_anim_active
-    // goes false the code below takes the "scrollbar hold" early return, so the
-    // final position never reached the screen: the window kept showing the last
-    // fractional frame until an unrelated full repaint (a focus loss, an
-    // exposure) drew the truth — the other half of the 2026-09-10 "last line
-    // disappears on blur" report.
-    const was_animating = a.workspace.editor.viewport.scroll_anim_active;
+
+    const prev_x = vp.scroll_x;
+    const was_v_anim = vp.scroll_anim_active;
+    const was_x_anim = vp.scroll_x_anim_active;
+    const was_sb_fade = a.viewport.sb_fade_active;
+    const hold_active = a.viewport.hold_scroll_dir != .none;
+    const hold_changed = viewport.updateHoldSmoothScroll(a);
     _ = viewport.updateScrollTween(a);
-    if (a.workspace.editor.viewport.scroll_anim_active or was_animating or a.viewport.sb_dragging) {
+    const x_tween_changed = viewport.updateScrollXTween(a);
+    const x_changed = x_tween_changed or (vp.scroll_x != prev_x);
+    const px_changed = vp.scroll_px != a.painter.last_painted_px;
+    const needs_scroll_paint = px_changed or a.painter.need_full or !a.painter.scroll_frame_clean;
+
+    var request_paint = false;
+    if (x_changed or ((vp.scroll_x_anim_active or was_x_anim) and a.painter.need_full)) {
+        if (!(a.painter.invalidated and a.painter.need_full)) {
+            @import("../paint.zig").invalidate(a, hwnd);
+        }
+        request_paint = true;
+    } else if ((vp.scroll_anim_active or was_v_anim or a.viewport.sb_dragging or (hold_active and hold_changed)) and needs_scroll_paint) {
         @import("../paint.zig").invalidateScroll(a, hwnd); // content moved: incremental
-    } else if (viewport.sbPaintNeeded(a)) {
+        request_paint = true;
+    } else if (viewport.sbPaintNeeded(a) or (was_sb_fade and !a.viewport.sb_fade_active)) {
         @import("../paint.zig").invalidateScrollbar(a, hwnd); // just the fade walking
-    } else {
-        // The scrollbar is in its post-scroll HOLD (or fully faded): no pixel
-        // can change before the hold expires, so skip the paint instead of
-        // burning a vsync-blocked frame every 10ms. The timer stays armed -
-        // sbPaintNeeded above is what notices the expiry and starts the fade.
-        return;
+        request_paint = true;
     }
+
+    if (viewport.isAnimating(a)) {
+        a.window.redraw_requested = true;
+    } else if (!request_paint and a.viewport.sb_hold_until != 0 and !a.viewport.sb_fade_active and hwnd != null) {
+        // P2-25: if .frame_pump fired slightly early (OS timer jitter or
+        // throttled re-arm during continuous scrolling), re-arm for the exact
+        // remaining hold interval instead of waiting another full 1000ms tick.
+        const now_qpc = viewport.qpcNow();
+        const freq = viewport.qpcFreqCached(a);
+        if (freq > 0 and now_qpc < a.viewport.sb_hold_until and
+            (!a.viewport.frame_pump_armed or a.viewport.frame_pump_deadline_qpc <= now_qpc or a.viewport.frame_pump_deadline_qpc < a.viewport.sb_hold_until))
+        {
+            const rem_ticks = a.viewport.sb_hold_until - now_qpc;
+            const rem_ms_u128 = (@as(u128, rem_ticks) * 1000 + @as(u128, freq) - 1) / @as(u128, freq);
+            const rem_ms: u32 = @intCast(@min(@max(rem_ms_u128, 1), 1000));
+            platform.setTimer(.{ .handle = hwnd }, .frame_pump, rem_ms);
+            a.viewport.frame_pump_armed = true;
+            a.viewport.frame_pump_deadline_qpc = a.viewport.sb_hold_until;
+        }
+    }
+    const still_busy = vp.scroll_anim_active or vp.scroll_x_anim_active or
+        a.viewport.hold_scroll_dir != .none or a.viewport.sb_dragging or
+        a.viewport.sb_hold_until != 0 or a.viewport.sb_fade_active;
+    if (!still_busy and a.viewport.frame_pump_armed) {
+        a.viewport.frame_pump_armed = false;
+        a.viewport.frame_pump_deadline_qpc = 0;
+        platform.killTimer(.{ .handle = hwnd }, .frame_pump);
+    }
+    return request_paint;
+}
+
+/// WM_TIMER(.frame_pump) wakeup: drive hold-scroll fade/tween step and paint
+/// synchronously when pixels changed.
+pub fn update(a: *App) void {
+    const hwnd = a.window.hwnd;
+    if (!stepFrame(a)) return;
     platform.updateWindow(.{ .handle = hwnd });
     // The tween slid the content under the caret: keep a running IME
     // composition anchored to it (no-op unless the caret position moved).

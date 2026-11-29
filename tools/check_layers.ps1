@@ -11,17 +11,21 @@
   Hard check C: files under src/{platform,input,widgets,render,palette,editor} and
     top-level src/{render,buffer}.zig must not import upward; pure leaf files
     src/small_buf.zig and src/num.zig may only import "std".
-  Hard check D: raw `extern "<dll>"` declarations are only allowed in $isCore.
-  Hard check E: non-graphics OS calls via `gdip.<os_fn>(` are only allowed in $isCore.
+  Hard check D: raw `extern "<dll>"` declarations are only allowed in $isCore
+    (enforced on src/test_render.zig too).
+  Hard check E: gdip.<fn>() calls outside $isCore must match the strict graphics
+    prefix whitelist (Gdip*/Gdiplus*/D2D1*/DWrite*/D3D11*/DXGI*/CreateDXGI* or
+    explicit offscreen-bitmap GDI calls); enforced on src/test_render.zig too.
   Hard check F: COM `lpVtbl` references are only allowed in src/render*,
     src/platform/*, src/c.zig, and src/test_render.zig.
 
   Whitelist: EMPTY from the end of P4 on - palette.zig and notify.zig now call the
              platform layer like everything else, so nothing may hide behind it.
   Test scaffold (P5): src/test_render.zig builds its own offscreen DCs and reads the
-             pixels back, so it is a boundary file next to src/render* - the pixel
-             suite is what proves the backends, and it needs the raw objects.
-  Metrics:   per-file physical and non-empty line counts, key module totals, whitelist hits.
+             pixels back, so it is exempt in hard-A, hard-B, and hard-F, while
+             hard-D and hard-E are enforced on it.
+  Metrics:   per-file physical and non-empty line counts, key module totals,
+             whitelist hits, and informational file-level @import SCC cycles.
 
   Usage:
     .\tools\check_layers.ps1              # strict: exit 1 when a hard check fails
@@ -53,36 +57,53 @@ function Get-CodeText([string]$path) {
 
 $rxCall = [regex]'\b(w|gdip)\.([A-Za-z_][A-Za-z0-9_]*)\s*\('
 $rxExtern = [regex]'\bextern\s+"[^"]+"'
-$rxGdipOs = [regex]'\bgdip\.(GetEnvironmentVariableW|CreateFileW|SetFilePointer|WriteFile|CloseHandle|GetDC|ReleaseDC|GetDeviceCaps|PostMessageW|SendMessageW|SetTimer|KillTimer|CreateWindowExW|DestroyWindow|CreateProcessW)\s*\('
+# Graphics-prefix whitelist for hard-E: any gdip.<fn>() outside $isCore MUST
+# match a graphics/D2D/DWrite/D3D11/DXGI prefix or an explicit bitmap/DC GDI call.
+$rxGdipGraphics = [regex]'^(?:Gdip|Gdiplus|D2D1|DWrite|D3D11|DXGI|CreateDXGI|CreateCompatibleDC$|CreateCompatibleBitmap$|DeleteDC$|SelectObject$|DeleteObject$|BitBlt$|SetDIBitsToDevice$|GetDIBits$|CreateDIBSection$)'
 $rxLpVtbl = [regex]'\blpVtbl\b'
 $files = Get-ChildItem -Path $SrcDir -Recurse -File -Filter '*.zig' | Sort-Object FullName
+$codeByRel = @{}
 $allowedHits = @{}
 $violA = @{}
 $violB = @{}
 $violD = @{}
 $violE = @{}
+$violENames = @{}
 $violF = @{}
 foreach ($f in $files) {
   $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
   $code = Get-CodeText $f.FullName
+  $codeByRel[$rel] = $code
   $nw = 0
   $ng = 0
+  $ne = 0
+  $badGdip = @()
   foreach ($m in $rxCall.Matches($code)) {
-    if ($m.Groups[1].Value -eq 'w') { $nw++ } else { $ng++ }
+    if ($m.Groups[1].Value -eq 'w') {
+      $nw++
+    } else {
+      $ng++
+      $fnName = $m.Groups[2].Value
+      if (-not $rxGdipGraphics.IsMatch($fnName)) {
+        $ne++
+        if ($badGdip -notcontains $fnName) { $badGdip += $fnName }
+      }
+    }
   }
   # Core boundaries: raw declarations (c.zig), the platform layer, the file-system
   # boundary (file_io.zig - plan 4.1 keeps it) and the process/pipe boundary
   # (build_system.zig, focus build_system_windows.jai's counterpart; renamed 8a84a8b).
-  # P5: the render-test scaffold (offscreen DCs + pixel readback) is a boundary too.
+  # P5/P1-18: src/test_render.zig is exempt only in hard-A, hard-B, and hard-F
+  # (offscreen DCs + pixel readback); hard-D and hard-E are enforced on it too.
   $isCore = ($rel -eq 'src/c.zig') -or ($rel -like 'src/platform/*') -or
-            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build_system.zig') -or
-            ($rel -eq 'src/test_render.zig')
+            ($rel -eq 'src/file_io.zig') -or ($rel -eq 'src/build_system.zig')
+  $isRenderTest = ($rel -eq 'src/test_render.zig')
   $isWhitelisted = $wl -contains $f.Name
   $isRenderBackend = ($rel -like 'src/render*')
   $isComAllowed = $isRenderBackend -or ($rel -like 'src/platform/*') -or
-                  ($rel -eq 'src/c.zig') -or ($rel -eq 'src/test_render.zig')
+                  ($rel -eq 'src/c.zig') -or $isRenderTest
   if (($nw + $ng) -gt 0) {
-    if ($isCore) {
+    if ($isCore -or $isRenderTest) {
       $allowedHits[$rel] = "w=$nw gdip=$ng"
     } elseif ($isWhitelisted) {
       $allowedHits[($rel + ' (whitelist)')] = "w=$nw gdip=$ng"
@@ -94,8 +115,10 @@ foreach ($f in $files) {
   if (-not $isCore) {
     $nd = $rxExtern.Matches($code).Count
     if ($nd -gt 0) { $violD[$rel] = $nd }
-    $ne = $rxGdipOs.Matches($code).Count
-    if ($ne -gt 0) { $violE[$rel] = $ne }
+    if ($ne -gt 0) {
+      $violE[$rel] = $ne
+      $violENames[$rel] = ($badGdip -join ',')
+    }
   }
   if (-not $isComAllowed) {
     $nf = $rxLpVtbl.Matches($code).Count
@@ -122,7 +145,7 @@ $upRules['platform']   = @('app.zig','paint.zig','paint/','draw.zig','widgets/',
 $upRules['input']      = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
 $upRules['render']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
 $upRules['widgets']    = @('main.zig','config.zig','theme_manager.zig','file_io.zig','search.zig')
-$upRules['palette']    = @('paint.zig','widgets/','overlay.zig','editor_manager.zig','actions.zig','main.zig','deferred.zig','build_run.zig','history.zig','theme_manager.zig','config.zig')
+$upRules['palette']    = @('paint.zig','paint/','widgets/','overlay.zig','editor_manager.zig','actions.zig','main.zig','deferred.zig','build_run.zig','history.zig','theme_manager.zig','config.zig')
 $upRules['editor']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','keymap.zig','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
 $upRules['render.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig','actions.zig','editor_manager.zig','main.zig','input/','editor.zig','editor/','buffer.zig')
 $upRules['buffer.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','editor.zig','editor/','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
@@ -176,11 +199,11 @@ if ($null -eq $dTotal) { $dTotal = 0 }
 Write-Output ('  violations: ' + $violD.Count + ' file(s), ' + $dTotal + ' decl(s)')
 foreach ($k in ($violD.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value) }
 
-Write-Output '[hard-E] non-graphics gdip.<os_fn>() outside core'
+Write-Output '[hard-E] non-graphics gdip.<fn>() outside core (graphics whitelist)'
 $eTotal = ($violE.Values | Measure-Object -Sum).Sum
 if ($null -eq $eTotal) { $eTotal = 0 }
 Write-Output ('  violations: ' + $violE.Count + ' file(s), ' + $eTotal + ' call(s)')
-foreach ($k in ($violE.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value) }
+foreach ($k in ($violE.GetEnumerator() | Sort-Object Value -Descending)) { Write-Output ('    ' + $k.Key + '=' + $k.Value + ' [' + $violENames[$k.Key] + ']') }
 
 Write-Output '[hard-F] COM lpVtbl outside render*/platform/*/c.zig/test_render.zig'
 $fTotal = ($violF.Values | Measure-Object -Sum).Sum
@@ -224,6 +247,100 @@ $totalNe = ($nonEmptyLines.Values | Measure-Object -Sum).Sum
 if ($null -eq $totalNe) { $totalNe = 0 }
 Write-Output ("  key: main.zig=$mainPhys/$mainNe  render.zig=$renderPhys/$renderNe  buffer.zig=$bufPhys/$bufNe  palette/=$palPhys/$palNe  editor/=$edPhys/$edNe")
 Write-Output ("  totals: files=$($files.Count)  physical=$totalPhys  non_empty=$totalNe")
+
+# Informational file-level @import SCC computation (Tarjan, iterative).
+$relByFullLower = @{}
+$sccNodes = New-Object 'System.Collections.Generic.List[string]'
+foreach ($f in $files) {
+  $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
+  $fullNorm = [System.IO.Path]::GetFullPath($f.FullName).ToLowerInvariant()
+  $relByFullLower[$fullNorm] = $rel
+  $sccNodes.Add($rel)
+}
+$sccNodes.Sort()
+$sccAdj = @{}
+foreach ($f in $files) {
+  $rel = ($f.FullName.Substring($srcRoot.Length + 1)) -replace '\\', '/'
+  $adjList = New-Object 'System.Collections.Generic.List[string]'
+  $seenNb = New-Object 'System.Collections.Generic.HashSet[string]'
+  $code = $codeByRel[$rel]
+  foreach ($m in [regex]::Matches($code, '@import\(\s*"([^"]+)"\s*\)')) {
+    $imp = $m.Groups[1].Value
+    if (-not $imp.EndsWith('.zig')) { continue }
+    $resolved = [System.IO.Path]::GetFullPath((Join-Path $f.DirectoryName $imp)).ToLowerInvariant()
+    if ($relByFullLower.ContainsKey($resolved)) {
+      $dst = $relByFullLower[$resolved]
+      if ($seenNb.Add($dst)) { $adjList.Add($dst) }
+    }
+  }
+  $adjList.Sort()
+  $sccAdj[$rel] = $adjList
+}
+$tarjanIdx = 0
+$indexMap = @{}
+$lowlink = @{}
+$onStack = New-Object 'System.Collections.Generic.HashSet[string]'
+$tStack = New-Object 'System.Collections.Generic.Stack[string]'
+$callStack = New-Object 'System.Collections.Generic.Stack[object]'
+$sccList = New-Object 'System.Collections.Generic.List[object]'
+foreach ($start in $sccNodes) {
+  if ($indexMap.ContainsKey($start)) { continue }
+  $indexMap[$start] = $tarjanIdx
+  $lowlink[$start] = $tarjanIdx
+  $tarjanIdx++
+  $tStack.Push($start)
+  [void]$onStack.Add($start)
+  $callStack.Push(@{ v = $start; i = 0; nb = $sccAdj[$start] })
+  while ($callStack.Count -gt 0) {
+    $frame = $callStack.Peek()
+    $v = $frame.v
+    $nb = $frame.nb
+    if ($frame.i -lt $nb.Count) {
+      $wNode = $nb[$frame.i]
+      $frame.i++
+      if (-not $indexMap.ContainsKey($wNode)) {
+        $indexMap[$wNode] = $tarjanIdx
+        $lowlink[$wNode] = $tarjanIdx
+        $tarjanIdx++
+        $tStack.Push($wNode)
+        [void]$onStack.Add($wNode)
+        $callStack.Push(@{ v = $wNode; i = 0; nb = $sccAdj[$wNode] })
+      } elseif ($onStack.Contains($wNode)) {
+        if ($indexMap[$wNode] -lt $lowlink[$v]) { $lowlink[$v] = $indexMap[$wNode] }
+      }
+    } else {
+      [void]$callStack.Pop()
+      if ($lowlink[$v] -eq $indexMap[$v]) {
+        $comp = New-Object 'System.Collections.Generic.List[string]'
+        while ($true) {
+          $x = $tStack.Pop()
+          [void]$onStack.Remove($x)
+          $comp.Add($x)
+          if ($x -eq $v) { break }
+        }
+        $isSelfLoop = ($comp.Count -eq 1) -and ($sccAdj[$v].Contains($v))
+        if ($comp.Count -gt 1 -or $isSelfLoop) {
+          $comp.Sort()
+          $sccList.Add([PSCustomObject]@{ Count = $comp.Count; First = $comp[0]; Members = ($comp -join ', ') })
+        }
+      }
+      if ($callStack.Count -gt 0) {
+        $parent = $callStack.Peek().v
+        if ($lowlink[$v] -lt $lowlink[$parent]) { $lowlink[$parent] = $lowlink[$v] }
+      }
+    }
+  }
+}
+Write-Output '[info-scc] file-level @import SCCs (informational; cycles only)'
+Write-Output ('  count: ' + $sccList.Count)
+if ($sccList.Count -gt 0) {
+  $sccSorted = @($sccList | Sort-Object @{ Expression = { $_.Count }; Descending = $true }, @{ Expression = { $_.First }; Ascending = $true })
+  $sccNum = 0
+  foreach ($entry in $sccSorted) {
+    $sccNum++
+    Write-Output ('    scc#' + $sccNum + ' (' + $entry.Count + ' files): ' + $entry.Members)
+  }
+}
 
 $hardFail = ($violA.Count -gt 0) -or ($violB.Count -gt 0) -or ($upViolations.Count -gt 0) -or ($leafViolations.Count -gt 0) -or ($violD.Count -gt 0) -or ($violE.Count -gt 0) -or ($violF.Count -gt 0)
 if ($hardFail -and -not $Baseline) { Write-Output 'RESULT: FAIL (see above)'; exit 1 }

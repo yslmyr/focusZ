@@ -73,11 +73,19 @@ pub const Edit = struct {
 pub const EditorViewport = struct {
     scroll_line: usize = 0,
     scroll_x: f32 = 0, // horizontal scroll in px
+    scroll_x_target: f32 = 0, // horizontal tween target, in px
+    scroll_x_anim_start: f32 = 0,
+    scroll_x_anim_t0: u64 = 0,
+    scroll_x_anim_active: bool = false,
+    scroll_x_frame_qpc: u64 = 0,
+    scroll_x_frame_start: f32 = 0,
     scroll_px: f32 = 0, // applied viewport top, in px
     scroll_px_target: f32 = 0, // tween target, in px
     scroll_anim_start: f32 = 0,
     scroll_anim_t0: u64 = 0,
     scroll_anim_active: bool = false,
+    scroll_frame_qpc: u64 = 0,
+    scroll_frame_start_px: f32 = 0,
     scroll_yoff: f32 = 0, // sub-row draw offset, in (-lh, 0]
 };
 
@@ -95,6 +103,7 @@ pub const Editor = struct {
     pub const reserveUndo = @import("editor/undo.zig").reserveUndo;
     pub const checkForeignDrift = @import("editor/undo.zig").checkForeignDrift;
     pub const clearRedo = @import("editor/undo.zig").clearRedo;
+    pub const clearLedgersOnly = @import("editor/undo.zig").clearLedgersOnly;
     pub const clearUndoRedo = @import("editor/undo.zig").clearUndoRedo;
     pub const stampUndoAfter = @import("editor/undo.zig").stampUndoAfter;
     pub const undo = @import("editor/undo.zig").undo;
@@ -274,6 +283,7 @@ pub const Editor = struct {
     }
 
     pub fn setPrimaryAt(self: *Editor, pos: usize, anchor_pos: usize, desired: usize) void {
+        self.col_sel = null;
         if (self.cursors_buf.items.len == 0) {
             self.inline_primary[0].cursor = pos;
             self.inline_primary[0].anchor = anchor_pos;
@@ -398,6 +408,7 @@ pub const Editor = struct {
         self.ensureUniqueSeqs(self.cursors_buf.items);
         self.primary_index = @min(primary_idx, take_len - 1);
         self.focus_index = @min(focus_idx, take_len - 1);
+        self.col_sel = null;
         self.normalizeCursors();
     }
 
@@ -429,6 +440,7 @@ pub const Editor = struct {
         self.bumpNextSeqPast(added.seq);
         self.cursors_buf.appendAssumeCapacity(added);
         if (make_focus) self.focus_index = self.cursors_buf.items.len - 1;
+        self.col_sel = null;
         self.normalizeCursors();
     }
 
@@ -1133,8 +1145,54 @@ test "sequence dedup handles maxInt(u64), duplicates, zeros, and 10k scale witho
     try testing.expectEqual(max_cursors, ed.cursorCount());
 }
 
+test "clearLedgersOnly preserves multi-cursors and programmatic cursor APIs clear col_sel" {
+    const alloc = testing.allocator;
+    var buf = try Buffer.init(alloc, "alpha\nbeta\ngamma");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    const cs = [_]CursorPos{
+        .{ .cursor = 0, .anchor = 0, .seq = 1 },
+        .{ .cursor = 6, .anchor = 6, .seq = 2 },
+    };
+    try ed.setCursors(&cs, 0, 1);
+    try ed.insertText("!");
+    try testing.expect(ed.undo_stack.items.len > 0);
+    ed.pushCursorHistory();
+    try testing.expect(ed.cursor_history.items.len > 0);
+
+    // clearLedgersOnly drops ledgers/history while keeping all cursors intact.
+    ed.clearLedgersOnly();
+    try testing.expectEqual(@as(usize, 0), ed.undo_stack.items.len);
+    try testing.expectEqual(@as(usize, 0), ed.redo_stack.items.len);
+    try testing.expectEqual(@as(usize, 0), ed.cursor_history.items.len);
+    try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+
+    // setPrimaryAt, setCursors (multi), and addCursor all clear stale col_sel.
+    const dummy_box = ColumnBoxState{ .anchor_line = 0, .anchor_px = 10, .active_line = 1, .active_px = 20 };
+    ed.col_sel = dummy_box;
+    ed.setPrimaryAt(2, 2, 2);
+    try testing.expect(ed.col_sel == null);
+
+    ed.col_sel = dummy_box;
+    try ed.setCursors(&cs, 0, 1);
+    try testing.expect(ed.col_sel == null);
+
+    ed.col_sel = dummy_box;
+    try ed.addCursor(.{ .cursor = 12, .anchor = 12 }, true);
+    try testing.expect(ed.col_sel == null);
+
+    // Single-cursor path of setPrimaryAt also clears col_sel.
+    ed.setSinglePos(1);
+    ed.col_sel = dummy_box;
+    ed.setPrimaryAt(3, 3, 3);
+    try testing.expect(ed.col_sel == null);
+}
+
 test {
-    // pull the undo-group and linops tests into zig build test (r5 §七-8)
+    // pull the undo-group, linops, and multicursor tests into zig build test (r5 §七-8)
     _ = @import("editor/undo.zig");
     _ = @import("editor/linops.zig");
+    _ = @import("editor/multicursor.zig");
 }

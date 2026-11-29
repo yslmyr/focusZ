@@ -19,7 +19,7 @@ const viewport = @import("viewport.zig");
 const PaneRect = viewport.PaneRect;
 
 const afterEdit = @import("editor_manager.zig").afterEdit;
-const clampScroll = @import("viewport.zig").clampScroll;
+const clampScrollPx = @import("viewport.zig").clampScrollPx;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const input = @import("input/input.zig");
 const invalidate = app_mod.invalidate;
@@ -228,10 +228,8 @@ pub fn findNextMatch(a: *App) void {
                 const line_start = a.workspace.buffer.lineColToByte(line_i, 0);
                 const hit = line_start + from + idx;
                 a.workspace.editor.setSingleSelection(hit + needle.len, hit);
+                clampScrollPx(a);
                 ensureCursorVisible(
-                    a,
-                );
-                clampScroll(
                     a,
                 );
                 return;

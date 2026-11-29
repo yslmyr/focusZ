@@ -22,6 +22,8 @@ const forcedBackend = render.forcedBackend;
 /// Release every D2D/D3D/DXGI device-chain COM object on `self`. Safe on
 /// partially initialized chains and regardless of `self.backend`.
 pub fn releaseComDeviceObjects(self: *Renderer) void {
+    if (self.scratch_brush) |b| comRelease(b);
+    self.scratch_brush = null;
     if (self.strip_bmp_d2d) |b| comRelease(b);
     self.strip_bmp_d2d = null;
     if (self.strip_ctx) |x| comRelease(x);
@@ -69,20 +71,43 @@ pub fn endFrameDraw(self: *Renderer) void {
     }
 }
 
-/// CopyResource canvas -> back buffer, then flip. Every failure means
-/// the device chain is gone (DXGI_ERROR_DEVICE_REMOVED/RESET) or
-/// unsalvageable; the caller rebuilds.
+/// CopyResource canvas -> back buffer, then flip with VSync (sync interval 1).
+/// Positive HRESULTs (e.g. DXGI_STATUS_OCCLUDED = 0x087A0001 on locked
+/// desktops) succeed as occluded frames without triggering device-loss
+/// recovery; negative HRESULTs mean the device chain is gone and the caller
+/// rebuilds.
 pub fn presentSwapchain(self: *Renderer, animated: bool) bool {
-    const sc = self.swapchain orelse return false;
-    const d3d = self.d3d_ctx orelse return false;
-    const canvas = self.canvas_tex orelse return false;
+    _ = animated;
+    const sc = self.swapchain orelse {
+        self.last_present_occluded = false;
+        return false;
+    };
+    const d3d = self.d3d_ctx orelse {
+        self.last_present_occluded = false;
+        return false;
+    };
+    const canvas = self.canvas_tex orelse {
+        self.last_present_occluded = false;
+        return false;
+    };
     var back: ?*gdip.ID3D11Texture2D = null;
-    if (sc.lpVtbl[0].GetBuffer.?(sc, 0, &gdip.IID_ID3D11Texture2D, @ptrCast(&back)) != 0) return false;
+    if (sc.lpVtbl[0].GetBuffer.?(sc, 0, &gdip.IID_ID3D11Texture2D, @ptrCast(&back)) != 0) {
+        self.last_present_occluded = false;
+        return false;
+    }
     defer comRelease(back.?);
     d3d.lpVtbl[0].CopyResource.?(d3d, @ptrCast(back.?), @ptrCast(canvas));
-    // 0 = hand the frame over immediately (interactive animation), 1 = wait
-    // for vblank (single repaints, where the latency does not matter).
-    return sc.lpVtbl[0].Present.?(sc, if (animated) 0 else 1, 0) == 0;
+    const hr = sc.lpVtbl[0].Present.?(sc, 1, 0);
+    if (hr == 0) {
+        self.last_present_occluded = false;
+        return true;
+    }
+    if (hr > 0) {
+        self.last_present_occluded = true;
+        return true;
+    }
+    self.last_present_occluded = false;
+    return false;
 }
 
 /// Release every device-dependent resource (bitmap targets, brushes'
@@ -123,6 +148,7 @@ pub fn recoverDeviceLost(self: *Renderer) bool {
     }
     const ok = self.hasBackBuffer();
     if (!ok) render.trace("d2d recovery failed: renderer has no back buffer", .{});
+    self.last_present_occluded = (self.backend != .d2d or self.swapchain == null);
     return ok;
 }
 
@@ -160,6 +186,10 @@ pub fn tryInitD2d(self: *Renderer) void {
 
     const dxgi = comQueryInterface(dev.?, &gdip.IID_IDXGIDevice, gdip.IDXGIDevice) orelse return;
     self.dxgi_dev = dxgi;
+    if (comQueryInterface(dev.?, &gdip.IID_IDXGIDevice1, gdip.IDXGIDevice1)) |dxgi1| {
+        defer comRelease(dxgi1);
+        _ = dxgi1.lpVtbl[0].SetMaximumFrameLatency.?(dxgi1, 1);
+    }
     var d2d_dev: ?*gdip.ID2D1Device = null;
     const factory1 = text.d2dFactory1() orelse return;
     if (factory1.lpVtbl[0].CreateDevice.?(factory1, @ptrCast(dxgi), &d2d_dev) != 0) return;

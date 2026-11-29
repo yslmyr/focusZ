@@ -65,10 +65,12 @@ pub const Strip = *StripEntry;
 // OpenGL glyph atlas). 512 entries ~ many screens of lines.
 pub const strip_cache_size: usize = 512; // power of two; ~54 live strips (27 rows x content+number), direct-mapped wants headroom to keep birthday collisions ~3
 
+pub const max_strips_per_frame: u32 = 24;
+
 /// A strip bitmap costs a full text layout; rendering one costs more than it
 /// saves; the cache warms up as scrolling slows.
 pub fn stripBudgetLeft(self: anytype) bool {
-    return self.strips_created_this_frame < 8;
+    return self.strips_created_this_frame < max_strips_per_frame;
 }
 
 /// Start of frame: reset the per-frame strip creation budget.
@@ -105,6 +107,16 @@ pub fn findStrip(self: anytype, key: u64, w: i32, h: i32) ?Strip {
     if (self.strip_cache.len == 0) return null;
     const e = &self.strip_cache[stripSlot(key)];
     if (e.key == key and e.gen == self.strip_gen and e.w == w and e.h == h and e.view != null)
+        return e;
+    return null;
+}
+
+/// Find a strip rendered for this key and row height without requiring the
+/// caller to pre-measure string width.
+pub fn findStripByKey(self: anytype, key: u64, h: i32) ?Strip {
+    if (self.strip_cache.len == 0) return null;
+    const e = &self.strip_cache[stripSlot(key)];
+    if (e.key == key and e.gen == self.strip_gen and e.h == h and e.view != null)
         return e;
     return null;
 }
@@ -222,55 +234,15 @@ fn pixelizeGdip(bmp: *gdip.GpBitmap, w: i32, h: i32) ?[]u32 {
     return pixels;
 }
 
-/// CPU readback of the finished D2D strip scratch via a CPU_READ staging
-/// bitmap (the same pattern readbackPixelsD2d uses for the frame).
-fn pixelizeD2d(sctx: *gdip.ID2D1DeviceContext, bmp: *gdip.ID2D1Bitmap1, w: i32, h: i32) ?[]u32 {
-    const props = gdip.D2D1_BITMAP_PROPERTIES1{
-        .pixelFormat = .{
-            .format = gdip.DXGI_FORMAT_B8G8R8A8_UNORM,
-            .alphaMode = gdip.D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        .dpiX = 96.0,
-        .dpiY = 96.0,
-        .bitmapOptions = gdip.D2D1_BITMAP_OPTIONS_CPU_READ | gdip.D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        .colorContext = null,
-    };
-    var staging: ?*gdip.ID2D1Bitmap1 = null;
-    if (sctx.lpVtbl[0].CreateBitmap.?(sctx, .{ .width = @intCast(w), .height = @intCast(h) }, null, 0, &props, &staging) != 0)
-        return null;
-    defer comRelease(staging.?);
-    const src_base: *gdip.ID2D1Bitmap = asBase(gdip.ID2D1Bitmap, bmp);
-    const staging_base: *gdip.ID2D1Bitmap = asBase(gdip.ID2D1Bitmap, staging.?);
-    if (staging_base.lpVtbl[0].CopyFromBitmap.?(staging_base, null, src_base, null) != 0)
-        return null;
-    var mapped = gdip.D2D1_MAPPED_RECT{ .pitch = 0, .bits = null };
-    if (staging.?.lpVtbl[0].Map.?(staging, gdip.D2D1_MAP_OPTIONS_READ, &mapped) != 0)
-        return null;
-
-    const n: usize = @intCast(w * h);
-    const pixels = strip_alloc.alloc(u32, n) catch {
-        _ = staging.?.lpVtbl[0].Unmap.?(staging);
-        return null;
-    };
-    const row: usize = @intCast(w);
-    var y: usize = 0;
-    while (y < @as(usize, @intCast(h))) : (y += 1) {
-        const src_row: [*]u32 = @ptrCast(@alignCast(mapped.bits.? + y * mapped.pitch));
-        @memcpy(pixels[y * row .. (y + 1) * row], src_row[0..row]);
-    }
-    _ = staging.?.lpVtbl[0].Unmap.?(staging);
-    return pixels;
-}
-
 /// Finish the strip started by beginStrip and cache it under `key`:
-/// pixelize the scratch into the canonical buffer, derive the backend
-/// blit view from those pixels, release the scratch.
+/// on D2D, cache the GPU target bitmap directly with zero CPU readback stall;
+/// on GDI+, pixelize the scratch into the canonical buffer and wrap as view.
 pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
     if (self.backend == .d2d) {
         const bmp = self.strip_bmp_d2d orelse return;
         const sctx = self.strip_ctx orelse return;
         _ = asRenderTarget(sctx).lpVtbl[0].EndDraw.?(asRenderTarget(sctx), null, null); // flush the strip
-        sctx.lpVtbl[0].SetTarget.?(sctx, null); // detach before reading back
+        sctx.lpVtbl[0].SetTarget.?(sctx, null); // detach before caching
         if (self.strip_cache.len == 0) {
             const buf = self.cache_alloc.alloc(StripEntry, strip_cache_size) catch {
                 // OOM: dispose the finished scratch strip cleanly and return without caching.
@@ -283,37 +255,8 @@ pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
         }
         const e = &self.strip_cache[stripSlot(key)];
         releaseEntry(self, e);
-        if (pixelizeD2d(sctx, bmp, w, h)) |pixels| {
-            // Derived view: one-time upload the blits replay.
-            const view_props = gdip.D2D1_BITMAP_PROPERTIES1{
-                .pixelFormat = .{
-                    .format = gdip.DXGI_FORMAT_B8G8R8A8_UNORM,
-                    .alphaMode = gdip.D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                .dpiX = 96.0,
-                .dpiY = 96.0,
-                .bitmapOptions = gdip.D2D1_BITMAP_OPTIONS_NONE,
-                .colorContext = null,
-            };
-            var view: ?*gdip.ID2D1Bitmap1 = null;
-            if (sctx.lpVtbl[0].CreateBitmap.?(sctx, .{ .width = @intCast(w), .height = @intCast(h) }, pixels.ptr, @intCast(4 * w), &view_props, &view) == 0) {
-                comRelease(bmp); // scratch's job is done: pixels are the truth
-                e.* = .{ .key = key, .gen = self.strip_gen, .w = w, .h = h, .pixels = pixels, .view = view };
-                self.strip_bmp_d2d = null;
-                return;
-            }
-            // upload failed: keep the scratch as the view (fallback below)
-            strip_alloc.free(pixels);
-            e.* = .{ .key = key, .gen = self.strip_gen, .w = w, .h = h, .pixels = null, .view = bmp };
-            self.strip_bmp_d2d = null;
-            return;
-        }
-        // readback failed: cache the native scratch (portability skipped,
-        // the line still renders)
         e.* = .{ .key = key, .gen = self.strip_gen, .w = w, .h = h, .pixels = null, .view = bmp };
         self.strip_bmp_d2d = null;
-        // The frame draw session was never touched; the pane blit that
-        // follows (drawStrip) simply continues on it, inside the clip.
         return;
     }
     const bmp = self.strip_bmp orelse return;
@@ -408,8 +351,8 @@ pub fn drawStrip(self: anytype, strip: Strip, x: f32, y: f32, w: i32, h: i32) vo
     _ = gdip.GdipDrawImageRectRectI(
         self.graphics,
         @ptrCast(bmp),
-        num.clampInt(c_int, x),
-        num.clampInt(c_int, y),
+        num.floorInt(c_int, x),
+        num.floorInt(c_int, y),
         w,
         h,
         0,
@@ -466,6 +409,9 @@ test "strip cache: slot hashing, hit/miss, generation invalidation and releaseAl
         .view = @ptrCast(&sentinel),
     };
     try std.testing.expectEqual(&r.strip_cache[slot], findStrip(&r, key, 120, 24).?);
+    try std.testing.expectEqual(&r.strip_cache[slot], findStripByKey(&r, key, 24).?);
+    try std.testing.expectEqual(@as(?Strip, null), findStripByKey(&r, key +% 1, 24));
+    try std.testing.expectEqual(@as(?Strip, null), findStripByKey(&r, key, 25));
     try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key +% 1, 120, 24));
     try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 119, 24));
     try std.testing.expectEqual(@as(?Strip, null), findStrip(&r, key, 120, 25));
@@ -493,7 +439,9 @@ test "strip cache: slot hashing, hit/miss, generation invalidation and releaseAl
 
     // 4. Budget tracking and releaseAll pixel cleanup.
     try std.testing.expect(stripBudgetLeft(&r));
-    r.strips_created_this_frame = 8;
+    r.strips_created_this_frame = max_strips_per_frame - 1;
+    try std.testing.expect(stripBudgetLeft(&r));
+    r.strips_created_this_frame = max_strips_per_frame;
     try std.testing.expect(!stripBudgetLeft(&r));
     resetBudget(&r);
     try std.testing.expect(stripBudgetLeft(&r));

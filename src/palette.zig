@@ -18,7 +18,13 @@ const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
 const SearchFileKind = @import("app.zig").SearchFileKind;
 
-pub const Mode = enum { commands, files, search, projects, themes, languages, ui_langs };
+pub const Mode = enum { commands, files, search, projects, projects_delete, themes, languages, ui_langs };
+
+pub const ProjectItem = struct {
+    name: []const u8,
+    path: []const u8,
+    active: bool = false,
+};
 
 pub const SearchResult = struct {
     file: []const u8, // borrowed from main's file list (persists)
@@ -49,6 +55,7 @@ pub const Palette = struct {
     pub const rowAt = @import("palette/win.zig").rowAt;
     pub const updateHoverFromY = @import("palette/win.zig").updateHoverFromY;
     pub const wheelScroll = @import("palette/win.zig").wheelScroll;
+    pub const onFilesUpdated = @import("palette/win.zig").onFilesUpdated;
     pub const paletteProc = @import("palette/win.zig").paletteProc;
     pub const proc = @import("palette/win.zig").proc;
     // --- draw ---
@@ -58,9 +65,13 @@ pub const Palette = struct {
     pub const paint = @import("palette/draw.zig").paint;
     pub const pathTail = @import("palette/draw.zig").pathTail;
     // --- filter ---
+    pub const invalidateFilterCache = @import("palette/filter.zig").invalidateFilterCache;
     pub const previewSelected = @import("palette/filter.zig").previewSelected;
     pub const matchCount = @import("palette/filter.zig").matchCount;
     pub const itemCount = @import("palette/filter.zig").itemCount;
+    pub const nthCommand = @import("palette/filter.zig").nthCommand;
+    pub const nthFile = @import("palette/filter.zig").nthFile;
+    pub const nthProject = @import("palette/filter.zig").nthProject;
     pub const nthTheme = @import("palette/filter.zig").nthTheme;
     pub const nthLanguage = @import("palette/filter.zig").nthLanguage;
     pub const nthUiLang = @import("palette/filter.zig").nthUiLang;
@@ -68,6 +79,8 @@ pub const Palette = struct {
     pub const rankInsert = @import("palette/filter.zig").rankInsert;
     pub const filteredCommands = @import("palette/filter.zig").filteredCommands;
     pub const filteredFiles = @import("palette/filter.zig").filteredFiles;
+    pub const fileDisplay = @import("palette/filter.zig").fileDisplay;
+    pub const filteredProjects = @import("palette/filter.zig").filteredProjects;
     pub const effectiveCaseSensitive = @import("palette/filter.zig").effectiveCaseSensitive;
     pub const rerunSearch = @import("palette/filter.zig").rerunSearch;
     pub const commit = @import("palette/filter.zig").commit;
@@ -126,9 +139,12 @@ pub const Palette = struct {
     ) usize = null,
     on_search_pick: ?*const fn (h: *anyopaque, res: SearchResult) void = null,
     on_close: ?*const fn (h: *anyopaque) void = null, // main frees the search cache
-    project_list: []const []const u8 = &.{}, // candidate project dirs
+    project_list: []const ProjectItem = &.{}, // registered project entries
     on_project: ?*const fn (h: *anyopaque, dir: []const u8) void = null,
+    on_project_delete: ?*const fn (h: *anyopaque, dir: []const u8) void = null,
     file_list: []const []const u8 = &.{},
+    file_list_root: []const u8 = &.{},
+    files_loading: bool = false,
     theme_list: []const []const u8 = &.{}, // full paths; the name is shown
     on_theme: ?*const fn (h: *anyopaque, path: []const u8) void = null,
     /// Live preview: called whenever the theme selection moves (keyboard,
@@ -164,6 +180,27 @@ pub const Palette = struct {
     case_override: ?bool = null, // null = smart (sensitive iff needle has uppercase)
     whole_word: bool = false,
     regex_search: bool = false,
+
+    // Filter/rank cache (P1-6): rebuilt only when mode, query, UI language,
+    // or backing list changes; WM_PAINT / WM_MOUSEMOVE / wheelScroll read O(1).
+    filter_cache_valid: bool = false,
+    filter_cache_mode: Mode = .commands,
+    filter_cache_lang: @import("i18n.zig").Lang = .en,
+    filter_cache_query: [256]u8 = undefined,
+    filter_cache_query_len: usize = 0,
+    filter_cache_query_hash: u64 = 0,
+    filter_cache_file_ptr: usize = 0,
+    filter_cache_file_len: usize = 0,
+    filter_cache_file_root_ptr: usize = 0,
+    filter_cache_file_root_len: usize = 0,
+    filter_cache_theme_ptr: usize = 0,
+    filter_cache_theme_len: usize = 0,
+    filter_cache_proj_ptr: usize = 0,
+    filter_cache_proj_len: usize = 0,
+    filter_cache_indices: [max_results]u32 = undefined,
+    filter_cache_count: usize = 0,
+    filter_cache_total: usize = 0,
+    filter_cache_rebuilds: usize = 0,
 
     pub const list_cap: usize = 12; // self.visible rows
 

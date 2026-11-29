@@ -47,10 +47,18 @@ pub const PaintSession = struct {
 
 var quit_requested: bool = false;
 
-/// Declare DPI awareness BEFORE any window/DC exists: without it Windows
-/// bitmap-stretches the 96-dpi output and text looks blurry (one reason focus
-/// looks sharper).
+/// Declare DPI awareness BEFORE any window/DC exists: prefer Per-Monitor V2
+/// (Win10 1703+) so multi-monitor setups with mixed scaling stay crisp,
+/// falling back to System DPI awareness on older Windows.
 pub fn setup() void {
+    if (w.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"))) |user32| {
+        if (w.GetProcAddress(user32, "SetProcessDpiAwarenessContext")) |raw_fn| {
+            const SetDpiCtxFn = *const fn (isize) callconv(.winapi) w.BOOL;
+            const setDpiCtx: SetDpiCtxFn = @ptrFromInt(@intFromPtr(raw_fn));
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+            if (setDpiCtx(@as(isize, -4)) != 0) return;
+        }
+    }
     _ = w.SetProcessDPIAware();
 }
 
@@ -229,6 +237,50 @@ pub fn destroyWindow(win: Window) void {
     if (win.handle != null) _ = w.DestroyWindow(win.handle);
 }
 
+/// Messages drained per non-blocking pump call. The cap keeps a permanently
+/// busy queue from starving the frame body.
+const nonblocking_pump_max: usize = 256;
+
+/// Block until an OS message, input event, or timer arrives on this thread's
+/// message queue. Skips waiting when quit has already been requested.
+pub fn waitMessage() void {
+    if (quit_requested) return;
+    _ = w.WaitMessage();
+}
+
+/// Drain up to `nonblocking_pump_max` queued messages without blocking.
+/// On `WM_QUIT`, sets `quit_requested = true` and returns `false`; returns
+/// `true` once the queue drains (or reaches 256 messages) without quitting.
+pub fn pumpMessagesNonBlocking() bool {
+    if (quit_requested) return false;
+    var msg: w.MSG = undefined;
+    var drained: usize = 0;
+    while (drained < nonblocking_pump_max and w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+        if (msg.message == w.WM_QUIT) {
+            quit_requested = true;
+            return false;
+        }
+        _ = w.TranslateMessage(&msg);
+        _ = w.DispatchMessageW(&msg);
+        if (quit_requested) return false;
+        drained += 1;
+    }
+    return true;
+}
+
+/// True when `win` is an existing window currently minimized (iconic).
+/// Always false for a headless/null handle.
+pub fn isMinimized(win: Window) bool {
+    if (win.handle == null) return false;
+    return w.IsIconic(win.handle) != 0;
+}
+
+/// Block until the next DWM composition frame (fallback VSync pacing when
+/// swapchain Present is occluded or on CPU/GDI+ presentation paths).
+pub fn dwmFlush() void {
+    _ = w.DwmFlush();
+}
+
 /// Messages drained per pump call. The cap keeps a permanently busy queue from
 /// starving the input frame: the loop always returns to the frame body.
 const pump_batch_max: usize = 64;
@@ -283,7 +335,7 @@ pub fn killTimer(win: Window, id: TimerId) void {
 
 pub fn invalidate(win: Window) void {
     if (win.handle == null) return; // empty handle: no-op (never broadcast)
-    _ = w.InvalidateRect(win.handle, null, 1);
+    _ = w.InvalidateRect(win.handle, null, 0);
 }
 
 pub fn updateWindow(win: Window) void {
@@ -1223,7 +1275,7 @@ pub fn showWindowRaw(h: Handle, cmd: i32) void {
 }
 
 pub fn invalidateRect(h: Handle) void {
-    if (h != null) _ = w.InvalidateRect(h, null, 1);
+    if (h != null) _ = w.InvalidateRect(h, null, 0);
 }
 
 pub fn updateWindowRaw(h: Handle) void {
@@ -1541,6 +1593,113 @@ pub fn writeSmallFile(path_w: [*:0]const u16, bytes: []const u8) bool {
     return writeAllToHandle(handle, bytes);
 }
 
+/// Write a small file atomically via `<path>.tmp` + FlushFileBuffers +
+/// MoveFileExW(MOVEFILE_REPLACE_EXISTING). Falls back to writeSmallFile if
+/// the path is too long for the stack `.tmp` buffer.
+pub fn writeSmallFileAtomic(path_w: [*:0]const u16, bytes: []const u8) bool {
+    const path_len = std.mem.len(path_w);
+    if (path_len + 5 >= 1024) return writeSmallFile(path_w, bytes);
+    var tmp_w: [1024:0]u16 = undefined;
+    @memcpy(tmp_w[0..path_len], path_w[0..path_len]);
+    const suffix = [_]u16{ '.', 't', 'm', 'p' };
+    @memcpy(tmp_w[path_len .. path_len + suffix.len], &suffix);
+    tmp_w[path_len + suffix.len] = 0;
+
+    const handle = w.CreateFileW(@ptrCast(&tmp_w), w.GENERIC_WRITE, 0, null, w.CREATE_ALWAYS, w.FILE_ATTRIBUTE_NORMAL, null);
+    if (handle == w.INVALID_HANDLE_VALUE or handle == null) return false;
+    var open = true;
+    defer if (open) {
+        _ = w.CloseHandle(handle);
+    };
+    if (!writeAllToHandle(handle, bytes) or w.FlushFileBuffers(handle) == 0) {
+        _ = w.CloseHandle(handle);
+        open = false;
+        _ = w.DeleteFileW(@ptrCast(&tmp_w));
+        return false;
+    }
+    _ = w.CloseHandle(handle);
+    open = false;
+    if (w.MoveFileExW(@ptrCast(&tmp_w), path_w, w.MOVEFILE_REPLACE_EXISTING) == 0) {
+        _ = w.DeleteFileW(@ptrCast(&tmp_w));
+        return false;
+    }
+    return true;
+}
+
+pub fn isDirectory(path_w: [*:0]const u16) bool {
+    const attrs = w.GetFileAttributesW(path_w);
+    return attrs != w.INVALID_FILE_ATTRIBUTES and (attrs & w.FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+pub fn fileExists(path_w: [*:0]const u16) bool {
+    return w.GetFileAttributesW(path_w) != w.INVALID_FILE_ATTRIBUTES;
+}
+
+const clsid_file_open_dialog = w.GUID{
+    .Data1 = 0xdc1c5a9c,
+    .Data2 = 0xe88a,
+    .Data3 = 0x4dde,
+    .Data4 = .{ 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7 },
+};
+
+const iid_ifile_open_dialog = w.IID{
+    .Data1 = 0xd57c7288,
+    .Data2 = 0xd4ad,
+    .Data3 = 0x4768,
+    .Data4 = .{ 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 },
+};
+
+/// Native folder picker via COM IFileOpenDialog (FOS_PICKFOLDERS).
+/// Returns an owned UTF-8 path on OK, or null on cancel/error.
+pub fn pickFolderDialog(alloc: std.mem.Allocator, owner: Handle, title: ?[]const u8) ?[]u8 {
+    const wchar = @import("../wchar.zig");
+    const coinit_apartment: u32 = 0x2;
+    const coinit_disable_ole1dde: u32 = 0x4;
+    const clsctx_inproc_server: u32 = 0x1;
+    const rpc_e_changed_mode: i32 = @bitCast(@as(u32, 0x80010106));
+
+    const hr_init = w.CoInitializeEx(null, coinit_apartment | coinit_disable_ole1dde);
+    const should_uninit = (hr_init == 0 or hr_init == 1);
+    if (hr_init < 0 and hr_init != rpc_e_changed_mode) return null;
+    defer if (should_uninit) w.CoUninitialize();
+    defer if (owner != null) {
+        _ = setForegroundWindow(owner);
+        _ = setFocus(owner);
+    };
+
+    var dlg: ?*w.IFileOpenDialog = null;
+    const hr_create = w.CoCreateInstance(&clsid_file_open_dialog, null, clsctx_inproc_server, &iid_ifile_open_dialog, @ptrCast(&dlg));
+    if (hr_create < 0 or dlg == null) return null;
+    const d = dlg.?;
+    defer _ = d.lpVtbl[0].Release.?(d);
+
+    var opts: w.FILEOPENDIALOGOPTIONS = 0;
+    if (d.lpVtbl[0].GetOptions.?(d, &opts) >= 0) {
+        const extra_opts: w.FILEOPENDIALOGOPTIONS = @bitCast(@as(u32, w.FOS_PICKFOLDERS | w.FOS_FORCEFILESYSTEM | w.FOS_PATHMUSTEXIST | w.FOS_NOCHANGEDIR));
+        _ = d.lpVtbl[0].SetOptions.?(d, opts | extra_opts);
+    }
+    if (title) |t| {
+        var wtitle: [128:0]u16 = @splat(0);
+        if (wchar.toUtf16Z(wtitle[0..], t)) |_| {
+            _ = d.lpVtbl[0].SetTitle.?(d, @ptrCast(&wtitle));
+        } else |_| {}
+    }
+
+    if (d.lpVtbl[0].Show.?(d, owner) != 0) return null;
+
+    var item: ?*w.IShellItem = null;
+    if (d.lpVtbl[0].GetResult.?(d, &item) < 0 or item == null) return null;
+    const it = item.?;
+    defer _ = it.lpVtbl[0].Release.?(it);
+
+    var psz: w.LPWSTR = null;
+    if (it.lpVtbl[0].GetDisplayName.?(it, w.SIGDN_FILESYSPATH, &psz) < 0 or psz == null) return null;
+    defer w.CoTaskMemFree(@ptrCast(psz));
+
+    const p0: [*:0]const u16 = @ptrCast(psz);
+    return wchar.utf16LeToUtf8AllocExact(alloc, p0[0..std.mem.len(p0)]) catch null;
+}
+
 /// GetSaveFileNameW wrapped whole: the platform owns the OPENFILENAMEW
 /// idiom (double-NUL filter list, wide buffers, OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR)
 /// and the wide->UTF-8 conversion. Returns a heap path the caller owns, or
@@ -1567,6 +1726,8 @@ pub fn saveFileDialog(alloc: std.mem.Allocator, owner: Handle, default_name: []c
 
 /// App-private window message for the async loader's completion post.
 pub const wm_app_load_done = w.WM_APP + 1;
+/// App-private window message posted when background file indexing finishes.
+pub const wm_app_files_done: u32 = w.WM_APP + 8;
 
 /// Where theme files live relative to the working directory (Windows
 /// install layout: the exe sits in zig-out/bin or the install dir).
@@ -1603,6 +1764,40 @@ pub fn desktopDpi() f32 {
     return @floatFromInt(d);
 }
 
+/// Effective DPI for `hwnd` via GetDpiForWindow (Win10 1607+), falling back
+/// to desktopDpi() when `hwnd == null` or on older Windows.
+pub fn windowDpi(hwnd: Handle) u32 {
+    if (hwnd != null) {
+        if (w.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"))) |user32| {
+            if (w.GetProcAddress(user32, "GetDpiForWindow")) |raw_fn| {
+                const GetDpiFn = *const fn (Handle) callconv(.winapi) w.UINT;
+                const getDpi: GetDpiFn = @ptrFromInt(@intFromPtr(raw_fn));
+                const d = getDpi(hwnd);
+                if (d > 0) return d;
+            }
+        }
+    }
+    return num.clampIntMin(u32, @round(desktopDpi()), 96);
+}
+
+/// Apply the OS-suggested window rectangle carried in WM_DPICHANGED's lparam.
+pub fn applyDpiSuggestedRect(hwnd: Handle, lparam: isize) void {
+    if (hwnd == null or lparam == 0) return;
+    const suggested: *const w.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+    const sw: i32 = suggested.right - suggested.left;
+    const sh: i32 = suggested.bottom - suggested.top;
+    if (sw <= 0 or sh <= 0) return;
+    _ = w.SetWindowPos(
+        hwnd,
+        null,
+        suggested.left,
+        suggested.top,
+        sw,
+        sh,
+        w.SWP_NOZORDER | w.SWP_NOACTIVATE,
+    );
+}
+
 // Opt-in diagnostics: FOCUSZ_TRACE=<path> appends one line per step to that
 // file. A file (rather than std.debug.print) is used because the app is a
 // GUI-subsystem binary with no console, and stdout/stderr are not reliably
@@ -1636,4 +1831,9 @@ pub fn trace(comptime fmt: []const u8, args: anytype) void {
     _ = w.SetFilePointer(h, 0, null, w.FILE_END);
     var written: w.DWORD = 0;
     _ = w.WriteFile(h, line.ptr, @intCast(line.len), &written, null);
+}
+
+test "windowDpi fallback and applyDpiSuggestedRect null guards" {
+    try std.testing.expect(windowDpi(null) >= 96);
+    applyDpiSuggestedRect(null, 0);
 }

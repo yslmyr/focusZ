@@ -727,7 +727,9 @@ pub fn makeDWriteFormat(self: anytype, font_size_px: f32) !void {
     if (m.height == 0) return error.DWriteFailed;
     self.dw_line_h = m.height;
     self.dw_baseline = m.baseline;
-    self.line_height = m.height * line_height_scale;
+    // Snap to integer physical pixels so row tops, scroll targets, strip heights,
+    // and tween landings stay pixel-aligned without 1px inter-line accordion jitter.
+    self.line_height = @max(1.0, @round(m.height * line_height_scale));
 
     // Pin the line grid: by default DWrite sizes each line from its runs, so
     // a fallback CJK run (taller ascent - YaHei pushes it ~2.5px at 14pt)

@@ -243,7 +243,7 @@ pub const Input = struct {
             },
             0x020E => { // WM_MOUSEHWHEEL (tilt wheel)
                 self.mods = translate.modsNow();
-                self.push(translate.fromHorizontalWheel(wparam));
+                self.push(translate.fromHorizontalWheel(wparam, lparam));
             },
             0x02A3 => self.push(translate.fromMouseLeave()), // WM_MOUSELEAVE
             // WM_CLOSE is NOT collected: wndProc handles it directly (the
@@ -521,4 +521,36 @@ test "system keys keep the raw message for the DefWindowProc replay" {
     const ev = in.next().?;
     try t.expect(ev.system);
     try t.expect(ev.mods.alt);
+}
+
+test "consumed WM_SYSKEYDOWN printable key does not eat immediate WM_CHAR (P2-22)" {
+    const t = std.testing;
+    const W = @import("../c.zig").w;
+    var in: Input = .{};
+    in.beginFrame();
+    in.collect(W.WM_SYSKEYDOWN, 'F', 1 << 29);
+    const ev = in.next().?;
+    try t.expect(ev.system);
+    try t.expectEqual(@as(u8, 0), ev.text_input_count);
+    in.noteKeyboardOutcome(ev, true);
+    try t.expectEqual(@as(u8, 0), in.suppress_text_input);
+    in.collect(W.WM_CHAR, 'a', 0);
+    const typed = in.next().?;
+    try t.expectEqual(EventKind.text_input, typed.kind);
+    try t.expectEqual(@as(u21, 'a'), typed.utf32);
+}
+
+test "WM_MOUSEHWHEEL carries signed delta and screen coordinates (P2-23)" {
+    const t = std.testing;
+    var in: Input = .{};
+    in.beginFrame();
+    const wp: usize = @as(usize, @as(u16, @bitCast(@as(i16, 120)))) << 16;
+    const lp: isize = (@as(isize, 320) << 16) | 640;
+    in.collect(0x020E, wp, lp);
+    const ev = in.next().?;
+    try t.expectEqual(EventKind.wheel, ev.kind);
+    try t.expectEqual(translate.Axis.horizontal, ev.axis);
+    try t.expectEqual(@as(i16, 120), ev.wheel_delta);
+    try t.expectEqual(@as(i32, 640), ev.screen_x);
+    try t.expectEqual(@as(i32, 320), ev.screen_y);
 }

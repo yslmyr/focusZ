@@ -180,7 +180,10 @@ pub fn tokenizeLineLang(line: []const u8, lang: ?*const langs_data.Lang, out: []
             const start = i;
             i += 1;
             if (line[i] == '\\') i += 1;
-            i += 1; // the char itself
+            if (i < line.len) {
+                const clen = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+                i = @min(line.len, i + clen);
+            }
             if (i < line.len and line[i] == '\'') i += 1;
             E.emit(out, &n, start, i - start, .char_literal);
             continue;
@@ -346,4 +349,29 @@ test "char literal and block comment" {
     try std.testing.expectEqual(TokenKind.char_literal, kindOf(null, "x = 'a';", "'a'"));
     try std.testing.expectEqual(TokenKind.multiline_comment, kindOf(null, "/* note */ x;", "/* note */"));
     try std.testing.expectEqual(TokenKind.comment, kindOf(null, "x; // note", "// note"));
+}
+
+test "single-quote multi-byte UTF-8 never splits codepoints" {
+    const cases = [_][]const u8{
+        "const c = '中';",
+        "s = '中文'",
+        "const s = '中文' + '日本';",
+        "const e = '\u{1F600}';",
+        "const esc = '\\中';",
+    };
+    for (cases) |line| {
+        var toks: [64]Token = undefined;
+        const n = tokenizeLineLang(line, null, &toks);
+        try std.testing.expect(n > 0);
+        var pos: usize = 0;
+        for (toks[0..n]) |t| {
+            try std.testing.expectEqual(pos, t.start);
+            const slice = line[t.start .. t.start + t.len];
+            try std.testing.expect(std.unicode.utf8ValidateSlice(slice));
+            pos += t.len;
+        }
+        try std.testing.expectEqual(line.len, pos);
+    }
+    try std.testing.expectEqual(TokenKind.char_literal, kindOf(null, "const c = '中';", "'中'"));
+    try std.testing.expectEqual(TokenKind.char_literal, kindOf(null, "const e = '\u{1F600}';", "'\u{1F600}'"));
 }

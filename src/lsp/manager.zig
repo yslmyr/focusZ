@@ -129,13 +129,13 @@ pub const builtin_defs = [_]Definition{
     },
 };
 
-/// Find the definition handling this path (first ext match wins).
-/// Config [lsp.*] definitions WIN over builtins (project overrides), but
-/// they are per-App state, so definitionFor takes the App. The no-App
-/// variant (tests/startup) sees builtins only.
+/// Find the definition handling this path.
+/// Config `[lsp.*]` definitions WIN over builtins, and later entries
+/// (project-level overrides) win over earlier (global) entries (P1-5).
 pub fn definitionFor(a: *App, path: []const u8) ?*const Definition {
-    var i: usize = 0;
-    while (i < a.lsp_cfg_count) : (i += 1) {
+    var i: usize = a.lsp_cfg_count;
+    while (i > 0) {
+        i -= 1;
         const d = &a.lsp_cfg_defs[i];
         for (d.exts) |e| {
             if (std.ascii.endsWithIgnoreCase(path, e)) return d;
@@ -160,6 +160,110 @@ pub fn isTsPath(a: *App, path: []const u8) bool {
     return std.mem.eql(u8, d.name, "typescript");
 }
 
+fn cleanPathForCompare(raw: []const u8, buf: []u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return s;
+
+    var unc = false;
+    if (s.len >= 4 and (s[0] == '\\' or s[0] == '/') and (s[1] == '\\' or s[1] == '/') and s[2] == '?' and (s[3] == '\\' or s[3] == '/')) {
+        const rest = s[4..];
+        if (rest.len >= 4 and std.ascii.eqlIgnoreCase(rest[0..3], "UNC") and (rest[3] == '\\' or rest[3] == '/')) {
+            s = rest[4..];
+            unc = true;
+        } else {
+            s = rest;
+        }
+    }
+    if (!unc and s.len >= 2 and (s[0] == '\\' or s[0] == '/') and (s[1] == '\\' or s[1] == '/')) {
+        unc = true;
+    }
+    if (unc) {
+        var k: usize = 0;
+        while (k < s.len and (s[k] == '\\' or s[k] == '/')) : (k += 1) {}
+        s = s[k..];
+    }
+
+    var out_len: usize = 0;
+    if (unc) {
+        if (buf.len < 2) return s;
+        buf[0] = '\\';
+        buf[1] = '\\';
+        out_len = 2;
+    }
+    var prev_slash = false;
+    for (s) |ch| {
+        const c: u8 = if (ch == '/') '\\' else ch;
+        if (c == '\\') {
+            if (prev_slash) continue;
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        if (out_len >= buf.len) return s;
+        buf[out_len] = c;
+        out_len += 1;
+    }
+    if (!unc and out_len == 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
+        if (out_len < buf.len) {
+            buf[out_len] = '\\';
+            out_len += 1;
+        }
+    } else {
+        while (out_len > 1 and buf[out_len - 1] == '\\') {
+            if (!unc and out_len == 3 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') break;
+            if (unc and out_len == 2) break;
+            out_len -= 1;
+        }
+    }
+    return buf[0..out_len];
+}
+
+fn rootsEqual(a_path: []const u8, b_path: []const u8) bool {
+    var ba: [2048]u8 = undefined;
+    var bb: [2048]u8 = undefined;
+    const sa = cleanPathForCompare(a_path, &ba);
+    const sb = cleanPathForCompare(b_path, &bb);
+    if (sa.len == 0 or sb.len == 0) return false;
+    return std.ascii.eqlIgnoreCase(sa, sb);
+}
+
+fn isPathUnderRoot(path: []const u8, root: []const u8) bool {
+    var bp: [2048]u8 = undefined;
+    var br: [2048]u8 = undefined;
+    const sp = cleanPathForCompare(path, &bp);
+    const sr = cleanPathForCompare(root, &br);
+    if (sr.len == 0 or sp.len < sr.len) return false;
+    if (!std.ascii.eqlIgnoreCase(sp[0..sr.len], sr)) return false;
+    if (sp.len == sr.len) return true;
+    return sr[sr.len - 1] == '\\' or sp[sr.len] == '\\';
+}
+
+fn hasRootMarker(dir: []const u8) bool {
+    const wchar_mod = @import("../wchar.zig");
+    const markers = [_][]const u8{
+        ".git",
+        "package.json",
+        "tsconfig.json",
+        "pyproject.toml",
+        "focus-config",
+        ".focus-config",
+        "build.zig",
+        "build.zig.zon",
+        "Cargo.toml",
+        "go.mod",
+        "Makefile",
+        "CMakeLists.txt",
+    };
+    var probe_u8: [1200]u8 = undefined;
+    var probe_w: [1200:0]u16 = @splat(0);
+    for (markers) |mk| {
+        const joined = std.fmt.bufPrint(&probe_u8, "{s}\\{s}", .{ dir, mk }) catch continue;
+        _ = wchar_mod.toUtf16Z(probe_w[0..], joined) catch continue;
+        if (platform.getFileAttributes(@ptrCast(&probe_w)) != w.INVALID_FILE_ATTRIBUTES) return true;
+    }
+    return false;
+}
+
 /// One running server: which definition + what root it was started for.
 pub const Server = struct {
     def: *const Definition,
@@ -172,7 +276,7 @@ pub const Server = struct {
     }
 
     fn matches(self: *const Server, def: *const Definition, root: []const u8) bool {
-        return self.def == def and std.mem.eql(u8, self.rootSlice(), root);
+        return self.def == def and rootsEqual(self.rootSlice(), root);
     }
 };
 
@@ -183,18 +287,93 @@ fn bufferText(a: *App, buf: *Buffer) ?[]u8 {
     return text;
 }
 
-/// Root for a file under `def`: the explicit project root when set, else
-/// the file's directory (per-language root markers are v2 — the explicit
-/// root + file-dir cover the E2E'd cases). The key is ABSOLUTE (review
-/// P1-5): dirname of a relative slot path ("gui-test") used to key a
-/// different server than the absolute project root that appears after the
-/// session restore re-runs loadConfig — two live servers for one file,
-/// diagnostics racing between them (seen live: two node children of one
-/// editor process).
+/// Root for a file under `def`: use `a.layout.project_root` ONLY when `path`
+/// actually resides inside `project_root` (P1-4); otherwise derive the root
+/// from `path`'s directory / nearest ancestor project marker so retained dirty
+/// files from an old project never cross-attach to the new project's LSP server.
+/// The returned key is ALWAYS absolute (stored in `buf`).
 fn rootFor(a: *App, path: []const u8, buf: []u8) ?[]const u8 {
-    if (a.layout.project_root) |pr| return pr;
-    const dir = std.fs.path.dirname(path) orelse return null;
-    return client_mod.absPathInto(dir, buf) orelse dir;
+    var path_abs_buf: [2048]u8 = undefined;
+    const path_abs = client_mod.absPathInto(path, &path_abs_buf) orelse path;
+
+    if (a.layout.project_root) |pr| {
+        var pr_abs_buf: [2048]u8 = undefined;
+        const pr_abs = client_mod.absPathInto(pr, &pr_abs_buf) orelse pr;
+        if (isPathUnderRoot(path_abs, pr_abs)) {
+            if (pr_abs.len <= buf.len) {
+                @memcpy(buf[0..pr_abs.len], pr_abs);
+                return buf[0..pr_abs.len];
+            }
+            return pr;
+        }
+    }
+
+    const dir = std.fs.path.dirname(path_abs) orelse return null;
+    var chosen: []const u8 = dir;
+    var cur: []const u8 = dir;
+    while (cur.len > 3) {
+        if (hasRootMarker(cur)) {
+            chosen = cur;
+            break;
+        }
+        const parent = std.fs.path.dirname(cur) orelse break;
+        if (parent.len >= cur.len or parent.len <= 3) break;
+        cur = parent;
+    }
+    if (chosen.len > buf.len) return null;
+    @memcpy(buf[0..chosen.len], chosen);
+    return buf[0..chosen.len];
+}
+
+fn hasOpenSlotUnderRoot(a: *App, root: []const u8) bool {
+    if (root.len == 0) return false;
+    for (a.workspace.slots.items) |slot| {
+        const sp = slot.path orelse continue;
+        var ab: [2048]u8 = undefined;
+        const sp_abs = client_mod.absPathInto(sp, &ab) orelse sp;
+        if (isPathUnderRoot(sp_abs, root)) return true;
+    }
+    return false;
+}
+
+/// Evict one idle server (whose root has no open buffer slots), preferring
+/// servers whose root does not match the current `a.layout.project_root`.
+fn evictIdleServer(a: *App) bool {
+    var evict_idx: ?usize = null;
+    for (a.lsp_servers.items, 0..) |*s, idx| {
+        const root = s.rootSlice();
+        if (hasOpenSlotUnderRoot(a, root)) continue;
+        const is_current_proj = if (a.layout.project_root) |pr| rootsEqual(root, pr) else false;
+        if (!is_current_proj) {
+            evict_idx = idx;
+            break;
+        }
+        if (evict_idx == null) evict_idx = idx;
+    }
+    const ei = evict_idx orelse return false;
+    const s = &a.lsp_servers.items[ei];
+    s.client.deinit();
+    a.allocator.destroy(s.client);
+    _ = a.lsp_servers.orderedRemove(ei);
+    return true;
+}
+
+/// Stop and remove LSP servers that do not match the new `a.layout.project_root`
+/// and have no open buffer slots under their root (P1-4).
+pub fn onProjectSwitch(a: *App) void {
+    var i: usize = 0;
+    while (i < a.lsp_servers.items.len) {
+        const s = &a.lsp_servers.items[i];
+        const root = s.rootSlice();
+        const matches_project = if (a.layout.project_root) |pr| rootsEqual(root, pr) else false;
+        if (!matches_project and !hasOpenSlotUnderRoot(a, root)) {
+            s.client.deinit();
+            a.allocator.destroy(s.client);
+            _ = a.lsp_servers.orderedRemove(i);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Find a running server for (def, root), else lazily start one. Null =
@@ -223,7 +402,6 @@ fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
     for (a.lsp_servers.items) |*s| {
         if (s.matches(def, root)) return s;
     }
-    if (a.lsp_servers.items.len >= max_servers) return null;
     if (a.window.hwnd == null) return null;
 
     var cmd_buf: [1024]u8 = undefined;
@@ -234,6 +412,13 @@ fn serverFor(a: *App, def: *const Definition, root: []const u8) ?*Server {
         (probe(&cmd_buf, &extra_buf) orelse return null)
     else
         (std.fmt.bufPrint(&cmd_buf, "{s}", .{def.command}) catch return null);
+
+    // P1-4: if the pool is at capacity, evict an idle server (no open slots
+    // under its root) before giving up so switching across >4 projects never
+    // permanently exhausts the pool.
+    if (a.lsp_servers.items.len >= max_servers) {
+        if (!evictIdleServer(a)) return null;
+    }
 
     const c = a.allocator.create(client_mod.Client) catch return null;
     c.* = client_mod.Client.init(a.allocator);
@@ -637,8 +822,11 @@ fn fireCompletion(a: *App) void {
         @memcpy(a.compl_path[0..n], key[0..n]);
         a.compl_path_len = n;
     }
-    s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch {
-        // Best-effort: completion is advisory; drop request on transport/OOM failure.
+    s.client.completion(a.compl_request_serial, path, @intCast(lc.line), col16) catch |err| {
+        platform.trace("lsp fireCompletion failed: {}", .{err});
+        // P2-18: reset in-flight serial on send failure so warmup retries are not wedged.
+        a.compl_request_serial = 0;
+        a.compl_path_len = 0;
     };
 }
 
@@ -782,6 +970,10 @@ pub fn requestDefinition(a: *App) void {
 /// Land a definition answer: open the target file and jump to line/col.
 fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void {
     if (path.len == 0) return;
+    // P2-18: push return anchor BEFORE jumping so Alt+- / goBack returns here.
+    if (a.workspace.slots.items.len > 0) {
+        @import("../history.zig").pushCurrentBeforeJump(a);
+    }
     editor_manager.openFile(a, path) catch return;
     const buf = a.workspace.buffer;
     const target_line = @min(line, buf.lineCount() -| 1);
@@ -795,8 +987,10 @@ fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void
     // ASCII lines but lands mid-multibyte-character on CJK/emoji lines.
     // utf16UnitsToByte clamps past-EOL columns itself.
     const col_byte = protocol.utf16UnitsToByte(content[0..@min(line_len, content.len)], col16);
-    @import("../viewport.zig").jumpToLineNoAnchor(a, target_line);
+    viewport.jumpToLineNoAnchor(a, target_line);
     a.workspace.editor.setSinglePos(line_start + col_byte);
+    // Ensure horizontal/wrapped cursor visibility after landing on target col (P2-18).
+    viewport.ensureCursorVisible(a);
     if (a.window.hwnd) |h| {
         editor_manager.updateTitle(a, h);
         app_mod.invalidate(a, h);
@@ -1075,4 +1269,188 @@ test "lsp manager: jumpToDefinitionResult applies def_col via UTF-16 conversion 
     // Jump to line 1, UTF-16 column 8902 -> byte 8904 on line 1 (offset 4 + 8904 = 8908).
     jumpToDefinitionResult(&a, "C:\\proj\\def.ts", 1, 8902);
     try std.testing.expectEqual(@as(usize, 4 + 8904), ed.focusCursor().cursor);
+    // P2-18: return anchor recorded in history AND horizontal scroll adjusted for far column.
+    try std.testing.expectEqual(@as(usize, 1), a.workspace.cursor_hist_len);
+    try std.testing.expectEqual(@as(usize, 0), a.workspace.cursor_hist[0].line);
+    try std.testing.expect(ed.viewport.scroll_x_target > 0.0 or ed.viewport.scroll_x > 0.0);
+}
+
+test "P1-4: rootFor isolates retained files outside project_root and resolves markers" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const wchar_mod = @import("../wchar.zig");
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.layout.project_root = @constCast("C:\\work\\projB");
+    defer a.layout.project_root = null;
+
+    var buf: [2048]u8 = undefined;
+
+    // Inside project_root (case/slash variants): uses project_root.
+    const r_in = rootFor(&a, "c:/work/projb/src/app.ts", &buf).?;
+    try t.expect(rootsEqual(r_in, "C:\\work\\projB"));
+
+    // Outside project_root (retained dirty file from projA): must NOT attach to projB!
+    const r_out = rootFor(&a, "C:\\work\\projA\\dirty.ts", &buf).?;
+    try t.expect(!rootsEqual(r_out, "C:\\work\\projB"));
+    try t.expect(rootsEqual(r_out, "C:\\work\\projA"));
+
+    // Prefix-collision sibling directory (projB2 vs projB): must NOT attach to projB!
+    const r_sib = rootFor(&a, "C:\\work\\projB2\\main.ts", &buf).?;
+    try t.expect(!rootsEqual(r_sib, "C:\\work\\projB"));
+    try t.expect(rootsEqual(r_sib, "C:\\work\\projB2"));
+
+    // Real temp tree with marker: file in nested subdir resolves up to marker dir when outside project_root.
+    var tmp_w: [1024]u16 = @splat(0);
+    var tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TEMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.getCurrentDirectory(tmp_w.len, &tmp_w);
+    try t.expect(tmp_n > 0 and tmp_n < tmp_w.len);
+    const tmp_u8 = try wchar_mod.utf16LeToUtf8AllocExact(alloc, tmp_w[0..tmp_n]);
+    defer alloc.free(tmp_u8);
+    var tmp_base = tmp_u8;
+    while (tmp_base.len > 3 and (tmp_base[tmp_base.len - 1] == '\\' or tmp_base[tmp_base.len - 1] == '/')) {
+        tmp_base = tmp_base[0 .. tmp_base.len - 1];
+    }
+
+    const old_root = try std.fmt.allocPrint(alloc, "{s}\\focusz_lsp_root_{d}", .{ tmp_base, platform.currentProcessId() });
+    defer alloc.free(old_root);
+    const old_sub = try std.fs.path.join(alloc, &.{ old_root, "nested" });
+    defer alloc.free(old_sub);
+    const marker_file = try std.fs.path.join(alloc, &.{ old_root, "package.json" });
+    defer alloc.free(marker_file);
+    const nested_file = try std.fs.path.join(alloc, &.{ old_sub, "index.ts" });
+    defer alloc.free(nested_file);
+
+    var wr: [1024:0]u16 = @splat(0);
+    var ws: [1024:0]u16 = @splat(0);
+    var wm: [1024:0]u16 = @splat(0);
+    _ = try wchar_mod.toUtf16Z(wr[0..], old_root);
+    _ = try wchar_mod.toUtf16Z(ws[0..], old_sub);
+    _ = try wchar_mod.toUtf16Z(wm[0..], marker_file);
+    _ = platform.createDirectory(@ptrCast(&wr));
+    _ = platform.createDirectory(@ptrCast(&ws));
+    defer {
+        _ = platform.deleteFile(@ptrCast(&wm));
+        _ = platform.removeDirectory(@ptrCast(&ws));
+        _ = platform.removeDirectory(@ptrCast(&wr));
+    }
+    try t.expect(platform.writeSmallFile(@ptrCast(&wm), "{}\n"));
+
+    const r_marked = rootFor(&a, nested_file, &buf).?;
+    try t.expect(rootsEqual(r_marked, old_root));
+}
+
+test "P1-4: onProjectSwitch stops idle cross-root builtin servers, preserves retained-slot servers, and evictIdleServer frees capacity" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const Editor = @import("../editor.zig").Editor;
+
+    var buf_kept = try Buffer.init(alloc, "export const k = 1;");
+    defer buf_kept.deinit();
+    var ed_kept = Editor.init(alloc, &buf_kept);
+    defer ed_kept.deinit();
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.layout.project_root = @constCast("C:\\projB");
+    defer {
+        a.layout.project_root = null;
+        shutdown(&a);
+        a.workspace.slots.deinit(alloc);
+    }
+
+    const addMockServer = struct {
+        fn add(app: *App, al: std.mem.Allocator, root: []const u8) !void {
+            const c = try al.create(client_mod.Client);
+            c.* = client_mod.Client.init(al);
+            c.state.store(.running, .release);
+            var srv = Server{ .def = &builtin_defs[0], .client = c };
+            srv.root_len = @intCast(root.len);
+            @memcpy(srv.root[0..root.len], root);
+            try app.lsp_servers.append(al, srv);
+        }
+    }.add;
+
+    // 3 servers: projA (no open slots -> must stop), projC (has open retained dirty slot -> must stay), projB (active root -> must stay).
+    try addMockServer(&a, alloc, "C:\\projA");
+    try addMockServer(&a, alloc, "C:\\projC");
+    try addMockServer(&a, alloc, "C:\\projB");
+
+    var p_kept = "C:\\projC\\dirty.ts".*;
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf_kept, .editor = &ed_kept, .path = &p_kept });
+
+    onProjectSwitch(&a);
+    try t.expectEqual(@as(usize, 2), a.lsp_servers.items.len);
+    try t.expect(rootsEqual(a.lsp_servers.items[0].rootSlice(), "C:\\projC"));
+    try t.expect(rootsEqual(a.lsp_servers.items[1].rootSlice(), "C:\\projB"));
+
+    // Fill pool to max_servers (4) with idle servers and verify evictIdleServer evicts an idle one
+    // while preferring a non-current-project server.
+    try addMockServer(&a, alloc, "C:\\projD");
+    try addMockServer(&a, alloc, "C:\\projE");
+    try t.expectEqual(@as(usize, max_servers), a.lsp_servers.items.len);
+    try t.expect(evictIdleServer(&a));
+    try t.expectEqual(@as(usize, max_servers - 1), a.lsp_servers.items.len);
+    // projC (has open slot) and projB (active project) both survive the first eviction.
+    try t.expect(rootsEqual(a.lsp_servers.items[0].rootSlice(), "C:\\projC"));
+    try t.expect(rootsEqual(a.lsp_servers.items[1].rootSlice(), "C:\\projB"));
+}
+
+test "P1-5: definitionFor scans lsp_cfg_defs in reverse so later entries win" {
+    const t = std.testing;
+    var a: App = .{};
+    const ext_py = [_][]const u8{".py"};
+    a.lsp_cfg_defs[0] = .{ .name = "global_py", .exts = &ext_py, .language_id = "python", .command = "global-py" };
+    a.lsp_cfg_defs[1] = .{ .name = "proj_py", .exts = &ext_py, .language_id = "python", .command = "proj-py" };
+    a.lsp_cfg_count = 2;
+
+    const picked = definitionFor(&a, "C:\\proj\\app.py").?;
+    try t.expectEqualStrings("proj-py", picked.command);
+}
+
+test "P2-18: fireCompletion resets compl_request_serial to 0 on send failure so retries are not wedged" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const Editor = @import("../editor.zig").Editor;
+
+    var buf = try Buffer.init(alloc, "const foo = 1;\nfo");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+    ed.setSinglePos(buf.len);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const fa = failing.allocator();
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.layout.project_root = @constCast("C:\\proj");
+    defer {
+        a.layout.project_root = null;
+        shutdown(&a);
+        a.workspace.slots.deinit(alloc);
+    }
+
+    var p_buf = "C:\\proj\\a.ts".*;
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed, .path = &p_buf });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+
+    // Client initialized with FailingAllocator fails on the first allocation inside completion().
+    const c = try alloc.create(client_mod.Client);
+    c.* = client_mod.Client.init(fa);
+    c.state.store(.running, .release);
+
+    var srv = Server{ .def = &builtin_defs[0], .client = c };
+    const root = "C:\\proj";
+    srv.root_len = root.len;
+    @memcpy(srv.root[0..root.len], root);
+    try a.lsp_servers.append(alloc, srv);
+
+    fireCompletion(&a);
+    try t.expectEqual(@as(u64, 0), a.compl_request_serial);
+    try t.expectEqual(@as(usize, 0), a.compl_path_len);
 }

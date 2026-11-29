@@ -8,6 +8,8 @@ const std = @import("std");
 pub const CommandId = enum {
     quit,
     open_another_editor_instance,
+    add_project,
+    delete_project,
     open_project,
     switch_to_project,
     close_project,
@@ -222,6 +224,8 @@ pub fn nameZh(id: CommandId) []const u8 {
     return switch (id) {
         .quit => "退出",
         .open_another_editor_instance => "打开新实例",
+        .add_project => "添加项目",
+        .delete_project => "删除项目",
         .open_project => "打开项目",
         .switch_to_project => "切换项目",
         .close_project => "关闭项目",
@@ -230,7 +234,7 @@ pub fn nameZh(id: CommandId) []const u8 {
         .edit_current_theme => "编辑当前主题",
         .choose_language => "选择语言",
         .choose_interface_language => "选择界面语言",
-        .open_projects_directory => "打开项目目录",
+        .open_projects_directory => "打开项目列表",
         .open_global_config => "打开全局配置",
         .open_project_config => "打开项目配置",
         .show_default_config => "查看默认配置",
@@ -435,6 +439,8 @@ test "every command has a Chinese display name" {
 pub const all_commands = [_]Command{
     .{ .id = .quit, .name = "quit", .hotkey = "Alt+F4" },
     .{ .id = .open_another_editor_instance, .name = "open_another_editor_instance", .hotkey = "Ctrl+Shift+Alt+N" },
+    .{ .id = .add_project, .name = "add_project", .hotkey = "" },
+    .{ .id = .delete_project, .name = "delete_project", .hotkey = "" },
     .{ .id = .open_project, .name = "open_project", .hotkey = "" },
     .{ .id = .switch_to_project, .name = "switch_to_project", .hotkey = "Ctrl+Alt+P" },
     .{ .id = .close_project, .name = "close_project", .hotkey = "" },
@@ -653,10 +659,10 @@ const max_chars: i32 = 400;
 pub fn fuzzyScore(pattern: []const u8, text: []const u8) i32 {
     if (pattern.len == 0) return 1;
     if (indexOfNoCase(text, pattern)) |index| {
-        // full-string substring: highest rank, earlier = better
-        const s: i64 = @as(i64, 400 + @as(i32, @intCast(pattern.len))) *
-            (@as(i64, max_chars) - @as(i64, @intCast(index)));
-        return @intCast(s);
+        // full-string substring: highest rank, earlier = better (clamp >= 1 for >400-byte paths)
+        const pos_w = @max(@as(i64, 1), @as(i64, max_chars) - @as(i64, @intCast(index)));
+        const s: i64 = @as(i64, 400 + @as(i32, @intCast(pattern.len))) * pos_w;
+        return @intCast(@min(s, std.math.maxInt(i32)));
     }
 
     var score: i64 = 0;
@@ -725,4 +731,10 @@ test "fuzzy match" {
         fuzzyScore("toggle line numbers", "toggle_line_wrap"));
     // no match scores zero
     try std.testing.expectEqual(@as(i32, 0), fuzzyScore("zzz", "save_file"));
+    // >450-byte path still scores positive on full substring match
+    var long_buf: [12 * 38 + 15]u8 = undefined;
+    for (0..38) |k| @memcpy(long_buf[k * 12 ..][0..12], "dir_segment/");
+    @memcpy(long_buf[12 * 38 ..], "target_file.zig");
+    try std.testing.expect(long_buf.len > 450);
+    try std.testing.expect(fuzzyScore("target_file.zig", &long_buf) > 0);
 }

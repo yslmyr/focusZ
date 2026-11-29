@@ -27,6 +27,7 @@ const async_load_threshold: u64 = 512 * 1024;
 const PaneRect = viewport.PaneRect;
 
 const clampScroll = @import("viewport.zig").clampScroll;
+const clampScrollPx = @import("viewport.zig").clampScrollPx;
 const ensureCursorVisible = @import("viewport.zig").ensureCursorVisible;
 const invalidate = app_mod.invalidate;
 pub fn activatePane(a: *App, i: usize) void {
@@ -39,9 +40,8 @@ pub fn activatePane(a: *App, i: usize) void {
     a.workspace.buffer = a.workspace.slots.items[e].buffer;
     a.workspace.editor = a.workspace.slots.items[e].editor;
     a.workspace.active = e;
-    clampScroll(
-        a,
-    );
+    a.painter.last_edit_serial = a.workspace.buffer.edit_serial;
+    viewport.clampScrollPx(a);
 }
 
 pub fn splitPane(a: *App, rows: bool) void {
@@ -68,6 +68,7 @@ pub fn splitPane(a: *App, rows: bool) void {
         e.setSingle(p.cursor, p.anchor, p.desired_col);
     }
     e.viewport = src.viewport;
+    e.dirty = src.dirty;
     // ATOMIC slot append: the old tail-array catch {} calls left
     // buffers/editors in place with the tail arrays missing on OOM — a
     // permanent lockstep drift (architecture review 2026-09-23, P1 #1).
@@ -105,6 +106,44 @@ pub fn closeActivePane(a: *App) void {
     _ = a.layout.panes.orderedRemove(a.layout.active_pane);
     if (a.layout.active_pane >= a.layout.panes.items.len) a.layout.active_pane = a.layout.panes.items.len - 1;
     activatePane(a, a.layout.active_pane);
+}
+
+// ---- shared *Buffer sibling metadata synchronization (P1-1) ----
+// Split panes share a single *Buffer across multiple BufferSlot/*Editor views.
+// Keep document-level state (dirty, path, mtime, had_crlf, encoding) in lockstep
+// across every slot pointing at `buf`.
+
+pub fn syncSiblingDirty(a: *App, buf: *const Buffer, dirty: bool) void {
+    for (a.workspace.slots.items) |slot| {
+        if (slot.buffer == buf) slot.editor.dirty = dirty;
+    }
+}
+
+pub fn syncSiblingMtime(a: *App, buf: *const Buffer, mtime: ?u64) void {
+    for (a.workspace.slots.items) |*slot| {
+        if (slot.buffer == buf) slot.mtime = mtime;
+    }
+}
+
+pub fn syncSiblingHadCrlf(a: *App, buf: *const Buffer, had_crlf: bool) void {
+    for (a.workspace.slots.items) |*slot| {
+        if (slot.buffer == buf) slot.had_crlf = had_crlf;
+    }
+}
+
+pub fn syncSiblingEncoding(a: *App, buf: *const Buffer, enc: file_io.Encoding) void {
+    for (a.workspace.slots.items) |*slot| {
+        if (slot.buffer == buf) slot.encoding = enc;
+    }
+}
+
+pub fn syncSiblingPath(a: *App, buf: *const Buffer, skip_idx: usize, new_path: ?[]const u8) void {
+    for (a.workspace.slots.items, 0..) |*slot, i| {
+        if (i == skip_idx or slot.buffer != buf) continue;
+        if (slot.path) |old| a.allocator.free(old);
+        slot.path = if (new_path) |p| (a.allocator.dupe(u8, p) catch null) else null;
+        if (slot.path == null) slot.mtime = null;
+    }
 }
 
 /// Surface the Editor's silent state flags as notifies (r5 P3 / r6 P1-4):
@@ -200,8 +239,44 @@ fn shiftLedger(stack: *std.ArrayList(@import("editor.zig").Edit), buf: *const Bu
     }
 }
 
-/// Apply one notification to a sibling editor.
-pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void {
+fn syncSiblingScrollPx(vp: *@import("editor.zig").EditorViewport, old_line: usize, new_line: usize, max_line: usize, lh: f32) void {
+    if (lh <= 0.0) return;
+    const max_px: f32 = @as(f32, @floatFromInt(max_line)) * lh;
+    if (new_line != old_line) {
+        const old_line_px: f32 = @as(f32, @floatFromInt(old_line)) * lh;
+        const px0 = if (std.math.isFinite(vp.scroll_px)) vp.scroll_px else old_line_px;
+        const frac = px0 - old_line_px;
+        const sub_row: f32 = if (frac >= 0.0 and frac < lh) frac else 0.0;
+        const new_line_px: f32 = @as(f32, @floatFromInt(new_line)) * lh;
+        const shifted_px = @min(@max(new_line_px + sub_row, 0.0), max_px);
+        const delta_px = shifted_px - px0;
+        vp.scroll_px = shifted_px;
+        if (vp.scroll_anim_active) {
+            const tgt0 = if (std.math.isFinite(vp.scroll_px_target)) vp.scroll_px_target else shifted_px;
+            const start0 = if (std.math.isFinite(vp.scroll_anim_start)) vp.scroll_anim_start else shifted_px;
+            vp.scroll_px_target = @min(@max(tgt0 + delta_px, 0.0), max_px);
+            vp.scroll_anim_start = @min(@max(start0 + delta_px, 0.0), max_px);
+            if (vp.scroll_px == vp.scroll_px_target) vp.scroll_anim_active = false;
+        } else {
+            vp.scroll_px_target = shifted_px;
+            vp.scroll_anim_start = shifted_px;
+        }
+        vp.scroll_frame_qpc = 0;
+    } else if (std.math.isFinite(vp.scroll_px) and vp.scroll_px > max_px) {
+        vp.scroll_px = max_px;
+        vp.scroll_px_target = @min(@max(vp.scroll_px_target, 0.0), max_px);
+        if (vp.scroll_anim_active) {
+            vp.scroll_anim_start = @min(@max(vp.scroll_anim_start, 0.0), max_px);
+            if (vp.scroll_px == vp.scroll_px_target) vp.scroll_anim_active = false;
+        } else {
+            vp.scroll_px_target = max_px;
+            vp.scroll_anim_start = max_px;
+        }
+        vp.scroll_frame_qpc = 0;
+    }
+}
+
+fn applyEditNotificationWithLh(e: *Editor, buf: *Buffer, n: EditNotification, lh: f32) void {
     if (e.cursors_buf.items.len > 0) {
         for (e.cursors_buf.items) |*cp| {
             cp.cursor = migratePos(buf, cp.cursor, n);
@@ -212,18 +287,28 @@ pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void
         e.inline_primary[0].cursor = migratePos(buf, e.inline_primary[0].cursor, n);
         e.inline_primary[0].anchor = migratePos(buf, e.inline_primary[0].anchor, n);
     }
+    e.col_sel = null;
+    e.dirty = true;
     // Viewport anchor (line-based): edits above the top row move it by the
     // line delta, then clamp to the new row count. Edits below don't move it.
+    const old_scroll_line = e.viewport.scroll_line;
+    const max_line = buf.lineCount() -| 1;
     if (n.lines_delta != 0) {
-        const top = @min(e.viewport.scroll_line, buf.lineCount() -| 1);
+        const top = @min(e.viewport.scroll_line, max_line);
         if (n.offset <= buf.lineStart(top)) {
             const moved = @as(isize, @intCast(e.viewport.scroll_line)) + n.lines_delta;
             e.viewport.scroll_line = if (moved < 0) 0 else @intCast(moved);
         }
-        e.viewport.scroll_line = @min(e.viewport.scroll_line, buf.lineCount() -| 1);
+        e.viewport.scroll_line = @min(e.viewport.scroll_line, max_line);
+    } else if (e.viewport.scroll_line > max_line) {
+        e.viewport.scroll_line = max_line;
+    }
+    if (lh > 0.0) {
+        syncSiblingScrollPx(&e.viewport, old_scroll_line, e.viewport.scroll_line, max_line, lh);
     }
     if (n.full_replace or stackOverlapsEdit(&e.undo_stack, true, n) or stackOverlapsEdit(&e.redo_stack, false, n)) {
-        e.clearUndoRedo(); // overlapping or full-replace edits make shifted byte offsets unsafe to undo/redo
+        // P1-16: drop stale undo/redo ledgers while preserving sibling multi-cursors.
+        e.clearLedgersOnly();
     } else {
         shiftLedger(&e.undo_stack, buf, n);
         shiftLedger(&e.redo_stack, buf, n);
@@ -235,16 +320,77 @@ pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void
     e.last_seen_serial = buf.edit_serial;
 }
 
+/// Apply one notification to a sibling editor.
+pub fn applyEditNotification(e: *Editor, buf: *Buffer, n: EditNotification) void {
+    applyEditNotificationWithLh(e, buf, n, 0.0);
+}
+
 /// Consume the active buffer's pending notifications for every OTHER editor
 /// on the same buffer (the editing pane manages its own cursor). Runs at
 /// the head of afterEdit, before any scroll/clamp work.
 fn flushSiblingEditors(a: *App) void {
     const buf = a.workspace.buffer;
-    if (buf.notifications.items.len == 0) return;
+    const lh = viewport.lineHeight(a);
+    if (buf.notifications.items.len == 0) {
+        // P1-13 fallback: if a notification push hit OOM (e.g. Buffer.deleteRange)
+        // while buf.edit_serial bumped, reconcile any lagged sibling editor by
+        // clamping cursors/viewport, clearing col_sel + stale ledgers, and syncing
+        // dirty + last_seen_serial.
+        const max_line = buf.lineCount() -| 1;
+        const max_px: f32 = @as(f32, @floatFromInt(max_line)) * lh;
+        for (a.workspace.slots.items) |slot| {
+            if (slot.buffer != buf) continue;
+            if (slot.editor == a.workspace.editor) continue;
+            const e = slot.editor;
+            if (e.last_seen_serial == buf.edit_serial) continue;
+            if (e.cursors_buf.items.len > 0) {
+                for (e.cursors_buf.items) |*cp| {
+                    cp.cursor = clampToCodepoint(buf, cp.cursor);
+                    cp.anchor = clampToCodepoint(buf, cp.anchor);
+                }
+                e.normalizeCursors();
+            } else {
+                e.inline_primary[0].cursor = clampToCodepoint(buf, e.inline_primary[0].cursor);
+                e.inline_primary[0].anchor = clampToCodepoint(buf, e.inline_primary[0].anchor);
+            }
+            if (e.viewport.scroll_line > max_line) {
+                e.viewport.scroll_line = max_line;
+            }
+            if (!std.math.isFinite(e.viewport.scroll_px) or e.viewport.scroll_px < 0.0) {
+                e.viewport.scroll_px = 0.0;
+            } else if (e.viewport.scroll_px > max_px) {
+                e.viewport.scroll_px = max_px;
+            }
+            if (e.viewport.scroll_anim_active) {
+                if (!std.math.isFinite(e.viewport.scroll_px_target) or e.viewport.scroll_px_target < 0.0) {
+                    e.viewport.scroll_px_target = e.viewport.scroll_px;
+                } else if (e.viewport.scroll_px_target > max_px) {
+                    e.viewport.scroll_px_target = max_px;
+                }
+                if (!std.math.isFinite(e.viewport.scroll_anim_start) or e.viewport.scroll_anim_start < 0.0) {
+                    e.viewport.scroll_anim_start = e.viewport.scroll_px;
+                } else if (e.viewport.scroll_anim_start > max_px) {
+                    e.viewport.scroll_anim_start = max_px;
+                }
+                if (e.viewport.scroll_px == e.viewport.scroll_px_target) {
+                    e.viewport.scroll_anim_active = false;
+                }
+            } else {
+                e.viewport.scroll_px_target = e.viewport.scroll_px;
+                e.viewport.scroll_anim_start = e.viewport.scroll_px;
+            }
+            e.viewport.scroll_frame_qpc = 0;
+            e.col_sel = null;
+            e.clearLedgersOnly();
+            e.dirty = a.workspace.editor.dirty;
+            e.last_seen_serial = buf.edit_serial;
+        }
+        return;
+    }
     for (a.workspace.slots.items) |slot| {
         if (slot.buffer != buf) continue;
         if (slot.editor == a.workspace.editor) continue;
-        for (buf.notifications.items) |n| applyEditNotification(slot.editor, buf, n);
+        for (buf.notifications.items) |n| applyEditNotificationWithLh(slot.editor, buf, n, lh);
     }
     buf.notifications.clearRetainingCapacity();
 }
@@ -258,6 +404,7 @@ pub fn afterEdit(a: *App, hwnd: w.HWND) void {
         @import("history.zig").shiftForEdit(a, n);
     }
     flushSiblingEditors(a); // report #2: siblings reconcile BEFORE any scroll/clamp work
+    syncSiblingDirty(a, a.workspace.buffer, a.workspace.editor.dirty);
     // LSP didChange (debounced in the manager): a real text edit on a
     // TypeScript-family buffer arms the pending sync.
     if (a.workspace.buffer.edit_serial != a.painter.last_edit_serial) {
@@ -275,11 +422,11 @@ pub fn afterEdit(a: *App, hwnd: w.HWND) void {
         a.renderer.invalidateStrips();
         a.painter.last_edit_serial = a.workspace.buffer.edit_serial;
     }
-    // Clamp BEFORE the cursor follow: ensureCursorVisible only retargets the
-    // 0.1s chase tween (a.workspace.editor.viewport.scroll_line is derived from the tween's px each
-    // frame), so a clampScroll(a, ) afterwards would cancel it via syncScrollPx
-    // and snap the view back — the caret walked off-screen unscrolled.
-    clampScroll(
+    // Clamp BEFORE the cursor follow without cancelling an in-flight tween or
+    // snapping a sub-row pixel position back to scroll_line * lineHeight:
+    // holding Down/Up or stepping from a wheel-scrolled position must stay
+    // monotonic instead of jumping backwards on every keypress.
+    clampScrollPx(
         a,
     );
     ensureCursorVisible(
@@ -295,19 +442,44 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
     // banner only covers the ACTIVE file; the title must answer "has
     // anything changed underneath me" for the window as a whole.
     var buf: [1024:0]u16 = @splat(0);
-    var utf8buf: [512]u8 = undefined;
-    const base = if (a.workspace.slots.items[a.workspace.active].path) |fp| fp else "untitled";
+    var utf8buf: [1024]u8 = undefined;
+    const base = if (a.workspace.active < a.workspace.slots.items.len)
+        (a.workspace.slots.items[a.workspace.active].path orelse "untitled")
+    else
+        "untitled";
     const name = std.fs.path.basename(base);
     const dir = std.fs.path.dirname(base) orelse "";
-    const title = std.fmt.bufPrint(&utf8buf, "{s}{s}{s} • {s} • Focused [build {s}]", .{
-        name,
-        if (a.workspace.editor.dirty) " *" else "",
-        if (a.workspace.disk_modified) " [modified on disk]" else "",
-        dir,
-        build_stamp,
-    }) catch return;
+    const proj_opt = @import("projects.zig").activeProjectName(a);
+    const title = if (proj_opt) |proj|
+        std.fmt.bufPrint(&utf8buf, "{s}{s}{s} • {s} • [{s}] • Focused [build {s}]", .{
+            name,
+            if (a.workspace.editor.dirty) " *" else "",
+            if (a.workspace.disk_modified) " [modified on disk]" else "",
+            dir,
+            proj,
+            build_stamp,
+        }) catch return
+    else
+        std.fmt.bufPrint(&utf8buf, "{s}{s}{s} • {s} • Focused [build {s}]", .{
+            name,
+            if (a.workspace.editor.dirty) " *" else "",
+            if (a.workspace.disk_modified) " [modified on disk]" else "",
+            dir,
+            build_stamp,
+        }) catch return;
+    const title_hash = @import("render/hash.zig").fnv1a(u8, title);
+    if (hwnd != null and a.window.last_title_hwnd == hwnd and
+        a.window.last_title_len == title.len and a.window.last_title_hash == title_hash)
+    {
+        return;
+    }
     _ = wchar.toUtf16Z(buf[0..], title) catch return;
     platform.setTitle(.{ .handle = hwnd }, @ptrCast(&buf));
+    if (hwnd != null) {
+        a.window.last_title_hwnd = hwnd;
+        a.window.last_title_hash = title_hash;
+        a.window.last_title_len = title.len;
+    }
 }
 
 // ---- clipboard (CF_UNICODETEXT via Win32) ----
@@ -463,12 +635,32 @@ pub fn joinAsyncLoad(a: *App) void {
     }
 }
 
+fn utf16UnitUpper(u: u16) u16 {
+    if (u >= 'a' and u <= 'z') return u - 32;
+    if (u >= 0xE0 and u <= 0xFE and u != 0xF7) return u - 32;
+    return u;
+}
+
+fn pathsEqualIgnoreCase(a_path: []const u8, b_path: []const u8) bool {
+    var wa: [1024:0]u16 = undefined;
+    var wb: [1024:0]u16 = undefined;
+    const la = wchar.toUtf16Z(wa[0..], a_path) catch return std.ascii.eqlIgnoreCase(a_path, b_path);
+    const lb = wchar.toUtf16Z(wb[0..], b_path) catch return std.ascii.eqlIgnoreCase(a_path, b_path);
+    if (la != lb) return false;
+    for (wa[0..la], wb[0..lb]) |ua0, ub0| {
+        const ua = if (ua0 == '/') '\\' else utf16UnitUpper(ua0);
+        const ub = if (ub0 == '/') '\\' else utf16UnitUpper(ub0);
+        if (ua != ub) return false;
+    }
+    return true;
+}
+
 /// Open a file into a new buffer (or activate the existing one).
 pub fn openFile(a: *App, path: []const u8) !void {
-    // already open?
+    // already open? (Windows paths are case-insensitive and treat / and \ equally — P2-10)
     for (a.workspace.slots.items, 0..) |slot, i| {
         if (slot.path) |p| {
-            if (std.mem.eql(u8, p, path)) {
+            if (pathsEqualIgnoreCase(p, path)) {
                 activateBuffer(a, i);
                 return;
             }
@@ -559,6 +751,7 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // same buffer in the duplicated editor): free it only when this is the
     // last editor referencing it.
     const closing_buf = a.workspace.slots.items[a.workspace.active].buffer;
+    const closing_path = a.workspace.slots.items[a.workspace.active].path;
     var refs: usize = 0;
     for (a.workspace.slots.items) |slot| {
         if (slot.buffer == closing_buf) refs += 1;
@@ -566,6 +759,12 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     a.workspace.slots.items[a.workspace.active].editor.deinit();
     alloc.destroy(a.workspace.slots.items[a.workspace.active].editor);
     if (refs <= 1) {
+        // LSP didClose + drop diagnostics only when the last view on this
+        // shared buffer closes (P2-7: closing one split pane must not tear
+        // down diagnostics for surviving siblings).
+        if (closing_path) |closed_path| {
+            @import("lsp/manager.zig").onClose(a, closed_path);
+        }
         closing_buf.deinit();
         alloc.destroy(closing_buf);
     }
@@ -573,42 +772,77 @@ pub fn closeBuffer(a: *App, hwnd: w.HWND) void {
     // ring buffer takes ownership and frees on eviction/overwrite; the old
     // code freed here and rememberClosedEditor never ran, leaving the
     // reopen command permanently empty (architecture review 2026-09-23 #8).
-    rememberClosedEditor(a, a.workspace.slots.items[a.workspace.active].path);
-    // LSP didClose + drop diagnostics for the closed file.
-    if (a.workspace.slots.items[a.workspace.active].path) |closed_path| {
-        @import("lsp/manager.zig").onClose(a, closed_path);
-    }
+    rememberClosedEditor(a, closing_path);
     const closed_slot = a.workspace.active;
-    removeSlot(a, a.workspace.active);
+    const active_pane_was_closed = a.layout.panes.items.len > 0 and
+        a.layout.active_pane < a.layout.panes.items.len and
+        a.layout.panes.items[a.layout.active_pane].editor_idx == closed_slot;
+    removeSlot(a, closed_slot);
     // History entries ride the same slot renumbering as panes: entries FOR
     // the closed buffer die, higher slots shift down — a stale {slot=1}
     // must not start pointing at the buffer that REPLACED it (step-#5
     // review P1-3).
     @import("history.zig").onCloseSlot(a, closed_slot);
-    // fix panes: the one pointing AT the removed editor moves to the
-    // clamped index; higher indices shift down.
-    {
-        const new_len = a.workspace.slots.items.len;
-        for (a.layout.panes.items) |*pane| {
-            if (pane.editor_idx == a.workspace.active) {
-                pane.editor_idx = @min(a.workspace.active, new_len -| 1);
-            } else if (pane.editor_idx > a.workspace.active) {
-                pane.editor_idx -= 1;
-            }
-        }
-    }
 
     if (a.workspace.slots.items.len == 0) {
         a.workspace.slots.appendAssumeCapacity(.{
             .buffer = replacement_b.?,
             .editor = replacement_e.?,
         });
+        if (a.layout.panes.items.len > 0) {
+            a.layout.panes.items.len = 1;
+            a.layout.panes.items[0].editor_idx = 0;
+            a.layout.active_pane = 0;
+        }
         a.workspace.active = 0;
-    } else if (a.workspace.active >= a.workspace.slots.items.len) {
-        a.workspace.active = a.workspace.slots.items.len - 1;
+    } else {
+        // Fix panes (P2-6): shift indices above closed_slot down first, then
+        // resolve panes that pointed at closed_slot. If remapping to fallback
+        // would alias another pane's *Editor, remove the redundant pane instead
+        // of leaving two panes mirroring the exact same Editor instance.
+        const new_len = a.workspace.slots.items.len;
+        const closed_sentinel = std.math.maxInt(usize);
+        for (a.layout.panes.items) |*pane| {
+            if (pane.editor_idx == closed_slot) {
+                pane.editor_idx = closed_sentinel;
+            } else if (pane.editor_idx > closed_slot) {
+                pane.editor_idx -= 1;
+            }
+        }
+        const fallback = @min(closed_slot, new_len - 1);
+        var pi: usize = 0;
+        while (pi < a.layout.panes.items.len) {
+            if (a.layout.panes.items[pi].editor_idx == closed_sentinel) {
+                var aliases = false;
+                for (a.layout.panes.items, 0..) |other, oi| {
+                    if (oi != pi and other.editor_idx == fallback) {
+                        aliases = true;
+                        break;
+                    }
+                }
+                if (aliases and a.layout.panes.items.len > 1) {
+                    _ = a.layout.panes.orderedRemove(pi);
+                    if (a.layout.active_pane > pi) {
+                        a.layout.active_pane -= 1;
+                    }
+                    continue;
+                }
+                a.layout.panes.items[pi].editor_idx = fallback;
+            }
+            pi += 1;
+        }
+        if (a.layout.panes.items.len > 0 and a.layout.active_pane >= a.layout.panes.items.len) {
+            a.layout.active_pane = a.layout.panes.items.len - 1;
+        }
+        if (active_pane_was_closed and a.layout.panes.items.len > 0) {
+            a.workspace.active = a.layout.panes.items[a.layout.active_pane].editor_idx;
+        } else if (a.workspace.active >= a.workspace.slots.items.len) {
+            a.workspace.active = a.workspace.slots.items.len - 1;
+        }
     }
     a.workspace.buffer = a.workspace.slots.items[a.workspace.active].buffer;
     a.workspace.editor = a.workspace.slots.items[a.workspace.active].editor;
+    a.painter.last_edit_serial = a.workspace.buffer.edit_serial;
     // The old code copied Workspace.scroll_lines[active] (always 0 — the
     // list only ever received placeholder appends) into the target editor's
     // viewport here, resetting its view to the top on every close. The
@@ -626,6 +860,7 @@ pub fn activateBuffer(a: *App, idx: usize) void {
     a.workspace.slots.items[idx].buffer.lang = if (a.workspace.slots.items[idx].path) |fp| langs_data.detect(fp) else null;
     a.workspace.buffer = a.workspace.slots.items[idx].buffer;
     a.workspace.editor = a.workspace.slots.items[idx].editor;
+    a.painter.last_edit_serial = a.workspace.buffer.edit_serial;
     // The wrap row table is content-keyed on the ACTIVE buffer's edit serial:
     // a different document with the same line count and width would hit the
     // stale key and reuse the previous document's visual rows (architecture
@@ -712,6 +947,7 @@ pub fn checkAllDiskModifications(a: *App) void {
     // instead of searching last session's snapshot (report step #7 — the
     // low-risk half of the request-generation model).
     a.search.cache_stale = true;
+    a.search.file_list_stale = true;
     for (a.workspace.slots.items) |*slot| {
         const path = slot.path orelse continue;
         _ = wchar.toUtf16Z(wbuf[0..], path) catch continue;
@@ -848,6 +1084,7 @@ pub fn convertIndentation(a: *App, to_tabs: bool) void {
     if (a.workspace.buffer.replaceAll(out.items)) |_| {
         a.workspace.editor.clearUndoRedo();
         a.workspace.editor.dirty = true;
+        syncSiblingDirty(a, a.workspace.buffer, true);
         if (a.workspace.editor.cursors_buf.items.len > 0) {
             for (a.workspace.editor.cursors_buf.items) |*cp| {
                 cp.cursor = clampToCodepoint(a.workspace.buffer, cp.cursor);
@@ -1293,10 +1530,8 @@ pub fn saveSessionThrottled(a: *App) void {
     saveSession(a);
 }
 
-pub fn saveSession(a: *App) void {
+fn formatSessionBytes(a: *App, alloc: std.mem.Allocator) std.ArrayList(u8) {
     var list = std.ArrayList(u8).empty;
-    const alloc = a.allocator;
-    defer list.deinit(alloc);
     // Window placement goes FIRST and survives even when no file paths do:
     // "open where it was last closed" holds for a no-files quit too.
     // Quitting in fullscreen must save the PRE-toggle rect (fs_saved_rect),
@@ -1315,6 +1550,17 @@ pub fn saveSession(a: *App) void {
             platform.trace("saveSession win append failed: {}", .{err});
         };
     }
+    if (a.layout.project_root) |pr| {
+        if (pr.len > 0) {
+            if (list.ensureUnusedCapacity(alloc, "project:".len + pr.len + 1)) |_| {
+                list.appendSliceAssumeCapacity("project:");
+                list.appendSliceAssumeCapacity(pr);
+                list.appendAssumeCapacity('\n');
+            } else |err| {
+                platform.trace("saveSession project append failed: {}", .{err});
+            }
+        }
+    }
     if (a.workspace.slots.items.len > 0) {
         // Dynamic buffer : the old fixed 64KB stack buffer truncated the
         // session when a project had many/long paths.
@@ -1324,19 +1570,19 @@ pub fn saveSession(a: *App) void {
                 list.append(alloc, '\n') catch break;
             }
         }
-        if (a.layout.project_root) |pr| {
-            var pbuf: [1200]u8 = undefined;
-            const pline = std.fmt.bufPrint(&pbuf, "project:{s}\n", .{pr}) catch "";
-            if (pline.len > 0) list.appendSlice(alloc, pline) catch |err| {
-                platform.trace("saveSession project append failed: {}", .{err});
-            };
-        }
         var abuf: [32]u8 = undefined;
         const active_line = std.fmt.bufPrint(&abuf, "active:{d}\n", .{a.workspace.active}) catch "";
         list.appendSlice(alloc, active_line) catch |err| {
             platform.trace("saveSession active append failed: {}", .{err});
         };
     }
+    return list;
+}
+
+pub fn saveSession(a: *App) void {
+    const alloc = a.allocator;
+    var list = formatSessionBytes(a, alloc);
+    defer list.deinit(alloc);
     if (list.items.len == 0) return; // nothing persistent
     const n = list.items.len;
     const buf = list.items;
@@ -1345,17 +1591,15 @@ pub fn saveSession(a: *App) void {
     _ = platform.writeSmallFile(@ptrCast(&wname), buf[0..n]);
 }
 
-pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u8, active: usize, win: ?platform.Placement } {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
-    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
-    defer allocator.free(content);
+pub const LoadedSession = struct { paths: [][]u8, active: usize, win: ?platform.Placement };
 
+fn parseSessionContent(a: *App, allocator: std.mem.Allocator, content: []const u8) ?LoadedSession {
     var list = std.ArrayList([]u8).empty;
     var active: usize = 0;
     var win: ?platform.Placement = null;
     var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |line| {
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) continue;
         if (parseWinLine(line)) |p| {
             win = p;
@@ -1366,17 +1610,34 @@ pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?struct { paths: [][]u
             continue;
         }
         if (std.mem.startsWith(u8, line, "project:")) {
+            if (a.layout.project_root) |old| allocator.free(old);
             a.layout.project_root = allocator.dupe(u8, line[8..]) catch null;
             continue;
         }
-        list.append(allocator, allocator.dupe(u8, line) catch continue) catch break;
+        const duped = allocator.dupe(u8, line) catch continue;
+        list.append(allocator, duped) catch {
+            allocator.free(duped);
+            break;
+        };
     }
     if (list.items.len == 0 and win == null) {
         list.deinit(allocator);
         return null;
     }
-    const paths = list.toOwnedSlice(allocator) catch return null;
+    const paths = list.toOwnedSlice(allocator) catch {
+        for (list.items) |p| allocator.free(p);
+        list.deinit(allocator);
+        return null;
+    };
     return .{ .paths = paths, .active = active, .win = win };
+}
+
+pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?LoadedSession {
+    var wname: [64:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
+    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
+    defer allocator.free(content);
+    return parseSessionContent(a, allocator, content);
 }
 
 /// Placement-only read for launches WITH a file argument: paths and the
@@ -1388,7 +1649,8 @@ pub fn loadWinPlacement(allocator: std.mem.Allocator) ?platform.Placement {
     const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
     defer allocator.free(content);
     var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |line| {
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (parseWinLine(line)) |p| return p;
     }
     return null;
@@ -1541,11 +1803,9 @@ pub fn cleanupGlobals(a: *App) void {
         alloc.free(pr);
         a.layout.project_root = null;
     }
-    if (a.palette.project_list.len > 0) {
-        for (a.palette.project_list) |e| alloc.free(@constCast(e));
-        alloc.free(@constCast(a.palette.project_list));
-        a.palette.project_list = &.{};
-    }
+    a.projects.deinit(alloc);
+    @import("projects.zig").freePaletteProjectList(a);
+    @import("search.zig").cleanupFileIndex(a);
     a.clipboard_meta.deinit(alloc);
 }
 
@@ -1605,6 +1865,9 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
             live_idx = fi;
             if (a.workspace.slots.items[fi].path) |old_path| a.allocator.free(old_path);
             a.workspace.slots.items[fi].path = picked;
+            a.workspace.slots.items[fi].mtime = null;
+            syncSiblingPath(a, target_buf, fi, picked);
+            syncSiblingMtime(a, target_buf, null);
             if (fi == a.workspace.active) updateTitle(a, a.window.hwnd);
         } else {
             a.allocator.free(picked);
@@ -1633,8 +1896,11 @@ fn saveFileImpl(a: *App, idx: usize, mode: SaveConflict) !void {
         }
     }
     try file_io.saveBuffer(slot.buffer, @ptrCast(&wbuf), slot.had_crlf);
+    const new_mtime = platform.fileMtime(@ptrCast(&wbuf));
     slot.editor.dirty = false;
-    slot.mtime = platform.fileMtime(@ptrCast(&wbuf));
+    slot.mtime = new_mtime;
+    syncSiblingDirty(a, slot.buffer, false);
+    syncSiblingMtime(a, slot.buffer, new_mtime);
     // Encoding awareness (re-review #12): a save is always UTF-8 — when the
     // file was NOT loaded as UTF-8 this is a conversion, and it must not be
     // silent.
@@ -1692,9 +1958,19 @@ test "cleanupGlobals frees globals even when workspace slots are empty" {
     a.keymap.user = try t.allocator.alloc(@import("input/keymap.zig").UserBinding, 1);
     a.layout.project_root = try t.allocator.dupe(u8, "C:\\proj");
 
-    const plist = try t.allocator.alloc([]const u8, 1);
-    plist[0] = try t.allocator.dupe(u8, "proj1");
+    const pal = @import("palette.zig");
+    const plist = try t.allocator.alloc(pal.ProjectItem, 1);
+    plist[0] = .{
+        .name = try t.allocator.dupe(u8, "proj1"),
+        .path = try t.allocator.dupe(u8, "C:\\proj1"),
+        .active = true,
+    };
     a.palette.project_list = plist;
+    try a.projects.items.append(t.allocator, .{
+        .name = try t.allocator.dupe(u8, "proj1"),
+        .root = try t.allocator.dupe(u8, "C:\\proj1"),
+    });
+    a.projects.active_idx = 0;
 
     a.clipboard_meta.last_copy_text = try t.allocator.dupe(u8, "copied");
     const segs = try t.allocator.alloc([]u8, 1);
@@ -1707,6 +1983,8 @@ test "cleanupGlobals frees globals even when workspace slots are empty" {
     try t.expectEqual(@as(usize, 0), a.keymap.user.len);
     try t.expect(a.layout.project_root == null);
     try t.expectEqual(@as(usize, 0), a.palette.project_list.len);
+    try t.expectEqual(@as(usize, 0), a.projects.items.items.len);
+    try t.expect(a.projects.active_idx == null);
 }
 
 test "doCutLineSide cleans up on OOM and convertIndentation frees with buffer allocator" {
@@ -1778,4 +2056,443 @@ test "doCutLineSide cleans up on OOM and convertIndentation frees with buffer al
     convertIndentation(a, true);
     var head: [4]u8 = undefined;
     try t.expectEqualStrings("\txxx", buf.copyRange(0, 4, &head));
+}
+
+test "buffer/pane activation syncs last_edit_serial so arrow moves keep strip cache warm" {
+    const t = std.testing;
+    var buf0 = try Buffer.init(t.allocator, "line0\nline1\nline2\n");
+    defer buf0.deinit();
+    var ed0 = Editor.init(t.allocator, &buf0);
+    defer ed0.deinit();
+
+    var buf1 = try Buffer.init(t.allocator, "other0\nother1\n");
+    defer buf1.deinit();
+    try buf1.insert(0, "edit "); // buf1.edit_serial > buf0.edit_serial
+    var ed1 = Editor.init(t.allocator, &buf1);
+    defer ed1.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buf0, .editor = &ed0 });
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buf1, .editor = &ed1 });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 1 });
+    a.renderer.line_height = 26.0;
+    a.window.client_w = 400;
+    a.window.client_h = 300;
+
+    activateBuffer(a, 0);
+    try t.expectEqual(buf0.edit_serial, a.painter.last_edit_serial);
+    const gen0 = a.renderer.strip_gen;
+    ed0.moveDown(false);
+    afterEdit(a, null);
+    try t.expectEqual(gen0, a.renderer.strip_gen);
+
+    activatePane(a, 1);
+    try t.expectEqual(buf1.edit_serial, a.painter.last_edit_serial);
+    ed1.moveDown(false);
+    afterEdit(a, null);
+    try t.expectEqual(gen0, a.renderer.strip_gen);
+
+    // Real text edit still invalidates strips cleanly.
+    try ed1.insertText("!");
+    afterEdit(a, null);
+    try t.expectEqual(gen0 + 1, a.renderer.strip_gen);
+    try t.expectEqual(buf1.edit_serial, a.painter.last_edit_serial);
+}
+
+fn freeTestSlots(a: *App, alloc: std.mem.Allocator) void {
+    for (a.workspace.slots.items, 0..) |slot, i| {
+        var seen_buf = false;
+        for (a.workspace.slots.items[0..i]) |prev| {
+            if (prev.buffer == slot.buffer) {
+                seen_buf = true;
+                break;
+            }
+        }
+        slot.editor.deinit();
+        alloc.destroy(slot.editor);
+        if (!seen_buf) {
+            slot.buffer.deinit();
+            alloc.destroy(slot.buffer);
+        }
+        if (slot.path) |p| alloc.free(p);
+    }
+    a.workspace.slots.deinit(alloc);
+    a.layout.panes.deinit(alloc);
+    a.deferred.deinit(alloc);
+    freeClosedPaths(a);
+}
+
+test "P1-1: split-pane edit, save, and path mutations sync across siblings" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const tmp_path = "test_em_p1_1_save.txt";
+    var wtmp: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(wtmp[0..], tmp_path);
+    defer _ = platform.deleteFile(@ptrCast(&wtmp));
+    try t.expect(platform.writeSmallFile(@ptrCast(&wtmp), "hello\n"));
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer freeTestSlots(a, alloc);
+
+    const bp = try alloc.create(Buffer);
+    bp.* = try Buffer.init(alloc, "hello\n");
+    const ep = try alloc.create(Editor);
+    ep.* = Editor.init(alloc, bp);
+    ep.dirty = true;
+    const p0 = try alloc.dupe(u8, tmp_path);
+    const init_mtime = platform.fileMtime(@ptrCast(&wtmp));
+    try a.workspace.slots.append(alloc, .{ .buffer = bp, .editor = ep, .path = p0, .mtime = init_mtime });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+
+    // Unrelated buffer slot to verify sync only touches siblings sharing `bp`.
+    const bp_other = try alloc.create(Buffer);
+    bp_other.* = try Buffer.init(alloc, "other\n");
+    const ep_other = try alloc.create(Editor);
+    ep_other.* = Editor.init(alloc, bp_other);
+    const p_other = try alloc.dupe(u8, "other_file.txt");
+    try a.workspace.slots.append(alloc, .{ .buffer = bp_other, .editor = ep_other, .path = p_other, .mtime = 12345 });
+
+    a.renderer.line_height = 20.0;
+    a.window.client_w = 800;
+    a.window.client_h = 600;
+    activatePane(a, 0);
+
+    // 1. splitPane inherits dirty=true from source editor.
+    splitPane(a, false);
+    try t.expectEqual(@as(usize, 3), a.workspace.slots.items.len);
+    const sib_idx: usize = 2;
+    try t.expectEqual(bp, a.workspace.slots.items[sib_idx].buffer);
+    try t.expect(a.workspace.slots.items[sib_idx].editor.dirty);
+    try t.expect(!a.workspace.slots.items[1].editor.dirty);
+
+    // 2. Edit in pane 0 marks sibling dirty via afterEdit/applyEditNotification.
+    a.workspace.slots.items[0].editor.dirty = false;
+    a.workspace.slots.items[sib_idx].editor.dirty = false;
+    activatePane(a, 0);
+    try a.workspace.editor.insertText("world ");
+    afterEdit(a, null);
+    try t.expect(a.workspace.slots.items[0].editor.dirty);
+    try t.expect(a.workspace.slots.items[sib_idx].editor.dirty);
+    try t.expect(!a.workspace.slots.items[1].editor.dirty);
+
+    // 3. saveFile clears dirty and refreshes mtime across all siblings sharing `bp`.
+    a.workspace.slots.items[sib_idx].mtime = 1;
+    try saveFile(a);
+    try t.expect(!a.workspace.slots.items[0].editor.dirty);
+    try t.expect(!a.workspace.slots.items[sib_idx].editor.dirty);
+    try t.expect(a.workspace.slots.items[0].mtime != null);
+    try t.expectEqual(a.workspace.slots.items[0].mtime, a.workspace.slots.items[sib_idx].mtime);
+    try t.expectEqual(@as(?u64, 12345), a.workspace.slots.items[1].mtime);
+
+    // 4. Save As / Move / Delete path sync updates siblings while leaving unrelated slots intact.
+    syncSiblingPath(a, bp, 0, "C:\\moved\\new_name.txt");
+    try t.expectEqualStrings(tmp_path, a.workspace.slots.items[0].path.?);
+    try t.expectEqualStrings("C:\\moved\\new_name.txt", a.workspace.slots.items[sib_idx].path.?);
+    try t.expectEqualStrings("other_file.txt", a.workspace.slots.items[1].path.?);
+
+    syncSiblingPath(a, bp, 0, null);
+    try t.expect(a.workspace.slots.items[sib_idx].path == null);
+    try t.expect(a.workspace.slots.items[sib_idx].mtime == null);
+    try t.expectEqualStrings("other_file.txt", a.workspace.slots.items[1].path.?);
+}
+
+test "P1-13: flushSiblingEditors falls back on edit_serial mismatch when notifications were dropped" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var initial = std.ArrayList(u8).empty;
+    defer initial.deinit(alloc);
+    try initial.appendSlice(alloc, "abXYZ\n");
+    for (0..15) |_| try initial.appendSlice(alloc, "line content here\n");
+
+    var buf = try Buffer.init(alloc, initial.items);
+    defer buf.deinit();
+    var edA = Editor.init(alloc, &buf);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buf);
+    defer edB.deinit();
+
+    // Seed an undo record on edB before the dropped notification.
+    try edB.insertText("z");
+    buf.notifications.clearRetainingCapacity();
+    edA.last_seen_serial = buf.edit_serial;
+    try t.expect(edB.undo_stack.items.len > 0);
+
+    // Place 2 cursors on edB: byte 3 (will fall inside UTF-8 '中' at 2..5) and byte 50 (past EOF).
+    const cs = [_]@import("editor.zig").CursorPos{
+        .{ .cursor = 3, .anchor = 3, .seq = 1 },
+        .{ .cursor = 50, .anchor = 50, .seq = 2 },
+    };
+    try edB.setCursors(&cs, 0, 1);
+    edB.col_sel = .{ .anchor_line = 0, .active_line = 3 };
+    edB.viewport.scroll_line = 12;
+    edB.viewport.scroll_px = 240.0;
+    edB.dirty = false;
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &edA });
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &edB });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 1 });
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.window.client_w = 600;
+    a.window.client_h = 400;
+    activatePane(a, 0);
+
+    // Shrink buffer to "ab中" (5 bytes, 1 line) and DROP notifications to simulate deleteRange OOM.
+    try buf.replaceAll("ab中");
+    buf.notifications.clearRetainingCapacity();
+    edA.dirty = true;
+    try t.expect(edB.last_seen_serial != buf.edit_serial);
+
+    afterEdit(a, null);
+
+    // Fallback reconciled edB: cursors clamped to UTF-8 start/EOF, multi-cursors preserved,
+    // scroll clamped, col_sel cleared, ledgers cleared, dirty & serial synced.
+    try t.expectEqual(buf.edit_serial, edB.last_seen_serial);
+    try t.expect(edB.dirty);
+    try t.expect(edB.col_sel == null);
+    try t.expectEqual(@as(usize, 0), edB.undo_stack.items.len);
+    try t.expectEqual(@as(usize, 2), edB.cursorCount());
+    try t.expectEqual(@as(usize, 2), edB.allCursors()[0].cursor); // aligned to start of '中'
+    try t.expectEqual(@as(usize, 5), edB.allCursors()[1].cursor); // clamped to buf.len
+    try t.expectEqual(@as(usize, 0), edB.viewport.scroll_line);
+    try t.expectEqual(@as(f32, 0.0), edB.viewport.scroll_px);
+}
+
+test "P1-16 and P2-27: sibling notification preserves multi-cursors/sub-row px and activatePane keeps sub-row px" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(alloc);
+    for (0..40) |_| try text.appendSlice(alloc, "0123456789\n");
+
+    var buf = try Buffer.init(alloc, text.items);
+    defer buf.deinit();
+    var edA = Editor.init(alloc, &buf);
+    defer edA.deinit();
+    var edB = Editor.init(alloc, &buf);
+    defer edB.deinit();
+
+    // Record an undo entry on edB at [0, 3) so an overlapping edit by edA triggers ledger clear.
+    edB.setSinglePos(0);
+    try edB.insertText("abc");
+    buf.notifications.clearRetainingCapacity();
+    edA.last_seen_serial = buf.edit_serial;
+    try t.expectEqual(@as(usize, 1), edB.undo_stack.items.len);
+
+    const cs = [_]@import("editor.zig").CursorPos{
+        .{ .cursor = 15, .anchor = 15, .seq = 1 },
+        .{ .cursor = 30, .anchor = 30, .seq = 2 },
+    };
+    try edB.setCursors(&cs, 0, 1);
+    edB.col_sel = .{ .anchor_line = 1, .active_line = 2 };
+    edB.viewport.scroll_line = 10;
+    edB.viewport.scroll_px = 207.0; // 10 * 20 + 7px sub-row offset
+    edB.viewport.scroll_px_target = 207.0;
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &edA });
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &edB });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 1 });
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.window.client_w = 600;
+    a.window.client_h = 200;
+    a.window.show_status_bar = false;
+    activatePane(a, 0);
+
+    // Overlapping delete inside [0, 3) + 2-line insert above edB's viewport.
+    try edA.deleteRangePublic(1, 2);
+    edA.setSinglePos(0);
+    try edA.insertText("new1\nnew2\n");
+    afterEdit(a, null);
+
+    try t.expect(edB.col_sel == null);
+    try t.expectEqual(@as(usize, 0), edB.undo_stack.items.len);
+    try t.expectEqual(@as(usize, 2), edB.cursorCount());
+    try t.expectEqual(@as(usize, 12), edB.viewport.scroll_line);
+    try t.expectApproxEqAbs(@as(f32, 247.0), edB.viewport.scroll_px, 0.01);
+
+    // P2-27: switching to pane 1 via activatePane must preserve sub-row scroll_px (247.0, not 240.0).
+    activatePane(a, 1);
+    try t.expectEqual(@as(usize, 12), edB.viewport.scroll_line);
+    try t.expectApproxEqAbs(@as(f32, 247.0), edB.viewport.scroll_px, 0.01);
+}
+
+test "P2-6: closeBuffer in 2nd split pane removes redundant pane without aliasing editor_idx" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer freeTestSlots(a, alloc);
+
+    const bp = try alloc.create(Buffer);
+    bp.* = try Buffer.init(alloc, "shared content\n");
+    const ep = try alloc.create(Editor);
+    ep.* = Editor.init(alloc, bp);
+    try a.workspace.slots.append(alloc, .{ .buffer = bp, .editor = ep });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.renderer.line_height = 20.0;
+    a.window.client_w = 800;
+    a.window.client_h = 600;
+    activatePane(a, 0);
+
+    // Split pane -> panes = [0, 1], active_pane = 1.
+    splitPane(a, false);
+    try t.expectEqual(@as(usize, 2), a.layout.panes.items.len);
+    try t.expectEqual(@as(usize, 1), a.layout.active_pane);
+    try t.expectEqual(@as(usize, 0), a.layout.panes.items[0].editor_idx);
+    try t.expectEqual(@as(usize, 1), a.layout.panes.items[1].editor_idx);
+
+    // Close 2nd pane's slot -> must remove pane 1 rather than leaving [0, 0] aliasing slot 0.
+    closeBuffer(a, null);
+    try t.expectEqual(@as(usize, 1), a.layout.panes.items.len);
+    try t.expectEqual(@as(usize, 0), a.layout.active_pane);
+    try t.expectEqual(@as(usize, 0), a.layout.panes.items[0].editor_idx);
+    try t.expectEqual(@as(usize, 1), a.workspace.slots.items.len);
+    try t.expectEqual(@as(usize, 0), a.workspace.active);
+
+    // Closing the last remaining slot replaces it with a fresh untitled slot at 0.
+    closeBuffer(a, null);
+    try t.expectEqual(@as(usize, 1), a.layout.panes.items.len);
+    try t.expectEqual(@as(usize, 0), a.layout.panes.items[0].editor_idx);
+    try t.expectEqual(@as(usize, 1), a.workspace.slots.items.len);
+    try t.expectEqual(@as(usize, 0), a.workspace.buffer.len);
+}
+
+test "P2-10: openFile matches existing slot paths case-insensitively on Windows" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var buf0 = try Buffer.init(alloc, "a\n");
+    defer buf0.deinit();
+    var ed0 = Editor.init(alloc, &buf0);
+    defer ed0.deinit();
+    var buf1 = try Buffer.init(alloc, "b\n");
+    defer buf1.deinit();
+    var ed1 = Editor.init(alloc, &buf1);
+    defer ed1.deinit();
+
+    const p0 = try alloc.dupe(u8, "C:\\FakeWorkspace\\SubDir\\Sample.Zig");
+    defer alloc.free(p0);
+    const p1 = try alloc.dupe(u8, "C:\\FakeWorkspace\\SubDir\\Other.Zig");
+    defer alloc.free(p1);
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf0, .editor = &ed0, .path = p0 });
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf1, .editor = &ed1, .path = p1 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 1 });
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.window.client_w = 600;
+    a.window.client_h = 400;
+    activateBuffer(a, 1);
+    try t.expectEqual(@as(usize, 1), a.workspace.active);
+
+    // Mixed-case & forward-slash path hits slot 0 without duplicating or opening from disk.
+    try openFile(a, "c:/fakeworkspace/subdir/sample.zig");
+    try t.expectEqual(@as(usize, 0), a.workspace.active);
+    try t.expectEqual(@as(usize, 2), a.workspace.slots.items.len);
+}
+
+test "P2-11: saveSession preserves >1200B project root and loadSession trims CRLF on every line" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // 1. Build a >1300-byte project root and verify formatSessionBytes does not truncate it.
+    var long_root = std.ArrayList(u8).empty;
+    defer long_root.deinit(alloc);
+    try long_root.appendSlice(alloc, "C:\\proj");
+    while (long_root.items.len < 1300) {
+        try long_root.appendSlice(alloc, "\\nested_segment_0123456789");
+    }
+
+    var buf0 = try Buffer.init(alloc, "x");
+    defer buf0.deinit();
+    var ed0 = Editor.init(alloc, &buf0);
+    defer ed0.deinit();
+    const fp0 = try alloc.dupe(u8, "C:\\proj\\a.zig");
+    defer alloc.free(fp0);
+
+    var app_save: App = .{};
+    app_save.allocator = alloc;
+    app_save.layout.project_root = long_root.items;
+    defer app_save.workspace.slots.deinit(alloc);
+    try app_save.workspace.slots.append(alloc, .{ .buffer = &buf0, .editor = &ed0, .path = fp0 });
+    app_save.workspace.active = 0;
+
+    var bytes = formatSessionBytes(&app_save, alloc);
+    defer bytes.deinit(alloc);
+    const expected_prefix = try std.fmt.allocPrint(alloc, "project:{s}\n", .{long_root.items});
+    defer alloc.free(expected_prefix);
+    try t.expect(std.mem.indexOf(u8, bytes.items, expected_prefix) != null);
+
+    // 2. Parse a CRLF-formatted session file (win:, project:, file paths, active:) and verify no '\r' survives.
+    const crlf_session = try std.fmt.allocPrint(
+        alloc,
+        "win:10,20,800,600,1\r\nproject:{s}\r\nC:\\proj\\a.zig\r\nC:\\proj\\b.zig\r\nactive:1\r\n",
+        .{long_root.items},
+    );
+    defer alloc.free(crlf_session);
+
+    var app_load: App = .{};
+    app_load.allocator = alloc;
+    defer if (app_load.layout.project_root) |pr| alloc.free(pr);
+
+    const sess = parseSessionContent(&app_load, alloc, crlf_session) orelse return error.TestUnexpectedResult;
+    defer {
+        for (sess.paths) |p| alloc.free(p);
+        alloc.free(sess.paths);
+    }
+
+    try t.expect(sess.win != null);
+    try t.expectEqual(@as(i32, 10), sess.win.?.x);
+    try t.expectEqual(@as(i32, 20), sess.win.?.y);
+    try t.expectEqual(@as(i32, 800), sess.win.?.w);
+    try t.expectEqual(@as(i32, 600), sess.win.?.h);
+    try t.expect(sess.win.?.maximized);
+    try t.expectEqual(@as(usize, 1), sess.active);
+    try t.expect(app_load.layout.project_root != null);
+    try t.expectEqualStrings(long_root.items, app_load.layout.project_root.?);
+    try t.expectEqual(@as(usize, 2), sess.paths.len);
+    try t.expectEqualStrings("C:\\proj\\a.zig", sess.paths[0]);
+    try t.expectEqualStrings("C:\\proj\\b.zig", sess.paths[1]);
 }

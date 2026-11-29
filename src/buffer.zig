@@ -451,7 +451,8 @@ pub const Buffer = struct {
     }
 
     pub fn copyRange(self: *const Buffer, start: usize, end: usize, out: []u8) []u8 {
-        const s = @min(start, self.len);
+        if (start >= end or start >= self.len) return out[0..0];
+        const s = start;
         const e = @min(end, self.len);
         const n = @min(e - s, out.len);
         var i: usize = 0;
@@ -696,4 +697,15 @@ test "replaceAll respects gap when finding common prefix and emits signed shrink
     try std.testing.expectEqual(@as(usize, 1), buf.notifications.items.len);
     try std.testing.expectEqual(@as(usize, 3), buf.notifications.items[0].offset);
     try std.testing.expectEqual(@as(isize, 4), buf.notifications.items[0].delta);
+}
+
+test "copyRange handles inverted and out-of-range bounds without underflow" {
+    var buf = try Buffer.init(std.testing.allocator, "abcdef");
+    defer buf.deinit();
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("", buf.copyRange(5, 2, &out));
+    try std.testing.expectEqualStrings("", buf.copyRange(3, 3, &out));
+    try std.testing.expectEqualStrings("", buf.copyRange(6, 10, &out));
+    try std.testing.expectEqualStrings("", buf.copyRange(10, 20, &out));
+    try std.testing.expectEqualStrings("ef", buf.copyRange(4, 100, &out));
 }

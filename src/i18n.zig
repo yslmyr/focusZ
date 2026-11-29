@@ -86,6 +86,19 @@ pub const Key = enum {
     n_refresh_failed,
     w_error,
     w_errors,
+    // ---- projects ----
+    pal_delete_project,
+    pal_project_active_tag,
+    dlg_pick_project_dir,
+    n_project_added,
+    n_project_switched,
+    n_project_deleted,
+    n_project_closed,
+    n_project_none,
+    n_project_no_active,
+    n_project_dirty_kept,
+    n_project_dir_missing,
+    pal_indexing_files,
 };
 
 const Entry = struct { en: []const u8, zh: []const u8 };
@@ -155,6 +168,19 @@ const table = [_]Entry{
     .{ .en = "Workspace refresh failed", .zh = "工作区刷新失败" },
     .{ .en = "error", .zh = "个错误" },
     .{ .en = "errors", .zh = "个错误" },
+
+    .{ .en = "Delete Project: ", .zh = "删除项目：" },
+    .{ .en = "[active]", .zh = "[当前]" },
+    .{ .en = "Select Project Folder", .zh = "选择项目文件夹" },
+    .{ .en = "Added project: {s}", .zh = "已添加项目：{s}" },
+    .{ .en = "Project: {s}", .zh = "已切换项目：{s}" },
+    .{ .en = "Removed project: {s}", .zh = "已移除项目：{s}" },
+    .{ .en = "Closed project: {s}", .zh = "已关闭项目：{s}" },
+    .{ .en = "No projects registered", .zh = "暂无已添加的项目" },
+    .{ .en = "No active project", .zh = "当前没有打开的项目" },
+    .{ .en = "Project switched: unsaved buffers were kept open", .zh = "已切换项目：含未保存修改的缓冲区已保留" },
+    .{ .en = "Project folder not found: {s}", .zh = "项目目录不存在：{s}" },
+    .{ .en = "Indexing files...", .zh = "正在索引文件..." },
 };
 
 comptime {

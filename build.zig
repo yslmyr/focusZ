@@ -77,9 +77,6 @@ pub fn build(b: *std.Build) void {
     // and loaded at startup for the window class / taskbar (main.zig).
     exe.root_module.addWin32ResourceFile(.{ .file = b.path("src/assets/icon.rc") });
 
-    // Build timestamp shown in the title bar, so "which binary is running"
-    // is always answerable at a glance (stale-exe confusion cost us a round).
-
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -105,7 +102,12 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
-    // Exercise the real Win32/GDI+ paint paths against an offscreen bitmap.
+    // Exercise the real Win32 D2D/GDI+ paint paths against offscreen surfaces.
+    const render_backend = b.option(
+        enum { all, d2d, gdip },
+        "backend",
+        "Render test backend (all|d2d|gdip, default all)",
+    ) orelse .all;
     const render_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_render.zig"),
@@ -121,7 +123,18 @@ pub fn build(b: *std.Build) void {
     // dialog through the platform layer.
     for (sys_libs) |lib| render_tests.root_module.linkSystemLibrary(lib, .{});
     render_tests.root_module.link_libc = true;
-    const run_render_tests = b.addRunArtifact(render_tests);
-    const render_test_step = b.step("test-render", "Compare scrolling with a clean GDI+ repaint (Windows)");
-    render_test_step.dependOn(&run_render_tests.step);
+    const render_test_step = b.step("test-render", "Run offscreen render tests (D2D and GDI+ backends)");
+    var d2d_step: ?*std.Build.Step = null;
+    if (render_backend == .all or render_backend == .d2d) {
+        const run_render_d2d = b.addRunArtifact(render_tests);
+        run_render_d2d.setEnvironmentVariable("FOCUSZ_BACKEND", "d2d");
+        render_test_step.dependOn(&run_render_d2d.step);
+        d2d_step = &run_render_d2d.step;
+    }
+    if (render_backend == .all or render_backend == .gdip) {
+        const run_render_gdip = b.addRunArtifact(render_tests);
+        run_render_gdip.setEnvironmentVariable("FOCUSZ_BACKEND", "gdip");
+        if (d2d_step) |prev| run_render_gdip.step.dependOn(prev);
+        render_test_step.dependOn(&run_render_gdip.step);
+    }
 }

@@ -112,6 +112,7 @@ pub const Renderer = struct {
     font_collection: ?*gdip.GpFontCollection = null, // private collection holding Fira Code
     line_height: f32 = 0, // computed from font metrics * scale
     dpi_scale: f32 = 1.0, // physical_dpi / 96 (layout scaling factor)
+    dpi_override: f32 = 0.0, // per-monitor DPI override from WM_DPICHANGED (0 = use desktopDpi)
     font_size_pt: f32 = 14.0, // runtime-adjustable (focus Ctrl+Plus/Minus/0)
     font_px: f32 = 0, // physical text height in pixels (IME composition font)
     theme_bg: u32 = 0xFF_1E_1E_1E, // theme background (palette clears to this)
@@ -158,12 +159,17 @@ pub const Renderer = struct {
     // renderer remembers the stack and unwinds it around every SetTarget.
     clip_stack: [8][4]f32 = @splat(@splat(0)),
     clip_depth: usize = 0,
+    clip_overflow: usize = 0,
+    translate_stack: [4][2]f32 = @splat(@splat(0)),
+    translate_depth: usize = 0,
+    translate_overflow: usize = 0,
 
     text_format: ?*gdip.IDWriteTextFormat = null,
     dw_baseline: f32 = 0, // DWrite line baseline (px) for draw positioning
     gdip_line_h: f32 = 0, // GDI+ font line spacing (cell-centering on the gdip backend)
     dw_line_h: f32 = 0, // raw DWrite line height (px)
     strip_bmp_d2d: ?*gdip.ID2D1Bitmap1 = null, // strip being rendered
+    scratch_brush: ?*gdip.ID2D1SolidColorBrush = null, // reused per-frame ARGB brush (scrollbar/rounded rects)
     // Device-loss recovery (TDR / driver upgrade): makeResources records the
     // last theme + family here so a rebuilt device chain can restore the
     // brush set without App cooperation.
@@ -171,6 +177,7 @@ pub const Renderer = struct {
     last_family: [64:0]u16 = @splat(0),
     d2d_device_lost: bool = false,
     d2d_recover_failures: u8 = 0, // consecutive failed recoveries
+    last_present_occluded: bool = false,
     // Reused CPU buffer for D2D presentation (see present).
     present_alloc: std.mem.Allocator = std.heap.page_allocator,
     present_pixels: []u32 = &.{},
@@ -369,16 +376,10 @@ pub const Renderer = struct {
     /// caller must invalidate for a full repaint next tick (the surviving
     /// backend, possibly GDI+, will handle it).
     ///
-    /// `animated` is for the interactive frames (scroll tween, scrollbar drag,
-    /// scrollbar fade): they present with sync interval 0 instead of waiting for
-    /// the next vblank. Blocking there does NOT make the motion smoother — the
-    /// 10ms frame pump already paces it — it only quantizes the cadence to
-    /// vblank multiples and makes it irregular. Measured on an unlocked desktop
-    /// during a wheel scroll (frame trace, 123 active frames): paint work
-    /// p50 = 1.4ms while present() blocked p50 = 16.8ms, so the frame dt was
-    /// 18.5ms p50 / 28ms max — i.e. every other frame missed a vblank. A
-    /// windowed flip-model swapchain queues the frame for DWM, which composites
-    /// the newest completed one, so sync 0 does not tear here.
+    /// Windowed D2D swapchain presentation always uses VSync sync interval 1;
+    /// when occluded (DXGI_STATUS_OCCLUDED) or on non-swapchain CPU / `.gdip`
+    /// paths, `last_present_occluded` is set true so the main loop can fall
+    /// back to `dwmFlush()` VSync pacing.
     pub fn present(self: *Renderer, dst: gdip.HDC, wpx: i32, hpx: i32, animated: bool) bool {
         if (self.backend == .d2d) {
             if (self.frame_draw_open) self.endFrameDraw();
@@ -397,6 +398,7 @@ pub const Renderer = struct {
             }
             if (self.d2d_device_lost)
                 return self.recoverDeviceLost();
+            self.last_present_occluded = true;
             if (wpx <= 0 or hpx <= 0) return true;
             const needed: usize = @as(usize, @intCast(wpx)) * @as(usize, @intCast(hpx));
             if (self.present_pixels.len < needed) {
@@ -417,6 +419,7 @@ pub const Renderer = struct {
             _ = gdip.SetDIBitsToDevice(dst, 0, 0, wpg(wpx), wpg(hpx), 0, 0, 0, wpg(hpx), @ptrCast(pixels.ptr), &info, gdip.DIB_RGB_COLORS);
             return true;
         }
+        self.last_present_occluded = true;
         if (self.back_dc == null) return true;
         _ = gdip.BitBlt(dst, 0, 0, wpx, hpx, self.back_dc, 0, 0, gdip.SRCCOPY);
         return true;
@@ -513,6 +516,8 @@ pub const Renderer = struct {
             b.* = null;
         }
         if (self.backend == .d2d) {
+            if (self.scratch_brush) |b| comRelease(b);
+            self.scratch_brush = null;
             if (self.text_format) |f| comRelease(f);
             self.text_format = null;
         }
@@ -569,6 +574,10 @@ pub const Renderer = struct {
         const status = gdip.GdipCreateFromHDC(hdc, &g);
         if (status != gdip.Ok) return error.GdiplusFailed;
         self.graphics = g;
+        self.clip_depth = 0;
+        self.clip_overflow = 0;
+        self.translate_depth = 0;
+        self.translate_overflow = 0;
         if (g) |gg| {
             // Grayscale antialiasing (closest to FreeType's default in focus;
             // ClearType fringes colors on dark backgrounds).
@@ -615,7 +624,7 @@ pub const Renderer = struct {
         if (@intFromPtr(fallback_family) != @intFromPtr(&self.last_family))
             @memcpy(self.last_family[0..fam_len], fallback_family[0..fam_len]);
 
-        const dpi = desktopDpi();
+        const dpi = if (self.dpi_override > 0.0) self.dpi_override else desktopDpi();
         // Physical pixel font size: UnitPixel makes the font size independent
         // of the DC's DPI attribute (CreateCompatibleDC defaults to 96dpi,
         // the window DC is 192dpi — UnitPoint would render at two different
@@ -731,7 +740,7 @@ pub const Renderer = struct {
         _ = gdip.GdipGetCellAscent(family, gdip.FontStyleRegular, &ascent);
         _ = gdip.GdipGetCellDescent(family, gdip.FontStyleRegular, &descent);
 
-        self.line_height = text.calcLineHeight(ascent, descent, em, font_size_px);
+        self.line_height = @max(1.0, @round(text.calcLineHeight(ascent, descent, em, font_size_px)));
 
         if (self.string_format) |old_sf| _ = gdip.GdipDeleteStringFormat(old_sf);
         self.string_format = fmt;
@@ -886,6 +895,9 @@ pub const Renderer = struct {
             asRenderTarget(ctx).lpVtbl[0].FillRectangle.?(asRenderTarget(ctx), &r, asBrush(brush));
             return;
         }
+        var prev_sm: gdip.SmoothingMode = gdip.SmoothingModeDefault;
+        _ = gdip.GdipGetSmoothingMode(self.graphics, &prev_sm);
+        if (prev_sm != gdip.SmoothingModeNone) _ = gdip.GdipSetSmoothingMode(self.graphics, gdip.SmoothingModeNone);
         _ = gdip.GdipFillRectangleI(
             self.graphics,
             @ptrCast(brush),
@@ -898,6 +910,7 @@ pub const Renderer = struct {
             num.clampInt(c_int, w),
             num.clampInt(c_int, h),
         );
+        if (prev_sm != gdip.SmoothingModeNone) _ = gdip.GdipSetSmoothingMode(self.graphics, prev_sm);
     }
 
     /// Filled rounded rectangle (focus draw_rounded_rect) — used for the
@@ -918,6 +931,10 @@ pub const Renderer = struct {
         const g = self.graphics orelse return;
         if (w <= 0 or h <= 0) return;
         const r = @min(radius, @min(w, h) / 2.0);
+        if (r <= 0.0) {
+            self.fillRect(x, y, w, h, brush);
+            return;
+        }
 
         var path: ?*gdip.GpPath = null;
         if (gdip.GdipCreatePath(gdip.FillModeWinding, &path) != gdip.Ok) return;
@@ -938,8 +955,20 @@ pub const Renderer = struct {
     pub fn fillRoundRectArgb(self: *Renderer, x: f32, y: f32, w: f32, h: f32, radius: f32, argb: u32) void {
         if (self.backend == .d2d) {
             const ctx = self.drawCtx() orelse return;
+            const c = argbToColorF(argb);
+            if (self.strip_bmp_d2d == null) {
+                if (self.scratch_brush == null) {
+                    var b: ?*gdip.ID2D1SolidColorBrush = null;
+                    if (asRenderTarget(ctx).lpVtbl[0].CreateSolidColorBrush.?(asRenderTarget(ctx), &c, null, &b) != 0) return;
+                    self.scratch_brush = b;
+                } else {
+                    self.scratch_brush.?.lpVtbl[0].SetColor.?(self.scratch_brush.?, &c);
+                }
+                self.fillRoundRect(x, y, w, h, radius, @ptrCast(self.scratch_brush.?));
+                return;
+            }
             var b: ?*gdip.ID2D1SolidColorBrush = null;
-            if (asRenderTarget(ctx).lpVtbl[0].CreateSolidColorBrush.?(asRenderTarget(ctx), &argbToColorF(argb), null, &b) != 0) return;
+            if (asRenderTarget(ctx).lpVtbl[0].CreateSolidColorBrush.?(asRenderTarget(ctx), &c, null, &b) != 0) return;
             defer comRelease(b);
             self.fillRoundRect(x, y, w, h, radius, @ptrCast(b));
             return;
@@ -955,10 +984,12 @@ pub const Renderer = struct {
     /// Restrict drawing to a rectangle (focus push_scissor); call popClip to
     /// restore. Used so partially scrolled rows don't bleed between panes.
     pub fn pushClip(self: *Renderer, x: f32, y: f32, w: f32, h: f32) void {
-        if (self.clip_depth < self.clip_stack.len) {
-            self.clip_stack[self.clip_depth] = .{ x, y, w, h };
-            self.clip_depth += 1;
+        if (self.clip_depth >= self.clip_stack.len) {
+            self.clip_overflow += 1;
+            return;
         }
+        self.clip_stack[self.clip_depth] = .{ x, y, w, h };
+        self.clip_depth += 1;
         if (self.backend == .d2d) {
             const ctx = self.dctx orelse return;
             const r = gdip.D2D1_RECT_F{ .left = x, .top = y, .right = x + w, .bottom = y + h };
@@ -976,11 +1007,19 @@ pub const Renderer = struct {
         // PixelOffsetModeNone centers pixels on integers. Put the clip at
         // pixel boundaries so antialiased shapes cannot touch the first
         // pixel of the next pane/status bar at x+w or y+h.
-        _ = gdip.GdipSetClipRect(g, x - 0.5, y - 0.5, w, h, gdip.CombineModeReplace);
+        // Intersect nested clips (matching D2D PushAxisAlignedClip) so inner
+        // text/caret clips never clobber an outer band_clip or pane clip.
+        const mode: gdip.CombineMode = if (self.clip_depth <= 1) gdip.CombineModeReplace else gdip.CombineModeIntersect;
+        _ = gdip.GdipSetClipRect(g, x - 0.5, y - 0.5, w, h, mode);
     }
 
     pub fn popClip(self: *Renderer) void {
-        if (self.clip_depth > 0) self.clip_depth -= 1;
+        if (self.clip_overflow > 0) {
+            self.clip_overflow -= 1;
+            return;
+        }
+        if (self.clip_depth == 0) return;
+        self.clip_depth -= 1;
         if (self.backend == .d2d) {
             const ctx = self.dctx orelse return;
             asRenderTarget(ctx).lpVtbl[0].PopAxisAlignedClip.?(asRenderTarget(ctx));
@@ -988,11 +1027,21 @@ pub const Renderer = struct {
         }
         const g = self.graphics orelse return;
         _ = gdip.GdipResetClip(g);
+        for (self.clip_stack[0..self.clip_depth], 0..) |c, idx| {
+            const mode: gdip.CombineMode = if (idx == 0) gdip.CombineModeReplace else gdip.CombineModeIntersect;
+            _ = gdip.GdipSetClipRect(g, c[0] - 0.5, c[1] - 0.5, c[2], c[3], mode);
+        }
     }
 
     /// Offset all subsequent drawing by (dx, dy) — used by the palette to
     /// render its content at an inset inside the larger shadow surface.
     pub fn pushTranslate(self: *Renderer, dx: f32, dy: f32) void {
+        if (self.translate_depth >= self.translate_stack.len) {
+            self.translate_overflow += 1;
+            return;
+        }
+        self.translate_stack[self.translate_depth] = .{ dx, dy };
+        self.translate_depth += 1;
         if (self.backend == .d2d) {
             const ctx = self.dctx orelse return;
             var m = std.mem.zeroes(gdip.D2D1_MATRIX_3X2_F);
@@ -1007,16 +1056,31 @@ pub const Renderer = struct {
     }
 
     pub fn popTranslate(self: *Renderer) void {
+        if (self.translate_overflow > 0) {
+            self.translate_overflow -= 1;
+            return;
+        }
+        if (self.translate_depth == 0) return;
+        self.translate_depth -= 1;
+        var sum_x: f32 = 0.0;
+        var sum_y: f32 = 0.0;
+        for (self.translate_stack[0..self.translate_depth]) |t| {
+            sum_x += t[0];
+            sum_y += t[1];
+        }
         if (self.backend == .d2d) {
             const ctx = self.dctx orelse return;
-            const ident = gdip.D2D1_MATRIX_3X2_F{
-                .unnamed_0 = .{ .m = .{ .{ 1, 0 }, .{ 0, 1 }, .{ 0, 0 } } },
+            const mat = gdip.D2D1_MATRIX_3X2_F{
+                .unnamed_0 = .{ .m = .{ .{ 1, 0 }, .{ 0, 1 }, .{ sum_x, sum_y } } },
             };
-            asRenderTarget(ctx).lpVtbl[0].SetTransform.?(asRenderTarget(ctx), @ptrCast(&ident));
+            asRenderTarget(ctx).lpVtbl[0].SetTransform.?(asRenderTarget(ctx), @ptrCast(&mat));
             return;
         }
         const g = self.graphics orelse return;
         _ = gdip.GdipResetWorldTransform(g);
+        if (sum_x != 0.0 or sum_y != 0.0) {
+            _ = gdip.GdipTranslateWorldTransform(g, sum_x, sum_y, gdip.MatrixOrderPrepend);
+        }
     }
 
     /// Draw s at (x, y); returns the width actually drawn (sum of chunk
@@ -1177,6 +1241,11 @@ pub const Renderer = struct {
         return strips.findStrip(self, key, w, h);
     }
 
+    /// A strip rendered for this key and row height, or null.
+    pub fn findStripByKey(self: *Renderer, key: u64, h: i32) ?Strip {
+        return strips.findStripByKey(self, key, h);
+    }
+
     /// Redirect drawText into a fresh w x h transparent strip bitmap; finish
     /// with storeStrip. False when the per-frame budget is spent or the
     /// allocation failed - callers then draw directly.
@@ -1199,3 +1268,39 @@ pub const Renderer = struct {
         strips.drawStrip(self, strip, x, y, w, h);
     }
 };
+
+test "Renderer pushClip/popClip and pushTranslate/popTranslate stay balanced past stack capacity" {
+    const t = std.testing;
+    var r: Renderer = .{};
+    try t.expectEqual(@as(f32, 0.0), r.dpi_override);
+
+    // Push past clip_stack.len (8) and unwind; depth/overflow must balance cleanly.
+    for (0..10) |i| {
+        const fi: f32 = @floatFromInt(i);
+        r.pushClip(fi, fi, 100.0, 50.0);
+    }
+    try t.expectEqual(r.clip_stack.len, r.clip_depth);
+    try t.expectEqual(@as(usize, 2), r.clip_overflow);
+
+    r.popClip();
+    try t.expectEqual(r.clip_stack.len, r.clip_depth);
+    try t.expectEqual(@as(usize, 1), r.clip_overflow);
+    r.popClip();
+    try t.expectEqual(r.clip_stack.len, r.clip_depth);
+    try t.expectEqual(@as(usize, 0), r.clip_overflow);
+
+    for (0..8) |_| r.popClip();
+    try t.expectEqual(@as(usize, 0), r.clip_depth);
+    try t.expectEqual(@as(usize, 0), r.clip_overflow);
+    // Extra pop on empty stack is a safe no-op.
+    r.popClip();
+    try t.expectEqual(@as(usize, 0), r.clip_depth);
+
+    // Translate stack balances past capacity as well.
+    for (0..6) |_| r.pushTranslate(4.0, 8.0);
+    try t.expectEqual(r.translate_stack.len, r.translate_depth);
+    try t.expectEqual(@as(usize, 2), r.translate_overflow);
+    for (0..7) |_| r.popTranslate();
+    try t.expectEqual(@as(usize, 0), r.translate_depth);
+    try t.expectEqual(@as(usize, 0), r.translate_overflow);
+}

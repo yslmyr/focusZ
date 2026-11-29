@@ -22,10 +22,12 @@ const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 /// Bumped on every delivery so the title bar always answers "which build?".
-pub const build_stamp = "d2-scc-dag";
+pub const build_stamp = "r26-11-29-p1-fix";
 
 /// Posted by the async file loader when its content is ready.
 pub const WM_APP_LOAD_DONE = platform.wm_app_load_done;
+/// Posted by the background workspace file indexer when finished.
+pub const WM_APP_FILES_DONE = platform.wm_app_files_done;
 pub const lsp_notify_code = platform.lsp_notify_code;
 
 /// One layout slot: which editor it shows. The scroll lives on that slot's
@@ -56,9 +58,14 @@ pub const IncKind = enum { none, scroll, scrollbar_only };
 /// Strip the search cache's root prefix for display (finder list rows).
 /// Lives on the state root beside the Search state it reads; paint and
 /// search both already import app (architecture review 2026-09-26, A5).
-pub fn displayPath(a: *App, full: []const u8) []const u8 {
-    if (a.search.file_list_root.len > 0 and std.mem.startsWith(u8, full, a.search.file_list_root)) {
-        return full[a.search.file_list_root.len..];
+pub fn displayPath(a: *App, full_in: []const u8) []const u8 {
+    var full = full_in;
+    if (!std.mem.startsWith(u8, full, "\\\\?\\UNC\\") and std.mem.startsWith(u8, full, "\\\\?\\")) {
+        full = full[4..];
+    }
+    const root = a.search.file_list_root;
+    if (root.len > 0 and full.len >= root.len and std.ascii.eqlIgnoreCase(full[0..root.len], root)) {
+        return full[root.len..];
     }
     return full;
 }
@@ -137,22 +144,45 @@ pub const Workspace = struct {
 /// scroll position itself lives on each Editor (EditorViewport) — focus
 /// keeps the viewport on the editor, so pane switches transfer nothing.
 pub const SplitterAxis = enum { vertical, horizontal };
+pub const SmoothScrollDir = enum { none, up, down, left, right, page_up, page_down };
 
 pub const Viewport = struct {
     char_advance: f32 = 0, // font advance cache (focus char_size)
 
     sb_dragging: bool = false, // thumb drag in progress
     sb_hot: bool = false, // mouse over the scrollbar (thumb uses hover color)
-    sb_grab_off: f32 = 0, // focus scrollbar_grab_point: mouse.y - thumb top while dragging
+    sb_grab_off: ?f32 = null, // focus scrollbar_grab_point: mouse.y - thumb top while dragging
+    sb_down_y: i32 = 0, // pointer y at scrollbar mouseDown (drag threshold for track clicks)
+    sb_drag_dirty: bool = false, // coalesced per-frame synchronous paint flag during drag
+    frame_pump_armed: bool = false, // avoid resetting 1000ms idle timer on every event
+    frame_pump_deadline_qpc: u64 = 0, // target QPC for pending .frame_pump wakeup
     sb_hold_until: u64 = 0, // qpc until which the scrollbar stays fully visible
     sb_fade_start: u64 = 0, // qpc when the post-hold fade-out began
     sb_fade_active: bool = false,
     sb_needs_repaint: bool = false, // keep invalidating while the fade animates
     sb_prox_prev: f32 = 0, // last painted proximity opacity (mouse-move repaint driver)
 
+    hold_scroll_dir: SmoothScrollDir = .none,
+    hold_scroll_fast: bool = false,
+    hold_scroll_key: u32 = 0,
+    hold_scroll_mods: input_mod.Mods = .{},
+    hold_scroll_suppress_key: u32 = 0,
+    hold_scroll_t0: u64 = 0,
+    hold_scroll_start_px: f32 = 0,
+    hold_scroll_start_x: f32 = 0,
+
     splitter_dragging: bool = false,
     splitter_hot: bool = false,
     splitter_axis: SplitterAxis = .vertical,
+};
+
+/// Secondary per-pane wrap table cache entry (P2-27): swapped into the
+/// primary `wrap_first_row`/`wrap_key`/`wrap_total` slot in O(1) when
+/// painting split panes so multi-pane `line_wrap` never rebuilds every frame.
+pub const WrapCacheSlot = struct {
+    first_row: []usize = &.{},
+    key: u64 = 0,
+    total: usize = 0,
 };
 
 /// Pane grid + per-paint draw origin. `draw_*` is transient state set during
@@ -171,6 +201,7 @@ pub const PaneLayout = struct {
     wrap_first_row: []usize = &.{},
     wrap_key: u64 = 0,
     wrap_total: usize = 0,
+    wrap_cache: [3]WrapCacheSlot = @splat(.{}),
     project_root: ?[]u8 = null, // explicit workspace root (project switch)
     draw_x0: f32 = 0,
     draw_y0: f32 = 0,
@@ -219,9 +250,23 @@ pub const WindowChrome = struct {
     show_status_bar: bool = true,
     show_line_numbers: bool = true,
     show_indent_guides: bool = false,
+    smooth_scrolling: bool = true,
+    disable_edge_chase: bool = false,
+    redraw_requested: bool = false,
+    in_main_pump: bool = false,
+    in_size_move: bool = false,
+    launched_with_file_arg: bool = false,
+    dpi: u32 = 96,
+    frame_time_qpc: u64 = 0,
+    frame_dt_sec: f64 = 0.0,
     // indent-guide scan state: focus carries current_level across the visible
     // range so blank lines inherit the previous non-blank line's level.
     indent_current: ?usize = null,
+    // Last window title pushed via SetWindowTextW: avoids redundant WM_SETTEXT
+    // non-client repaints on every cursor-movement key repeat.
+    last_title_hwnd: w.HWND = null,
+    last_title_hash: u64 = 0,
+    last_title_len: usize = 0,
 };
 
 /// Command-bar overlay + find state (focus's overlay widgets).
@@ -239,6 +284,20 @@ pub const Overlay = struct {
     chord: enum { none, close_pane, move_editor, split, duplicate } = .none,
 };
 
+pub const FileIndexWorker = struct {
+    thread: ?std.Thread = null,
+    cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    generation: u64 = 0,
+    root_w: [1024:0]u16 = @splat(0),
+    root_w_len: usize = 0,
+    hwnd: w.HWND = null,
+    result_arena: ?std.heap.ArenaAllocator = null,
+    result_files: [][]u8 = &.{},
+    result_root: []u8 = &.{},
+    result_truncated: bool = false,
+};
+
 /// Workspace search snapshot (Ctrl+Shift+F): the workspace is preloaded into
 /// memory once and the finder searches those buffers live (per keystroke)
 /// instead of re-reading files.
@@ -252,9 +311,16 @@ pub const Search = struct {
     /// snapshot (focus finder.jai's need_to_refresh_results).
     cache_stale: bool = false,
 
-    // finder (Ctrl+P) file list cache
+    // finder (Ctrl+P) file list cache (arena-owned for O(1) teardown & worker safety)
     file_list: [][]u8 = &.{},
     file_list_root: []u8 = &.{}, // cwd prefix to strip for display
+    file_list_arena: ?std.heap.ArenaAllocator = null,
+    file_list_valid: bool = false,
+    file_list_stale: bool = false,
+    file_list_truncated: bool = false,
+    indexing: bool = false,
+    index_gen: u64 = 0,
+    indexer: FileIndexWorker = .{},
 };
 
 /// Build panel state (focus's build panel equivalent). `out` owns the bytes;
@@ -363,6 +429,7 @@ pub fn invalidate(a: *App, hwnd: w.HWND) void {
     a.painter.scroll_frame_clean = false;
     a.painter.need_full = true;
     a.painter.invalidated = true;
+    a.window.redraw_requested = true;
     platform.invalidate(.{ .handle = hwnd });
 }
 
@@ -380,6 +447,7 @@ pub fn invalidateNow(a: *App, hwnd: w.HWND) void {
 
 /// Only the scroll position changed — allow the incremental scroll path.
 pub fn invalidateScroll(a: *App, hwnd: w.HWND) void {
+    a.window.redraw_requested = true;
     if (a.painter.invalidated and a.painter.need_full) return; // a full repaint already covers it
     if (a.overlay.kind != .none) { // in-window overlay sits over the pane area
         invalidate(a, hwnd);
@@ -392,6 +460,7 @@ pub fn invalidateScroll(a: *App, hwnd: w.HWND) void {
 
 /// Only scrollbar visuals changed (thumb position/opacity during fade).
 pub fn invalidateScrollbar(a: *App, hwnd: w.HWND) void {
+    a.window.redraw_requested = true;
     if (a.painter.invalidated) return; // a full repaint or scroll already covers it
     if (a.workspace.editor.viewport.scroll_px != a.painter.last_painted_px) { // content still needs to catch up
         a.painter.inc_pending = .scroll;
@@ -533,6 +602,7 @@ pub const App = struct {
     /// review 2026-11-04 P2, removed).
     lsp_def_req: u64 = 0,
     palette: palette_mod.Palette = .{},
+    projects: @import("projects.zig").ProjectRegistry = .{},
     notify: notify_mod.Notify = .{},
 
     /// Key tables + chord state (P2b-2). Owns the user [[keymap]] bindings from

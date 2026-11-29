@@ -30,6 +30,7 @@ const config = @import("config.zig");
 const actions = @import("actions.zig");
 const i18n = @import("i18n.zig");
 const widgets = @import("widgets/mod.zig");
+const projects = @import("projects.zig");
 
 // Viewport/layout subsystem extracted to viewport.zig (focus: editors.jai
 // Viewport + draw.jai scrollbar). Aliases keep call sites unchanged.
@@ -114,13 +115,19 @@ const VK_OEM_COMMA: u32 = 0xBC;
 /// the buffer. Kept as a named entry point so the regression test can run the
 /// REAL focus-loss path (main.zig "losing the focus leaves the viewport...").
 pub fn onKillFocus(a: *App) void {
+    viewport.stopHoldSmoothScroll(a);
+    a.viewport.hold_scroll_suppress_key = 0;
     a.window.ime_composing = false;
     a.window.mouse_dragging = false;
     a.window.drag_mode = .none;
     a.viewport.sb_dragging = false;
+    a.viewport.sb_grab_off = null;
+    a.viewport.sb_drag_dirty = false;
     a.viewport.splitter_dragging = false;
     _ = platform.releaseCapture();
 }
+
+var frame_paint_seq: u64 = 0;
 
 /// Viewport/focus diagnostics (FOCUSZ_TRACE, a no-op unless the variable is
 /// set). One line carries every input of viewport.visibleRows()/clampScroll, so a trace
@@ -161,6 +168,7 @@ fn setupFirstSlot(a: *App, allocator: std.mem.Allocator, initial: ?[]const u8, h
     first_buf.* = try Buffer.init(allocator, if (initial) |s| s else sample_text);
     errdefer first_buf.deinit();
     a.workspace.buffer = first_buf;
+    a.painter.last_edit_serial = first_buf.edit_serial;
     const first_ed = try allocator.create(Editor);
     errdefer allocator.destroy(first_ed);
     first_ed.* = Editor.init(allocator, a.workspace.buffer);
@@ -205,7 +213,10 @@ fn freeSearchCacheHost(h: *anyopaque) void {
     search.freeSearchCache(@ptrCast(@alignCast(h)));
 }
 fn onProjectPickHost(h: *anyopaque, dir: []const u8) void {
-    search.onProjectPick(@ptrCast(@alignCast(h)), dir);
+    projects.switchToProject(@ptrCast(@alignCast(h)), dir, true);
+}
+fn onProjectDeleteHost(h: *anyopaque, dir: []const u8) void {
+    projects.deleteProjectByPath(@ptrCast(@alignCast(h)), dir);
 }
 fn commitThemeFileHost(h: *anyopaque, path: []const u8) void {
     theme_manager.commitThemeFile(@ptrCast(@alignCast(h)), path);
@@ -234,18 +245,31 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // An async load still in flight would write into App state after
             // main returns (adversarial review r2, P1-5): join it first.
             editor_manager.joinAsyncLoad(a);
+            search.joinFileIndexWorker(a);
             // Directory watchers own threads: stop+join before teardown
             // (report step #6).
             for (a.dir_watchers.items) |dw| platform.stopDirWatcher(dw);
             a.dir_watchers.deinit(a.allocator);
             // LSP server: stop + free before teardown.
             @import("lsp/manager.zig").shutdown(a);
-            editor_manager.saveSession(
-                a,
-            );
+            config.freeLspCfg(a);
+            projects.captureCurrentSession(a);
+            projects.saveRegistry(a);
+            // P3-16: launching once with a CLI/Explorer file argument skipped
+            // session restore (leaving project_root == null); do not overwrite
+            // focused.session and erase the user's saved project: auto-restore.
+            if (!(a.window.launched_with_file_arg and a.layout.project_root == null)) {
+                editor_manager.saveSession(
+                    a,
+                );
+            }
             paint.destroyBackBuffer(
                 a,
             );
+            // Only deinit a.deferred here when not inside deferred.execute()
+            // (which still removes the completed quit_gate action on return;
+            // main()'s defer unconditionally cleans up a.deferred on exit).
+            if (!a.deferred_executing) a.deferred.deinit(a.allocator);
             editor_manager.cleanupGlobals(
                 a,
             );
@@ -277,6 +301,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             editor_manager.finishAsyncLoad(a, hwnd);
             return 0;
         },
+        app_mod.WM_APP_FILES_DONE => {
+            search.finishAsyncFileIndex(a, @intCast(wparam));
+            return 0;
+        },
         build.WM_APP_BUILD_OUTPUT => {
             build_run.drainBuildOutput(a, hwnd);
             return 0;
@@ -299,16 +327,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
                 // only at WM_DESTROY — a crash keeps the file list + the
                 // window placement. 1 Hz rewrite of a small text file is
                 // nothing next to the mtime poll above.
-                editor_manager.saveSessionThrottled(a);
+                if (!(a.window.launched_with_file_arg and a.layout.project_root == null)) {
+                    editor_manager.saveSessionThrottled(a);
+                }
             } else if (wparam == 2) {
-                // Frame pump (focus runs a continuous vsynced loop; the port
-                // approximates it with a 10ms timer). The per-frame widget
-                // maintenance - scroll tween, scrollbar fade, stop the timer
-                // when nothing animates - lives in the widget layer;
-                // UpdateWindow there paints SYNCHRONOUSLY, bypassing the
-                // WM_PAINT queue, so bursts of input can neither starve nor
-                // clump frames.
-                widgets.update(a);
+                // Idle scrollbar hold -> fade-out wakeup (P2-25): arriving here
+                // already woke waitMessage(); widgets.stepFrame(a) runs right
+                // after pumpMessagesNonBlocking() and requests a paint ONLY when
+                // the fade-out actually starts or advances.
             }
             return 0;
         },
@@ -336,6 +362,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             _ = paint.syncImePos(a, false);
             a.painter.need_full = true; // buffer will be recreated; no incremental
             a.painter.invalidated = true;
+            a.window.redraw_requested = true;
             platform.invalidate(winOf(hwnd));
             return 0;
         },
@@ -389,8 +416,49 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // Every other message class that can move the viewport or re-layout the
         // panes: the blur bug hunt needs to know whether Windows sent a WM_SIZE
         // (or a DPI/frame change) while the window was losing the focus.
-        w.WM_ACTIVATE, w.WM_NCACTIVATE, w.WM_ACTIVATEAPP, w.WM_WINDOWPOSCHANGED, w.WM_DPICHANGED, w.WM_SHOWWINDOW, w.WM_MOVE => {
+        w.WM_ACTIVATE, w.WM_NCACTIVATE, w.WM_ACTIVATEAPP, w.WM_WINDOWPOSCHANGED, w.WM_SHOWWINDOW, w.WM_MOVE => {
             render.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
+        },
+        // P1-9: OS modal resize/move loops run inside DefWindowProcW without
+        // returning to pumpMessagesNonBlocking(); leave the deferred paint fast
+        // path while sizing/moving so WM_PAINT renders live frames immediately.
+        w.WM_ENTERSIZEMOVE => {
+            a.window.in_size_move = true;
+            a.window.in_main_pump = false;
+        },
+        w.WM_EXITSIZEMOVE => {
+            a.window.in_size_move = false;
+        },
+        // P1-10: Per-Monitor V2 DPI change: update all 3 renderers' DPI scale,
+        // rebuild fonts/metrics/brushes, apply OS suggested rect, and repaint.
+        w.WM_DPICHANGED => {
+            render.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
+            const new_dpi: u32 = @intCast(wparam & 0xFFFF);
+            if (new_dpi > 0) {
+                a.window.dpi = new_dpi;
+                const dpi_f: f32 = @floatFromInt(new_dpi);
+                const new_scale = dpi_f / 96.0;
+                a.renderer.dpi_override = dpi_f;
+                a.palette.renderer.dpi_override = dpi_f;
+                a.notify.renderer.dpi_override = dpi_f;
+                a.renderer.dpi_scale = new_scale;
+                a.palette.renderer.dpi_scale = new_scale;
+                a.notify.renderer.dpi_scale = new_scale;
+                viewport.freeWrapTables(a);
+                theme_manager.rebuildRendererResources(a);
+                platform.applyDpiSuggestedRect(hwnd, lparam);
+                viewport.clampScroll(a);
+                if (a.window.ime_composing) {
+                    paint.syncImeFont(a);
+                    _ = paint.syncImePos(a, true);
+                }
+                a.painter.need_full = true;
+                a.painter.scroll_frame_clean = false;
+                a.painter.invalidated = true;
+                a.window.redraw_requested = true;
+                platform.invalidate(winOf(hwnd));
+            }
+            return 0;
         },
         // ---- input messages (P2b-2) ----
         // Every input message becomes an Event in the frame table; the effects
@@ -417,9 +485,22 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         w.WM_PAINT => {
+            if (a.window.in_main_pump and !a.window.in_size_move) {
+                const was_invalidated = a.painter.invalidated;
+                const session = platform.paintBegin(winOf(hwnd));
+                platform.paintEnd(session);
+                if (!was_invalidated) {
+                    a.painter.scroll_frame_clean = false;
+                    a.painter.need_full = true;
+                }
+                a.painter.invalidated = true;
+                a.window.redraw_requested = true;
+                return 0;
+            }
             const session = platform.paintBegin(winOf(hwnd));
             defer platform.paintEnd(session);
             paint.paint(a, session.ps.hdc);
+            frame_paint_seq +%= 1;
             return 0;
         },
         else => {},
@@ -449,6 +530,10 @@ pub fn drainInputFrame(a: *App) void {
     // advances THIS frame, and a dialog answer written during dispatch is
     // consumed by its parked action the same frame.
     @import("deferred.zig").execute(a);
+    if (a.viewport.sb_drag_dirty) {
+        a.viewport.sb_drag_dirty = false;
+        a.window.redraw_requested = true;
+    }
 }
 
 // ---- file ops ----
@@ -597,10 +682,19 @@ pub fn main() !void {
     a.renderer.cache_alloc = allocator;
     a.palette.renderer.cache_alloc = allocator;
     a.notify.renderer.cache_alloc = allocator;
+    // Load the persistent project registry before session restore/config load.
+    projects.loadRegistry(a);
     // focus-config: user keymap + settings (project config overrides the
     // exe-dir global), loaded before any window exists so the first frame
     // already honors it.
     config.loadConfig(a);
+    // Ensure global/config/deferred allocations are always released even on
+    // early exits (--bench or startup errors before WM_DESTROY; P2-3, P3-6).
+    defer {
+        config.freeLspCfg(a);
+        a.deferred.deinit(allocator);
+        editor_manager.cleanupGlobals(a);
+    }
 
     attachParentConsole();
 
@@ -632,6 +726,7 @@ pub fn main() !void {
             }
         }
     }
+    a.window.launched_with_file_arg = (file_arg != null);
 
     for (argv) |arg| {
         if (std.mem.eql(u8, arg, "--bench")) {
@@ -701,16 +796,12 @@ pub fn main() !void {
         }
         a.workspace.slots.deinit(allocator);
         a.layout.panes.deinit(allocator);
-        for (a.search.file_list) |f| allocator.free(f);
-        if (a.search.file_list.len > 0) allocator.free(a.search.file_list);
-        if (a.search.file_list_root.len > 0) allocator.free(a.search.file_list_root);
+        search.cleanupFileIndex(a);
         // Long-lived caches the old exit path missed (re-review §6):
         for (a.themes.list) |t| allocator.free(t);
         if (a.themes.list.len > 0) allocator.free(a.themes.list);
-        for (a.search.cache) |f| allocator.free(f.content);
-        if (a.search.cache.len > 0) allocator.free(a.search.cache);
         editor_manager.freeClosedPaths(a);
-        if (a.layout.wrap_first_row.len > 0) std.heap.page_allocator.free(a.layout.wrap_first_row);
+        viewport.freeWrapTables(a);
         a.palette.renderer.shutdown();
         a.notify.renderer.shutdown();
     }
@@ -776,6 +867,14 @@ pub fn main() !void {
         .pos = saved_pos,
     });
     a.window.hwnd = win.handle;
+    a.window.dpi = platform.windowDpi(win.handle);
+    const win_dpi_f: f32 = @floatFromInt(a.window.dpi);
+    a.renderer.dpi_override = win_dpi_f;
+    a.palette.renderer.dpi_override = win_dpi_f;
+    a.notify.renderer.dpi_override = win_dpi_f;
+    if (@abs(a.renderer.dpi_scale - win_dpi_f / 96.0) > 0.001) {
+        try a.renderer.makeResources(@ptrCast(&font_name), a.theme);
+    }
     // focus platform_set_border_color: recolor the native caption to the theme
     // background (moved out of createWindow when the platform layer took over
     // window creation — behaviour must stay byte-identical, A6 pins it).
@@ -799,6 +898,7 @@ pub fn main() !void {
     a.palette.on_search_pick = onSearchPickHost;
     a.palette.on_close = freeSearchCacheHost;
     a.palette.on_project = onProjectPickHost;
+    a.palette.on_project_delete = onProjectDeleteHost;
     try a.palette.create(a, allocator, a.theme, win.handle);
     try a.notify.create(a.theme, win.handle);
     // Long-lived measure context on the stable window DC (CS_OWNDC).
@@ -823,10 +923,8 @@ pub fn main() !void {
             allocator.free(s.paths);
         }
         // The session restored a project root (its "project:" line):
-        // the early loadConfig ran with an empty root and skipped the
-        // project's focus-config — reload now so the project's keymap,
-        // settings and build commands shape this launch too (and the
-        // first restored paint, not just manual project switches).
+        // reconcile it with the registry and reload config before files open.
+        projects.syncStartupProject(a);
         config.loadConfig(a);
         for (s.paths) |sp| {
             editor_manager.openFile(a, sp) catch |err| {
@@ -854,25 +952,73 @@ pub fn main() !void {
     platform.showWindow(win, saved_max);
     platform.setTimer(win, .disk_poll, 1000); // disk-modification poll
     editor_manager.updateTitle(a, win.handle);
+    if (a.layout.project_root != null) {
+        search.startRefreshFileListAsync(a, true);
+    }
 
-    // Message loop (P2b-2): one iteration == one input frame.
-    //   beginFrame -> pump (wndProc collects into the frame table) -> dispatch
-    // beginFrame MUST come first: it clears the previous frame's derived state
-    // and this frame's events are pushed AFTER it (plan 4.2). Painting, timers
-    // and the other non-input messages keep running synchronously in the pump.
+    // Demand-driven VSync frame loop (focus main.jai): block in waitMessage()
+    // when idle, drain messages non-blocking, advance the frame clock, dispatch
+    // input, step active animations/hold-scroll, paint if dirty (unless
+    // minimized), and pace fallback/occluded paths via dwmFlush().
+    a.window.redraw_requested = true;
     while (true) {
+        if ((!a.window.redraw_requested and !a.painter.invalidated and !viewport.isAnimating(a)) or
+            (!platform.testInputEnabled() and platform.isMinimized(.{ .handle = a.window.hwnd })))
+        {
+            platform.waitMessage();
+        }
         a.input.beginFrame();
-        if (!platform.pumpMessage()) break;
+        const paint_seq_before = frame_paint_seq;
+        a.window.in_main_pump = true;
+        const pump_ok = platform.pumpMessagesNonBlocking();
+        a.window.in_main_pump = false;
+        if (!pump_ok) break;
+        viewport.advanceFrameClock(a);
         drainInputFrame(a);
+        const step_paint = widgets.stepFrame(a);
         a.input.endFrame();
+
+        const needs_paint = a.painter.invalidated or a.window.redraw_requested or step_paint;
+        a.window.redraw_requested = false;
+        if (needs_paint and !platform.isMinimized(.{ .handle = a.window.hwnd })) {
+            if (!a.painter.invalidated) {
+                a.painter.invalidated = true;
+                if (a.painter.scroll_frame_clean and a.overlay.kind == .none) {
+                    a.painter.inc_pending = .scroll;
+                } else {
+                    a.painter.need_full = true;
+                }
+            }
+            platform.invalidate(winOf(a.window.hwnd));
+            platform.updateWindow(.{ .handle = a.window.hwnd });
+        } else if (viewport.isAnimating(a)) {
+            a.window.redraw_requested = true;
+        }
+
+        const painted_this_frame = frame_paint_seq != paint_seq_before;
+        if (painted_this_frame and
+            (a.renderer.backend != .d2d or a.renderer.swapchain == null or a.renderer.last_present_occluded))
+        {
+            platform.dwmFlush();
+        }
+
         // Anything that moved the caret this frame (typing, backspace, arrows,
         // Home/End, PgUp/PgDn, Ctrl+G, a click, the wheel, a pane switch, the
         // wrap toggle) re-anchors a running IME composition here - one call per
-        // input frame, and paint.syncImePos only touches IMM when the caret moved.
+        // frame, and paint.syncImePos only touches IMM when the caret moved.
         _ = paint.syncImePos(a, false);
         // Navigation-history thresholding (report step #5, focus
         // history_update): decides per frame whether the caret's new
         // position earned a history entry (idle >= 1s or a >= 10-line move).
         @import("history.zig").update(a);
+
+        const frame_elapsed_sec: f64 = blk: {
+            const freq = viewport.qpcFreqCached(a);
+            if (freq == 0) break :blk 0.0;
+            break :blk @as(f64, @floatFromInt(viewport.qpcNow() -| a.window.frame_time_qpc)) / @as(f64, @floatFromInt(freq));
+        };
+        if (!platform.testInputEnabled() and a.window.redraw_requested and frame_elapsed_sec <= viewport.quick_frame_dt_sec) {
+            platform.sleepMs(2);
+        }
     }
 }

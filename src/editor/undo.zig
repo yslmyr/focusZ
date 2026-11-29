@@ -203,7 +203,7 @@ pub fn pushUndo(self: *Editor, edit_in: Edit) !void {
     self.last_seen_serial = self.buffer.edit_serial;
 }
 
-fn clearLedgersOnly(self: *Editor) void {
+pub fn clearLedgersOnly(self: *Editor) void {
     for (self.undo_stack.items) |*edit| edit.deinit(self.allocator);
     self.undo_stack.clearRetainingCapacity();
     self.clearRedo();
@@ -272,11 +272,12 @@ pub fn undo(self: *Editor) !void {
     }
 
     // Reserve capacity before popping/mutating so post-pop cursor restoration,
-    // buffer gap growth, and redo transfers cannot OOM mid-group.
+    // buffer gap growth, notifications, and redo transfers cannot OOM mid-group.
     if (need_cursors > 1) {
         try self.cursors_buf.ensureTotalCapacity(self.allocator, need_cursors);
     }
     try self.redo_stack.ensureTotalCapacity(self.allocator, self.redo_stack.items.len + group_len);
+    try self.buffer.notifications.ensureUnusedCapacity(self.buffer.allocator, group_len);
     if (max_need_gap > 0) try self.buffer.ensureGap(max_need_gap);
 
     const first = self.undo_stack.pop().?;
@@ -353,6 +354,7 @@ pub fn redo(self: *Editor) !void {
         try self.cursors_buf.ensureTotalCapacity(self.allocator, need_cursors);
     }
     try self.undo_stack.ensureTotalCapacity(self.allocator, self.undo_stack.items.len + rgroup_len);
+    try self.buffer.notifications.ensureUnusedCapacity(self.buffer.allocator, rgroup_len);
     if (max_need_gap > 0) try self.buffer.ensureGap(max_need_gap);
 
     const first = self.redo_stack.pop().?;
@@ -751,8 +753,9 @@ test "undo and redo transfer edit.text ownership without extra allocation and st
         var e = Editor.init(fa, &buf);
         defer e.deinit();
 
-        // Pre-size redo_stack so undo requires zero allocations.
+        // Pre-size redo_stack and notifications so undo/redo require zero allocations.
         try e.redo_stack.ensureTotalCapacity(fa, 4);
+        try buf.notifications.ensureTotalCapacity(fa, 8);
         e.beginUndoGroup();
         try e.insertAt(0, ">>> ");
         try e.deleteRangeRecorded(4, 9); // removes "hello"
@@ -814,4 +817,55 @@ test "undo and redo transfer edit.text ownership without extra allocation and st
         try std.testing.expectEqual(@as(usize, 1), e.redo_stack.items.len);
         try expectText("abcd", &buf);
     }
+}
+
+test "undo and redo pre-reserve buffer notifications so OOM keeps group atomic" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+    const fa = failing.allocator();
+    var buf = try Buffer.init(fa, "abcdef");
+    defer buf.deinit();
+    var e = Editor.init(fa, &buf);
+    defer e.deinit();
+
+    // Pre-reserve redo_stack and gap so ONLY buffer.notifications needs to allocate.
+    try e.redo_stack.ensureTotalCapacity(fa, 4);
+    e.beginUndoGroup();
+    try e.deleteRangeRecorded(0, 2); // removes "ab"
+    try e.insertAt(0, "XY"); // "XYcdef"
+    e.endUndoGroup();
+    try expectText("XYcdef", &buf);
+    try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+
+    // Force notifications to have zero capacity so undo must grow it before popping.
+    buf.notifications.deinit(fa);
+    buf.notifications = .empty;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, e.undo());
+    try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
+    try expectText("XYcdef", &buf);
+
+    // Recover allocator: full group undoes cleanly.
+    failing.fail_index = 10_000;
+    try e.undo();
+    try expectText("abcdef", &buf);
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 2), e.redo_stack.items.len);
+
+    // Force notifications to have zero capacity again so redo must grow it before popping.
+    buf.notifications.deinit(fa);
+    buf.notifications = .empty;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, e.redo());
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 2), e.redo_stack.items.len);
+    try expectText("abcdef", &buf);
+
+    // Recover allocator: full group redoes cleanly.
+    failing.fail_index = 10_000;
+    try e.redo();
+    try expectText("XYcdef", &buf);
+    try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
 }

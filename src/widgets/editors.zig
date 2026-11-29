@@ -99,7 +99,8 @@ pub fn handleText(a: *App, cp: u16) bool {
                 return true;
             }
             a.workspace.editor.insertText(s) catch |e| {
-                std.debug.print("insertText failed: {}\n", .{e});
+                platform.trace("editors handleText insertText failed: {}", .{e});
+                a.notify.push(i18n.t(.n_op_failed));
             };
             editor_manager.afterEdit(a, hwnd);
             // Auto-complete trigger (report: auto-complete): after a
@@ -158,11 +159,12 @@ pub fn hitTest(a: *App, x: i32, y: i32) struct { line: usize, col: usize } {
         const abs_row = a.workspace.editor.viewport.scroll_line + row_i;
         const hit = viewport.rowToLineSeg(a, abs_row);
         line = hit.line;
-        var seg_starts0: [256]usize = undefined;
+        var seg_sb: SmallBuf(usize, 256) = .{};
+        defer seg_sb.deinit();
         const content0 = a.workspace.buffer.lineContentInto(line, &line_sb);
-        const nsegs = viewport.wrapSegments(a, content0, viewport.wrapTextWidth(a), &seg_starts0);
-        const seg_idx = if (nsegs > 0) @min(hit.seg, nsegs - 1) else 0;
-        seg_base = seg_starts0[seg_idx];
+        const seg_starts = viewport.wrapSegmentsInto(a, content0, viewport.wrapTextWidth(a), &seg_sb);
+        const seg_idx = if (seg_starts.len > 0) @min(hit.seg, seg_starts.len - 1) else 0;
+        seg_base = if (seg_starts.len > 0) seg_starts[seg_idx] else 0;
     } else {
         line = @min(a.workspace.editor.viewport.scroll_line + row_i, a.workspace.buffer.lineCount() -| 1);
         seg_base = 0;
@@ -314,29 +316,35 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
     }
     if (ev.button == .mouse_left and inScrollbar(a, x, y)) {
         a.viewport.sb_dragging = true;
+        a.viewport.sb_down_y = y;
         _ = platform.setCapture(hwnd);
         // focus: grab the thumb where it was clicked; clicking the
-        // track outside the thumb jumps (thumb centered at cursor).
+        // track outside the thumb jumps smoothly (thumb centered at cursor).
         // Both fy2 and sc2.ty are ABSOLUTE client-space y.
         const fr = paneRect(a, a.layout.active_pane);
         const fy2 = @as(f32, @floatFromInt(y));
-        // VISUAL rows (fixes-recheck P3: third scrollbar site still on the
-        // logical-line count)
         const content_h2 = @as(f32, @floatFromInt(viewport.totalVisualRows(a))) * lineHeight(
             a,
         );
+        var thumb_hit = false;
         if (content_h2 > fr.h and fr.h > 0) {
             const sc2 = sbThumbGeom(a, fr.y, fr.h, a.workspace.editor.viewport.scroll_px);
-            if (fy2 >= sc2.ty and fy2 <= sc2.ty + sc2.th) {
+            if (fy2 >= sc2.ty and fy2 <= sc2.ty + sc2.h0) {
                 a.viewport.sb_grab_off = fy2 - sc2.ty;
-            } else {
-                a.viewport.sb_grab_off = 0;
+                thumb_hit = true;
             }
-        } else {
-            a.viewport.sb_grab_off = 0;
         }
-        scrollFromTrackY(a, y);
-        paint.invalidate(a, hwnd);
+        if (thumb_hit) {
+            a.workspace.editor.viewport.scroll_anim_active = false;
+            a.workspace.editor.viewport.scroll_px_target = a.workspace.editor.viewport.scroll_px;
+            noteScrollActivity(a);
+            paint.invalidateScrollbar(a, hwnd);
+        } else {
+            a.viewport.sb_grab_off = null;
+            viewport.scrollTrackClick(a, y);
+            paint.invalidateScroll(a, hwnd);
+            a.viewport.sb_drag_dirty = true;
+        }
         return true;
     }
 
@@ -429,14 +437,25 @@ pub fn mouseDown(a: *App, ev: input_mod.Event) bool {
 pub fn mouseUp(a: *App, _: input_mod.Event) bool {
     const hwnd = a.window.hwnd;
     const was_splitter = a.viewport.splitter_dragging;
+    const was_sb = a.viewport.sb_dragging;
     a.window.mouse_dragging = false;
     a.window.drag_mode = .none;
     a.viewport.sb_dragging = false;
+    a.viewport.sb_grab_off = null;
+    a.viewport.sb_drag_dirty = false;
     a.viewport.splitter_dragging = false;
     _ = platform.releaseCapture();
     if (was_splitter) {
         a.viewport.splitter_hot = false;
         paint.invalidate(a, hwnd);
+        return true;
+    }
+    if (was_sb) {
+        if (a.workspace.editor.viewport.scroll_anim_active) {
+            paint.invalidateScroll(a, hwnd);
+        } else {
+            paint.invalidateScrollbar(a, hwnd);
+        }
         return true;
     }
     paint.invalidate(a, hwnd);
@@ -463,9 +482,13 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
         return true;
     }
     if (a.viewport.sb_dragging) {
-        const sy = ev.y;
-        scrollFromTrackY(a, sy);
-        paint.invalidateScroll(a, hwnd);
+        if (a.viewport.sb_grab_off == null and a.workspace.editor.viewport.scroll_anim_active and @abs(ev.y - a.viewport.sb_down_y) < 2) {
+            return true;
+        }
+        if (scrollFromTrackY(a, ev.y)) {
+            paint.invalidateScroll(a, hwnd);
+            a.viewport.sb_drag_dirty = true;
+        }
         return true;
     }
     {
@@ -525,14 +548,43 @@ pub fn mouseMove(a: *App, ev: input_mod.Event) bool {
             },
             .none => {},
         }
+        viewport.clampScrollPx(a);
         ensureCursorVisible(
-            a,
-        );
-        clampScroll(
             a,
         );
         paint.invalidate(a, hwnd);
     }
+    return true;
+}
+
+/// Activate the pane under the wheel cursor when coordinates are available.
+fn activateHoveredPane(a: *App, ev: input_mod.Event) void {
+    const hwnd = a.window.hwnd;
+    if (hwnd == null and ev.screen_x == 0 and ev.screen_y == 0) return;
+    var pt = w.POINT{ .x = ev.screen_x, .y = ev.screen_y };
+    if (hwnd != null) _ = platform.screenToClient(hwnd, &pt);
+    const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
+    if (hovered != a.layout.active_pane) {
+        editor_manager.activatePane(a, hovered);
+        paint.invalidate(a, hwnd); // full repaint: both panes' slots changed
+    }
+}
+
+/// Shared horizontal wheel handler for Shift+wheel and WM_MOUSEHWHEEL (P2-23):
+/// activates the hovered pane, ignores horizontal scroll in line-wrap mode, and
+/// cancels any running horizontal tween so the next frame never snaps back.
+fn scrollHorizontalWheel(a: *App, ev: input_mod.Event, delta_px: f32) bool {
+    const hwnd = a.window.hwnd;
+    activateHoveredPane(a, ev);
+    if (a.layout.line_wrap) return true;
+    const vp = &a.workspace.editor.viewport;
+    vp.scroll_x += delta_px;
+    if (vp.scroll_x < 0.0) vp.scroll_x = 0.0;
+    vp.scroll_x_anim_active = false;
+    vp.scroll_x_target = vp.scroll_x;
+    vp.scroll_x_anim_start = vp.scroll_x;
+    vp.scroll_x_frame_qpc = 0;
+    paint.invalidate(a, hwnd);
     return true;
 }
 
@@ -545,10 +597,7 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
     const delta = ev.wheel_delta;
     if (ev.mods.shift) {
         // Shift+wheel = horizontal scroll
-        a.workspace.editor.viewport.scroll_x -= @as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale;
-        if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-        paint.invalidate(a, hwnd);
-        return true;
+        return scrollHorizontalWheel(a, ev, -@as(f32, @floatFromInt(delta)) * 0.5 * a.renderer.dpi_scale);
     }
     // focus: scroll_y.target -= wheel delta, 1:1 wheel units to px
     // (WHEEL_SENSITIVITY = 1.0, not DPI-scaled). A plain notch is a
@@ -561,15 +610,7 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
     // pane by activating it — without this, wheeling a newly split
     // pane silently scrolls the active one and the hovered pane
     // looks frozen until the next click.
-    {
-        var pt = w.POINT{ .x = ev.screen_x, .y = ev.screen_y };
-        _ = platform.screenToClient(hwnd, &pt);
-        const hovered = paneAt(a, @floatFromInt(pt.x), @floatFromInt(pt.y));
-        if (hovered != a.layout.active_pane) {
-            editor_manager.activatePane(a, hovered);
-            paint.invalidate(a, hwnd); // full repaint: both panes' slots changed
-        }
-    }
+    activateHoveredPane(a, ev);
     if (@mod(delta, 120) == 0) {
         startScrollTween(a, a.workspace.editor.viewport.scroll_px_target - delta_px);
     } else {
@@ -578,6 +619,7 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
         ));
         a.workspace.editor.viewport.scroll_px = a.workspace.editor.viewport.scroll_px_target;
         a.workspace.editor.viewport.scroll_anim_active = false;
+        a.workspace.editor.viewport.scroll_frame_qpc = 0;
         a.workspace.editor.viewport.scroll_line = viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px);
         noteScrollActivity(
             a,
@@ -589,12 +631,8 @@ pub fn wheelVertical(a: *App, ev: input_mod.Event) bool {
 
 /// WM_MOUSEHWHEEL (tilt wheel): horizontal scroll.
 pub fn wheelHorizontal(a: *App, ev: input_mod.Event) bool {
-    const hwnd = a.window.hwnd;
     const delta_h = ev.wheel_delta;
-    a.workspace.editor.viewport.scroll_x += @as(f32, @floatFromInt(delta_h)) * 1.5 * a.renderer.dpi_scale;
-    if (a.workspace.editor.viewport.scroll_x < 0) a.workspace.editor.viewport.scroll_x = 0;
-    paint.invalidate(a, hwnd);
-    return true;
+    return scrollHorizontalWheel(a, ev, @as(f32, @floatFromInt(delta_h)) * 1.5 * a.renderer.dpi_scale);
 }
 
 /// WM_MOUSELEAVE: clear the scrollbar hover state.

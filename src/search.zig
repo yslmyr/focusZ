@@ -38,10 +38,28 @@ pub fn looksBinary(content: []const u8) bool {
     return false;
 }
 
+const cache_max_bytes: usize = 64 * 1024 * 1024;
+const cache_max_files: usize = 4096;
+const cache_budget_ms: u64 = 120;
+
+fn searchPathsEqual(a_path: []const u8, b_path: []const u8) bool {
+    var sa = a_path;
+    var sb = b_path;
+    if (!std.mem.startsWith(u8, sa, "\\\\?\\UNC\\") and std.mem.startsWith(u8, sa, "\\\\?\\")) sa = sa[4..];
+    if (!std.mem.startsWith(u8, sb, "\\\\?\\UNC\\") and std.mem.startsWith(u8, sb, "\\\\?\\")) sb = sb[4..];
+    if (sa.len != sb.len) return false;
+    for (sa, sb) |ca, cb| {
+        const na = if (ca == '/') '\\' else std.ascii.toLower(ca);
+        const nb = if (cb == '/') '\\' else std.ascii.toLower(cb);
+        if (na != nb) return false;
+    }
+    return true;
+}
+
 /// Load the search snapshot once per session. OPEN BUFFERS contribute their
 /// IN-MEMORY content (focus's model: search runs over open buffers, so
 /// unsaved edits are visible and line numbers match what you see); files
-/// not open are read from disk.
+/// not open are read from disk under a wall-clock and count budget (P1-7).
 pub fn buildSearchCache(a: *App) void {
     freeSearchCache(a);
     const alloc = a.allocator;
@@ -49,9 +67,19 @@ pub fn buildSearchCache(a: *App) void {
     var wbuf: [1024:0]u16 = @splat(0);
     var total: usize = 0;
 
-    // 1) open buffers: live in-memory content wins
-    for (a.workspace.slots.items) |slot| {
+    // 1) open buffers: live in-memory content wins (P3-14: deduplicate by
+    // *Buffer pointer and case-insensitive path so split panes appear once).
+    for (a.workspace.slots.items, 0..) |slot, si| {
         const path = slot.path orelse continue; // untitled has no jump target
+        var dup = false;
+        for (a.workspace.slots.items[0..si]) |prev| {
+            const pp = prev.path orelse continue;
+            if (prev.buffer == slot.buffer or searchPathsEqual(pp, path)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
         if (isBinaryExt(path)) continue;
         const buf = slot.buffer;
         if (buf.len == 0) continue;
@@ -86,13 +114,25 @@ pub fn buildSearchCache(a: *App) void {
         }
     }
 
-    // 2) remaining workspace files from disk
+    // 2) remaining workspace files from disk, bounded by wall-clock budget,
+    // file count, and byte cap so Ctrl+Shift+F never freezes the UI thread (P1-7).
+    const freq = viewport.qpcFreqCached(a);
+    const start_qpc = viewport.qpcNow();
+    const budget_ticks: u64 = if (freq > 0) (freq * cache_budget_ms) / 1000 else 0;
+    var disk_checked: usize = 0;
+    var disk_loaded: usize = 0;
+
     outer: for (a.search.file_list) |path| {
-        // skip files already covered by an open buffer above
+        if (disk_loaded >= cache_max_files) break :outer;
+        disk_checked += 1;
+        if (budget_ticks > 0 and (disk_checked & 31) == 0) {
+            if (viewport.qpcNow() -| start_qpc >= budget_ticks) break :outer;
+        }
+        // skip files already covered by an open buffer above (P2-10: case-insensitive)
         var already = false;
         for (a.workspace.slots.items) |slot| {
             if (slot.path) |op| {
-                if (std.mem.eql(u8, op, path)) {
+                if (searchPathsEqual(op, path)) {
                     already = true;
                     break;
                 }
@@ -112,9 +152,17 @@ pub fn buildSearchCache(a: *App) void {
             alloc.free(content);
             break :outer;
         };
-        if (total > 64 * 1024 * 1024) break :outer; // 64MB safety cap
+        disk_loaded += 1;
+        if (total > cache_max_bytes) break :outer; // 64MB safety cap
     }
-    a.search.cache = list.toOwnedSlice(alloc) catch &.{};
+    a.search.cache = list.toOwnedSlice(alloc) catch blk: {
+        for (list.items) |sf| {
+            if (sf.kind == .build) alloc.free(sf.path);
+            alloc.free(sf.content);
+        }
+        list.deinit(alloc);
+        break :blk &.{};
+    };
 }
 
 pub fn freeSearchCache(a: *App) void {
@@ -159,6 +207,33 @@ pub fn isWholeWord(line: []const u8, pos: usize, needle_len: usize) bool {
     return true;
 }
 
+/// Zero-allocation ASCII case-insensitive substring search. `needle_lower`
+/// must already have all ASCII letters lowercased.
+pub fn indexOfAsciiIgnoreCase(haystack: []const u8, needle_lower: []const u8) ?usize {
+    if (needle_lower.len == 0) return 0;
+    if (needle_lower.len > haystack.len) return null;
+    const limit = haystack.len - needle_lower.len;
+    const first_lo = needle_lower[0];
+    const first_is_alpha = first_lo >= 'a' and first_lo <= 'z';
+
+    var i: usize = 0;
+    while (i <= limit) {
+        if (!first_is_alpha) {
+            i = std.mem.findScalarPos(u8, haystack[0 .. limit + 1], i, first_lo) orelse return null;
+        } else {
+            while (i <= limit and (haystack[i] | 0x20) != first_lo) : (i += 1) {}
+            if (i > limit) return null;
+        }
+        var j: usize = 1;
+        while (j < needle_lower.len) : (j += 1) {
+            if (std.ascii.toLower(haystack[i + j]) != needle_lower[j]) break;
+        }
+        if (j == needle_lower.len) return i;
+        i += 1;
+    }
+    return null;
+}
+
 /// Live workspace search over the in-memory cache. Fills up to
 /// out.len result rows (one per matching line); total_matches counts
 /// every occurrence (focus lists lines, counts hits).
@@ -198,7 +273,6 @@ pub fn runSearch(
     if (needle_l.len == 0) return 0;
 
     var count: usize = 0;
-    var low_buf: [8192]u8 = undefined;
 
     // regex mode: compile once (smart-case fold), scan with the engine
     if (use_regex) {
@@ -213,7 +287,15 @@ pub fn runSearch(
                 var line_matched = false;
                 while (from <= line.len) {
                     const m = re.find(line, from) orelse break;
-                    if (m.end == m.start) break; // empty match guard
+                    if (m.end == m.start) {
+                        // P3-2: advance past 1 UTF-8 codepoint on empty matches
+                        // instead of abandoning the rest of the line.
+                        const pos = @max(from, m.start);
+                        if (pos >= line.len) break;
+                        const step = std.unicode.utf8ByteSequenceLength(line[pos]) catch 1;
+                        from = @min(line.len, pos + step);
+                        continue;
+                    }
                     if (!whole_word or isWholeWord(line, m.start, m.end - m.start)) {
                         total_matches.* += 1;
                         if (!line_matched) {
@@ -240,29 +322,16 @@ pub fn runSearch(
         var line_no: usize = 0;
         while (it.next()) |line| {
             line_no += 1;
-            // Lower the whole line once (the old [8192] suffix buffer
-            // missed matches past 8KB on long lines).
-            var low_heap: ?[]u8 = null;
-            defer if (low_heap) |h| a.allocator.free(h);
-            var low: []const u8 = line; // case-sensitive reads the raw line
-            if (!case_sensitive) {
-                if (line.len <= low_buf.len) {
-                    low = low_buf[0..lowerAscii(&low_buf, line)];
-                } else if (a.allocator.alloc(u8, line.len)) |h| {
-                    low_heap = h;
-                    low = h[0..lowerAscii(h, line)];
-                } else |_| {
-                    a.search.truncated = true; // OOM: report rather than miss silently
-                    continue;
-                }
-            }
-            // find every occurrence in this line (count all, list once)
+            // find every occurrence in this line without copying or heap-allocating (P1-7)
             var pos: usize = 0;
             var line_matched = false;
             while (pos <= line.len) {
-                const hay = low[pos..];
-                const idx = std.mem.indexOf(u8, hay, needle_l) orelse break;
-                const at = pos + idx;
+                const hay = line[pos..];
+                const rel = (if (case_sensitive)
+                    std.mem.indexOf(u8, hay, needle_l)
+                else
+                    indexOfAsciiIgnoreCase(hay, needle_l)) orelse break;
+                const at = pos + rel;
                 if (!whole_word or isWholeWord(line, at, needle_l.len)) {
                     total_matches.* += 1;
                     if (!line_matched) {
@@ -286,12 +355,14 @@ pub fn runSearch(
 
 /// focus-style: snapshot the workspace into memory, then open the live search.
 pub fn openSearchPalette(a: *App) void {
-    refreshFileList(
-        a,
-    ) catch |err| {
-        platform.trace("openSearchPalette refreshFileList failed: {}", .{err});
-        a.notify.push(i18n.t(.n_refresh_failed));
-    };
+    if (!fileListMatchesCurrentRoot(a) or a.search.file_list_stale) {
+        refreshFileList(
+            a,
+        ) catch |err| {
+            platform.trace("openSearchPalette refreshFileList failed: {}", .{err});
+            a.notify.push(i18n.t(.n_refresh_failed));
+        };
+    }
     buildSearchCache(
         a,
     );
@@ -342,24 +413,75 @@ pub fn onSearchPick(a: *App, res: palette.SearchResult) void {
 /// Moved to app.zig beside the Search state it reads (A5); re-exported.
 pub const displayPath = app_mod.displayPath;
 
-/// Enumerate workspace files for the finder/search. Root selection:
-/// 1. directory of the current buffer's file (project-local, focus-style)
-/// 2. otherwise the cwd
-/// 3. if the root yields (almost) no text files — e.g. the exe was run
-/// directly from zig-out\bin — walk up parent directories to find
-/// the actual project root.
-pub fn refreshFileList(a: *App) !void {
-    const alloc = a.allocator;
-    for (a.search.file_list) |f| alloc.free(f);
-    if (a.search.file_list.len > 0) alloc.free(a.search.file_list);
-    if (a.search.file_list_root.len > 0) alloc.free(a.search.file_list_root);
+const finder_max_depth: u32 = 8;
+
+/// Release the cached file list and clear any borrowed search-cache / palette slices.
+pub fn freeFileList(a: *App) void {
+    if (a.palette.file_list.ptr == a.search.file_list.ptr) {
+        a.palette.file_list = &.{};
+    }
+    if (a.palette.file_list_root.ptr == a.search.file_list_root.ptr) {
+        a.palette.file_list_root = &.{};
+    }
+    // SearchFile (.kind == .file) borrows path slices from a.search.file_list.
+    freeSearchCache(a);
+    if (a.search.file_list_arena) |*arena| {
+        arena.deinit();
+        a.search.file_list_arena = null;
+    }
     a.search.file_list = &.{};
     a.search.file_list_root = &.{};
+    a.search.file_list_valid = false;
+    a.search.file_list_truncated = false;
+}
 
-    var root_w: [1024]u16 = @splat(0);
+/// Cancel and join any in-flight background file index worker, dropping unconsumed output.
+pub fn joinFileIndexWorker(a: *App) void {
+    a.search.indexer.cancel.store(true, .release);
+    if (a.search.indexer.thread) |t| {
+        t.join();
+        a.search.indexer.thread = null;
+    }
+    if (a.search.indexer.result_arena) |*arena| {
+        arena.deinit();
+        a.search.indexer.result_arena = null;
+    }
+    a.search.indexer.result_files = &.{};
+    a.search.indexer.result_root = &.{};
+    a.search.indexer.result_truncated = false;
+    a.search.indexer.done.store(false, .release);
+    a.search.indexing = false;
+    a.palette.files_loading = false;
+}
+
+/// Stop background indexing and free all indexed file-list / search-cache allocations.
+pub fn cleanupFileIndex(a: *App) void {
+    joinFileIndexWorker(a);
+    freeFileList(a);
+}
+
+fn formatRootUtf8(alloc: std.mem.Allocator, root_w: []const u16) ![]u8 {
+    const tmp = try alloc.alloc(u8, root_w.len * 3 + 2);
+    errdefer alloc.free(tmp);
+    var m: usize = 0;
+    for (root_w) |cp| {
+        m += wchar.encodeOrFffd(cp, tmp[m..]);
+    }
+    if (m == 0 or (tmp[m - 1] != '\\' and tmp[m - 1] != '/')) {
+        tmp[m] = '\\';
+        m += 1;
+    }
+    const exact = try alloc.dupe(u8, tmp[0..m]);
+    alloc.free(tmp);
+    return exact;
+}
+
+/// Resolve the project/workspace root into `root_w` using focus-style precedence:
+/// explicit `project_root` > active file's dir > cwd, then walk up to marker.
+pub fn resolveFileListRoot(a: *App, root_w: *[1024]u16) !usize {
     var root_len: usize = 0;
 
-    // 0) explicit project root (switch_to_project) wins outright
+    // 0) explicit project root (switch_to_project / add_project) wins outright
     if (a.layout.project_root) |pr| {
         root_len = wchar.toUtf16Z(root_w[0..], pr) catch return error.BadProjectRoot;
     }
@@ -367,12 +489,12 @@ pub fn refreshFileList(a: *App) !void {
         // 1) current file's directory when available
         if (a.workspace.slots.items.len > 0) {
             if (a.workspace.slots.items[a.workspace.active].path) |fp| {
-                root_len = dirOfPath(fp, &root_w);
+                root_len = dirOfPath(fp, root_w);
             }
         }
         // 2) cwd fallback
         if (root_len == 0) {
-            const n = platform.getCurrentDirectory(root_w.len, @ptrCast(&root_w));
+            const n = platform.getCurrentDirectory(root_w.len, @ptrCast(root_w));
             if (n == 0 or n >= root_w.len) return error.GetCwdFailed;
             root_len = n;
         }
@@ -380,43 +502,226 @@ pub fn refreshFileList(a: *App) !void {
     root_w[root_len] = 0;
 
     // 3) walk up to the nearest PROJECT ROOT (a directory with a marker
-    // like .git / build.zig / focus-config); fall back to the original
+    // like .git / build_system.zig / focus-config); fall back to the original
     // root when no marker exists up to the drive root.
     const orig_len = root_len;
-    if (a.layout.project_root == null and !hasProjectMarker(&root_w, root_len)) {
-        while (parentDir(&root_w, &root_len)) {
+    if (a.layout.project_root == null and !hasProjectMarker(root_w, root_len)) {
+        while (parentDir(root_w, &root_len)) {
             root_w[root_len] = 0;
-            if (hasProjectMarker(&root_w, root_len)) break;
+            if (hasProjectMarker(root_w, root_len)) break;
         }
         if (root_len <= 2) {
             root_len = orig_len; // no marker anywhere: keep the original root
             root_w[root_len] = 0;
         }
     }
-    // recursive finder depth — 4 skipped common nesting (src/a/b/c/d);
-    // 8 covers realistic repos without walking vendor trees to the bottom.
-    const finder_max_depth = 8;
-    a.search.file_list = file_io.listFilesRecursive(alloc, @ptrCast(&root_w), finder_max_depth) catch {
-        a.search.file_list = &.{};
+    while (root_len > 3 and (root_w[root_len - 1] == '\\' or root_w[root_len - 1] == '/')) {
+        root_len -= 1;
+        root_w[root_len] = 0;
+    }
+    return root_len;
+}
+
+pub fn fileListMatchesCurrentRoot(a: *App) bool {
+    if (!a.search.file_list_valid) return false;
+    var root_w: [1024]u16 = @splat(0);
+    const root_len = resolveFileListRoot(a, &root_w) catch return false;
+    var buf: [4096]u8 = undefined;
+    var m: usize = 0;
+    for (root_w[0..root_len]) |cp| {
+        if (m + 4 >= buf.len) return false;
+        m += wchar.encodeOrFffd(cp, buf[m..]);
+    }
+    if (m == 0 or (buf[m - 1] != '\\' and buf[m - 1] != '/')) {
+        buf[m] = '\\';
+        m += 1;
+    }
+    const expected = buf[0..m];
+    return std.ascii.eqlIgnoreCase(expected, a.search.file_list_root);
+}
+
+pub fn indexerMatchesCurrentRoot(a: *App) bool {
+    if (!a.search.indexing) return false;
+    var root_w: [1024]u16 = @splat(0);
+    const root_len = resolveFileListRoot(a, &root_w) catch return false;
+    const wlen = a.search.indexer.root_w_len;
+    if (root_len != wlen) return false;
+    for (root_w[0..root_len], a.search.indexer.root_w[0..wlen]) |cu, wu| {
+        const cl = if (cu <= 0x7F) std.ascii.toLower(@as(u8, @intCast(cu))) else 0;
+        const wl = if (wu <= 0x7F) std.ascii.toLower(@as(u8, @intCast(wu))) else 0;
+        if (cu <= 0x7F and wu <= 0x7F) {
+            if (cl != wl) return false;
+        } else if (cu != wu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Synchronously enumerate workspace files (respecting `.gitignore`, reparse guards,
+/// and hard file/directory bounds) into `a.search.file_list_arena`.
+pub fn refreshFileList(a: *App) !void {
+    joinFileIndexWorker(a);
+
+    var root_w: [1024]u16 = @splat(0);
+    const root_len = try resolveFileListRoot(a, &root_w);
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const scan = try file_io.listFilesWithOptions(aa, @ptrCast(&root_w), .{
+        .max_depth = finder_max_depth,
+        .max_files = file_io.default_max_files,
+        .max_dirs = file_io.default_max_dirs,
+        .respect_gitignore = true,
+        .strip_ext_prefix = true,
+    });
+    const root_utf8 = try formatRootUtf8(aa, root_w[0..root_len]);
+
+    freeFileList(a);
+    a.search.file_list_arena = arena;
+    a.search.file_list = scan.files;
+    a.search.file_list_root = root_utf8;
+    a.search.file_list_valid = true;
+    a.search.file_list_stale = false;
+    a.search.file_list_truncated = scan.truncated;
+    a.search.indexing = false;
+    a.palette.file_list = a.search.file_list;
+    a.palette.file_list_root = a.search.file_list_root;
+    a.palette.files_loading = false;
+}
+
+fn fileIndexWorkerMain(wkr: *app_mod.FileIndexWorker) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const scan = file_io.listFilesWithOptions(arena.allocator(), @ptrCast(&wkr.root_w), .{
+        .max_depth = finder_max_depth,
+        .max_files = file_io.default_max_files,
+        .max_dirs = file_io.default_max_dirs,
+        .respect_gitignore = true,
+        .strip_ext_prefix = true,
+        .cancel = &wkr.cancel,
+    }) catch {
+        arena.deinit();
+        wkr.done.store(true, .release);
+        if (wkr.hwnd != null) _ = platform.postMessage(wkr.hwnd, app_mod.WM_APP_FILES_DONE, @intCast(wkr.generation), 0);
         return;
     };
 
-    // display root: UTF-8 of the final root with a trailing separator.
-    // MUST be an exact-length allocation: a sub-slice would fail the
-    // DebugAllocator canary on the next refresh's free.
-    const tmp = alloc.alloc(u8, root_len * 3 + 2) catch return;
-    var m: usize = 0;
-    for (root_w[0..root_len]) |cp| {
-        m += wchar.encodeOrFffd(cp, tmp[m..]);
+    if (scan.cancelled or wkr.cancel.load(.acquire)) {
+        arena.deinit();
+        wkr.done.store(true, .release);
+        return;
     }
-    tmp[m] = '\\';
-    m += 1;
-    const exact = alloc.dupe(u8, tmp[0..m]) catch {
-        alloc.free(tmp);
+
+    const root_utf8 = formatRootUtf8(arena.allocator(), wkr.root_w[0..wkr.root_w_len]) catch {
+        arena.deinit();
+        wkr.done.store(true, .release);
+        if (wkr.hwnd != null) _ = platform.postMessage(wkr.hwnd, app_mod.WM_APP_FILES_DONE, @intCast(wkr.generation), 0);
         return;
     };
-    alloc.free(tmp);
-    a.search.file_list_root = exact;
+
+    wkr.result_arena = arena;
+    wkr.result_files = scan.files;
+    wkr.result_root = root_utf8;
+    wkr.result_truncated = scan.truncated;
+    wkr.done.store(true, .release);
+    if (wkr.hwnd != null) {
+        _ = platform.postMessage(wkr.hwnd, app_mod.WM_APP_FILES_DONE, @intCast(wkr.generation), 0);
+    }
+}
+
+/// Start indexing workspace files on a worker thread (non-blocking).
+/// Headless tests (`hwnd == null`) fall back to synchronous indexing.
+pub fn startRefreshFileListAsync(a: *App, clear_existing: bool) void {
+    if (a.window.hwnd == null) {
+        refreshFileList(a) catch |err| {
+            platform.trace("startRefreshFileListAsync sync fallback failed: {}", .{err});
+            if (clear_existing) freeFileList(a);
+        };
+        return;
+    }
+
+    var root_w: [1024]u16 = @splat(0);
+    const root_len = resolveFileListRoot(a, &root_w) catch |err| {
+        platform.trace("startRefreshFileListAsync resolve root failed: {}", .{err});
+        if (clear_existing) freeFileList(a);
+        return;
+    };
+
+    joinFileIndexWorker(a);
+    if (clear_existing) freeFileList(a);
+
+    a.search.index_gen +%= 1;
+    if (a.search.index_gen == 0) a.search.index_gen = 1;
+
+    a.search.indexer.cancel.store(false, .release);
+    a.search.indexer.done.store(false, .release);
+    a.search.indexer.generation = a.search.index_gen;
+    a.search.indexer.root_w = @splat(0);
+    @memcpy(a.search.indexer.root_w[0..root_len], root_w[0..root_len]);
+    a.search.indexer.root_w_len = root_len;
+    a.search.indexer.hwnd = a.window.hwnd;
+    a.search.indexer.result_arena = null;
+    a.search.indexer.result_files = &.{};
+    a.search.indexer.result_root = &.{};
+    a.search.indexer.result_truncated = false;
+
+    a.search.indexing = true;
+    a.search.file_list_stale = false;
+    a.palette.files_loading = true;
+
+    a.search.indexer.thread = std.Thread.spawn(.{}, fileIndexWorkerMain, .{&a.search.indexer}) catch |err| {
+        platform.trace("startRefreshFileListAsync spawn failed: {}", .{err});
+        a.search.indexing = false;
+        a.palette.files_loading = false;
+        refreshFileList(a) catch {};
+        return;
+    };
+}
+
+/// Consume completed background file index output on the UI thread.
+pub fn finishAsyncFileIndex(a: *App, msg_gen: u64) void {
+    if (msg_gen != 0 and msg_gen != a.search.index_gen) return;
+    if (!a.search.indexer.done.load(.acquire)) return;
+    if (a.search.indexer.thread) |t| {
+        t.join();
+        a.search.indexer.thread = null;
+    }
+
+    var res_arena = a.search.indexer.result_arena;
+    const res_files = a.search.indexer.result_files;
+    const res_root = a.search.indexer.result_root;
+    const res_trunc = a.search.indexer.result_truncated;
+    const stale_gen = (a.search.indexer.generation != a.search.index_gen) or a.search.indexer.cancel.load(.acquire);
+
+    a.search.indexer.result_arena = null;
+    a.search.indexer.result_files = &.{};
+    a.search.indexer.result_root = &.{};
+    a.search.indexer.result_truncated = false;
+    a.search.indexer.done.store(false, .release);
+
+    if (stale_gen) {
+        if (res_arena) |*ar| ar.deinit();
+        return;
+    }
+
+    a.search.indexing = false;
+    if (res_arena) |ar| {
+        freeFileList(a);
+        a.search.file_list_arena = ar;
+        a.search.file_list = res_files;
+        a.search.file_list_root = res_root;
+        a.search.file_list_valid = true;
+        a.search.file_list_stale = false;
+        a.search.file_list_truncated = res_trunc;
+    }
+    a.palette.file_list = a.search.file_list;
+    a.palette.file_list_root = a.search.file_list_root;
+    a.palette.files_loading = false;
+    if (a.palette.visible and a.palette.mode == .files) {
+        a.palette.onFilesUpdated();
+    }
 }
 
 /// Resolve the directory part of a path into wbuf (UTF-16, absolute).
@@ -484,117 +789,10 @@ pub fn parentDir(wbuf: *[1024]u16, len: *usize) bool {
     return true;
 }
 
-/// Candidate projects: current effective root + sibling dirs with markers.
-pub fn openProjectPalette(a: *App) void {
-    var list = std.ArrayList([]const u8).empty;
-    const alloc = a.allocator;
-    var transferred = false;
-    defer if (!transferred) {
-        for (list.items) |e| alloc.free(@constCast(e));
-        list.deinit(alloc);
-    };
-
-    var root_w: [1024]u16 = @splat(0);
-    var root_len: usize = 0;
-    if (a.layout.project_root) |pr| {
-        root_len = wchar.toUtf16Z(root_w[0..], pr) catch 0;
-    }
-    if (root_len == 0) {
-        if (a.workspace.slots.items.len > 0) {
-            if (a.workspace.slots.items[a.workspace.active].path) |fp| root_len = dirOfPath(fp, &root_w);
-        }
-    }
-    if (root_len == 0) {
-        const n = platform.getCurrentDirectory(root_w.len, @ptrCast(&root_w));
-        root_len = if (n == 0 or n >= root_w.len) 0 else n;
-    }
-    if (root_len == 0 or root_len >= root_w.len) return;
-    root_w[root_len] = 0;
-
-    appendUtf8(alloc, &list, root_w[0..root_len]) catch |err| {
-        platform.trace("openProjectPalette appendUtf8 root failed: {}", .{err});
-    };
-
-    var parent_buf: [1024]u16 = @splat(0);
-    @memcpy(parent_buf[0..root_len], root_w[0..root_len]);
-    var plen = root_len;
-    if (!parentDir(&parent_buf, &plen)) return;
-    parent_buf[plen] = 0;
-
-    var find_w: [1030]u16 = @splat(0);
-    @memcpy(find_w[0..plen], parent_buf[0..plen]);
-    find_w[plen] = '\\';
-    find_w[plen + 1] = '*';
-    find_w[plen + 2] = 0;
-
-    var fd: w.WIN32_FIND_DATAW = undefined;
-    const h = platform.findFirstFile(@ptrCast(&find_w), &fd);
-    if (h == w.INVALID_HANDLE_VALUE) return;
-    defer _ = platform.findClose(h);
-    while (true) {
-        const name = fd.cFileName[0..wcsLen2(&fd.cFileName)];
-        const is_dir = (fd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY) != 0;
-        const is_dot = (name.len == 1 and name[0] == '.') or (name.len == 2 and name[0] == '.' and name[1] == '.');
-        if (is_dir and !is_dot) {
-            var probe: [1024]u16 = @splat(0);
-            if (plen + 1 + name.len < probe.len) {
-                @memcpy(probe[0..plen], parent_buf[0..plen]);
-                probe[plen] = '\\';
-                @memcpy(probe[plen + 1 ..][0..name.len], name);
-                probe[plen + 1 + name.len] = 0;
-                if (hasProjectMarker(&probe, plen + 1 + name.len)) {
-                    appendUtf8(alloc, &list, probe[0 .. plen + 1 + name.len]) catch |err| {
-                        platform.trace("openProjectPalette appendUtf8 candidate failed: {}", .{err});
-                    };
-                }
-            }
-        }
-        if (platform.findNextFile(h, &fd) == 0) break;
-    }
-
-    const owned = list.toOwnedSlice(alloc) catch return;
-    transferred = true;
-    // re-opening the project palette leaked the previous list every time.
-    if (a.palette.project_list.len > 0) {
-        for (a.palette.project_list) |e| alloc.free(@constCast(e));
-        alloc.free(@constCast(a.palette.project_list));
-    }
-    a.palette.project_list = owned;
-    a.palette.open(.projects);
-}
-
 pub fn appendUtf8(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8), wstr: []const u16) !void {
     const out = try wchar.utf16LeToUtf8AllocExact(alloc, wstr);
     errdefer alloc.free(out);
     try list.append(alloc, out);
-}
-
-pub fn wcsLen2(s: [*]const u16) usize {
-    var n: usize = 0;
-    while (s[n] != 0) n += 1;
-    return n;
-}
-
-pub fn onProjectPick(a: *App, dir: []const u8) void {
-    const alloc = a.allocator;
-    if (a.layout.project_root) |old| alloc.free(old);
-    a.layout.project_root = alloc.dupe(u8, dir) catch null;
-    // RELOAD the config with the new project root: the startup load ran
-    // BEFORE the session restored the root, so project focus-config settings
-    // (keymap/build commands) never applied to a restored/switched project
-    // (architecture review 2026-09-23, P2 项目配置启动顺序). The reload
-    // replaces the keymap/build-command slices; the reload deep-frees the
-    // replaced slices including their strings (config.loadConfig swap).
-    @import("config.zig").loadConfig(a);
-    refreshFileList(
-        a,
-    ) catch |err| {
-        platform.trace("onProjectPick refreshFileList failed: {}", .{err});
-        a.notify.push(i18n.t(.n_refresh_failed));
-    };
-    if (a.window.hwnd != null) {
-        afterEdit(a, a.window.hwnd);
-    }
 }
 
 test "onSearchPick openFile failure does not move cursor in unrelated active buffer" {
@@ -624,4 +822,200 @@ test "onSearchPick openFile failure does not move cursor in unrelated active buf
         .kind = .file,
     });
     try t.expectEqual(@as(usize, 9), ed.focusCursor().cursor);
+}
+
+test "refreshFileList, fileListMatchesCurrentRoot, and cleanupFileIndex leak nothing" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var cwd_w: [512]u16 = @splat(0);
+    const cwd_len = platform.getCurrentDirectory(cwd_w.len, @ptrCast(&cwd_w));
+    try t.expect(cwd_len > 0);
+    const cwd8 = try file_io.utf16ToUtf8Alloc(alloc, cwd_w[0..cwd_len]);
+    defer alloc.free(cwd8);
+
+    const root = try std.fmt.allocPrint(alloc, "{s}\\zig_tmp_search_index_test", .{cwd8});
+    defer alloc.free(root);
+    const f1 = try std.fmt.allocPrint(alloc, "{s}\\alpha.zig", .{root});
+    defer alloc.free(f1);
+
+    var w0: [512:0]u16 = @splat(0);
+    var w1: [512:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(w0[0..], root);
+    _ = try wchar.toUtf16Z(w1[0..], f1);
+    defer {
+        _ = platform.deleteFile(@ptrCast(&w1));
+        _ = platform.removeDirectory(@ptrCast(&w0));
+    }
+    try t.expect(platform.createDirectory(@ptrCast(&w0)) != 0);
+    try t.expect(platform.writeSmallFile(@ptrCast(&w1), "const x = 1;\n"));
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.layout.project_root = try alloc.dupe(u8, root);
+    defer {
+        cleanupFileIndex(&a);
+        if (a.layout.project_root) |pr| alloc.free(pr);
+    }
+
+    try refreshFileList(&a);
+    try t.expect(a.search.file_list_valid);
+    try t.expect(fileListMatchesCurrentRoot(&a));
+    try t.expectEqual(@as(usize, 1), a.search.file_list.len);
+    try t.expectEqualStrings("alpha.zig", app_mod.displayPath(&a, a.search.file_list[0]));
+}
+
+test "P3-14 & P2-10: buildSearchCache deduplicates split-pane buffers and skips open files case-insensitively" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var tmp_w: [1024]u16 = @splat(0);
+    var tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TEMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.getCurrentDirectory(tmp_w.len, &tmp_w);
+    try t.expect(tmp_n > 0 and tmp_n < tmp_w.len);
+    const tmp8 = try file_io.utf16ToUtf8Alloc(alloc, tmp_w[0..tmp_n]);
+    defer alloc.free(tmp8);
+    var tmp_base = tmp8;
+    while (tmp_base.len > 3 and (tmp_base[tmp_base.len - 1] == '\\' or tmp_base[tmp_base.len - 1] == '/')) {
+        tmp_base = tmp_base[0 .. tmp_base.len - 1];
+    }
+
+    const root = try std.fmt.allocPrint(alloc, "{s}\\focusz_search_dedup_{d}", .{ tmp_base, platform.currentProcessId() });
+    defer alloc.free(root);
+    const f_alpha = try std.fmt.allocPrint(alloc, "{s}\\Alpha.zig", .{root});
+    defer alloc.free(f_alpha);
+    const f_beta = try std.fmt.allocPrint(alloc, "{s}\\Beta.zig", .{root});
+    defer alloc.free(f_beta);
+
+    var w0: [1024:0]u16 = @splat(0);
+    var w1: [1024:0]u16 = @splat(0);
+    var w2: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(w0[0..], root);
+    _ = try wchar.toUtf16Z(w1[0..], f_alpha);
+    _ = try wchar.toUtf16Z(w2[0..], f_beta);
+    _ = platform.createDirectory(@ptrCast(&w0));
+    defer {
+        _ = platform.deleteFile(@ptrCast(&w1));
+        _ = platform.deleteFile(@ptrCast(&w2));
+        _ = platform.removeDirectory(@ptrCast(&w0));
+    }
+    try t.expect(platform.writeSmallFile(@ptrCast(&w1), "DISK_OLD_TOKEN\n"));
+    try t.expect(platform.writeSmallFile(@ptrCast(&w2), "BETA_TOKEN\n"));
+
+    // Lowercase + forward-slash variant of Alpha.zig path to exercise P2-10.
+    const alpha_var = try alloc.alloc(u8, f_alpha.len);
+    defer alloc.free(alpha_var);
+    for (f_alpha, 0..) |ch, i| {
+        alpha_var[i] = if (ch == '\\') '/' else std.ascii.toLower(ch);
+    }
+
+    var shared_buf = try Buffer.init(alloc, "LIVE_EDIT_TOKEN\n");
+    defer shared_buf.deinit();
+    var ed1 = Editor.init(alloc, &shared_buf);
+    defer ed1.deinit();
+    var ed2 = Editor.init(alloc, &shared_buf);
+    defer ed2.deinit();
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.layout.project_root = try alloc.dupe(u8, root);
+    defer {
+        cleanupFileIndex(&a);
+        if (a.layout.project_root) |pr| alloc.free(pr);
+        a.workspace.slots.deinit(alloc);
+    }
+
+    // Two split-pane slots pointing to the SAME *Buffer.
+    try a.workspace.slots.append(alloc, .{ .buffer = &shared_buf, .editor = &ed1, .path = alpha_var });
+    try a.workspace.slots.append(alloc, .{ .buffer = &shared_buf, .editor = &ed2, .path = f_alpha });
+
+    try refreshFileList(&a);
+    buildSearchCache(&a);
+
+    try t.expectEqual(@as(usize, 2), a.search.cache.len);
+
+    var out: [palette.max_results]palette.SearchResult = undefined;
+    var total: usize = 0;
+
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "LIVE_EDIT_TOKEN", true, false, false, &out, &total));
+    try t.expectEqual(@as(usize, 1), total);
+
+    try t.expectEqual(@as(usize, 0), runSearch(&a, "DISK_OLD_TOKEN", true, false, false, &out, &total));
+    try t.expectEqual(@as(usize, 0), total);
+
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "BETA_TOKEN", true, false, false, &out, &total));
+    try t.expectEqual(@as(usize, 1), total);
+}
+
+test "P1-7: runSearch case-insensitive matching uses zero heap allocations even on >8KB lines" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // Build a >9KB line with UTF-8 prefix and mixed-case hits past the old 8KB stack buffer.
+    const prefix = "中文前缀 ";
+    const suffix = " NeedleHere needlehere NEEDLE_EXTRA\n";
+    const pad_len: usize = 9000;
+    const content = try alloc.alloc(u8, prefix.len + pad_len + suffix.len);
+    @memcpy(content[0..prefix.len], prefix);
+    @memset(content[prefix.len .. prefix.len + pad_len], 'x');
+    @memcpy(content[prefix.len + pad_len ..], suffix);
+    var cache = [_]SearchFile{.{ .path = "long.txt", .content = content, .kind = .file }};
+    defer alloc.free(content);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+
+    var a: App = .{};
+    a.allocator = failing.allocator();
+    a.search.cache = &cache;
+    defer a.search.cache = &.{};
+
+    var out: [palette.max_results]palette.SearchResult = undefined;
+    var total: usize = 0;
+
+    // Case-insensitive substring: matches NeedleHere and needlehere with 0 allocations.
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "NeEdLeHeRe", false, false, false, &out, &total));
+    try t.expectEqual(@as(usize, 2), total);
+    try t.expect(!a.search.truncated);
+
+    // Whole-word case-insensitive: matches NeedleHere & needlehere, skips NEEDLE_EXTRA.
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "needlehere", false, true, false, &out, &total));
+    try t.expectEqual(@as(usize, 2), total);
+
+    // Non-alpha leading byte (underscore & UTF-8) fast path.
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "_extra", false, false, false, &out, &total));
+    try t.expectEqual(@as(usize, 1), total);
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "中文前缀", false, false, false, &out, &total));
+    try t.expectEqual(@as(usize, 1), total);
+}
+
+test "P3-2: regex search advances past UTF-8 codepoint on zero-length matches instead of breaking line" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const text = "xaaa\n中aaa\na\u{1F600}foo\nabc\n";
+    var cache = [_]SearchFile{.{ .path = "re.txt", .content = text, .kind = .file }};
+
+    var a: App = .{};
+    a.allocator = alloc;
+    a.search.cache = &cache;
+    defer a.search.cache = &.{};
+
+    var out: [palette.max_results]palette.SearchResult = undefined;
+    var total: usize = 0;
+
+    // `a*` produces an empty match at byte 0 of "xaaa" and "中aaa"; advancing by 1 UTF-8 codepoint finds "aaa".
+    try t.expectEqual(@as(usize, 4), runSearch(&a, "a*", false, false, true, &out, &total));
+    try t.expectEqual(@as(usize, 4), total);
+
+    // `foo|z*` produces empty matches across 'a' and 4-byte emoji '😀', then matches "foo" on line 3.
+    try t.expectEqual(@as(usize, 1), runSearch(&a, "foo|z*", false, false, true, &out, &total));
+    try t.expectEqual(@as(usize, 1), total);
+    try t.expectEqual(@as(usize, 3), out[0].line);
+
+    // Pure anchor `$` produces only zero-length matches and terminates cleanly.
+    try t.expectEqual(@as(usize, 0), runSearch(&a, "$", false, false, true, &out, &total));
+    try t.expectEqual(@as(usize, 0), total);
 }

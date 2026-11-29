@@ -18,10 +18,16 @@ const PaneRect = viewport.PaneRect;
 
 const invalidate = @import("app.zig").invalidate; // the painter bookkeeping lives on the state root (A5)
 /// Re-apply the current theme and rebuild font/brush resources after a
-/// font-size or theme change.
+/// font-size, DPI, or theme change.
 pub fn rebuildRendererResources(a: *App) void {
     var font_name: [64:0]u16 = @splat(0);
     _ = wchar.toUtf16Z(font_name[0..], "Cascadia Mono") catch return;
+    if (a.window.hwnd != null and a.window.dpi > 0) {
+        const dpi_f: f32 = @floatFromInt(a.window.dpi);
+        a.renderer.dpi_override = dpi_f;
+        a.palette.renderer.dpi_override = dpi_f;
+        a.notify.renderer.dpi_override = dpi_f;
+    }
     a.renderer.font_size_pt = a.window.font_size_pt;
     a.renderer.makeResources(@ptrCast(&font_name), a.theme) catch |err| {
         platform.trace("rebuildRendererResources: main renderer makeResources failed: {}", .{err});

@@ -358,6 +358,13 @@ fn drawIndentGuides(a: *App, content: []const u8, y: f32, lh: f32) void {
     }
 }
 
+/// Match drawStrip's destination pixel snapping when falling back to direct
+/// text draws (cold strip cache / strip budget exhausted), so rows never shift
+/// vertically by up to 0.5px when transitioning from direct draw to cached strip.
+fn snapStripCoord(a: *App, v: f32) f32 {
+    return if (a.renderer.backend == .d2d) @round(v) else @floor(v);
+}
+
 /// The line-number strip for one row, right-aligned inside a gutter-wide
 /// strip and cached by content. The shared form of the wrapped and
 /// unwrapped row loops (was duplicated verbatim in both; architecture
@@ -370,7 +377,12 @@ fn drawGutterNumber(a: *App, line: usize, y: f32, lh: f32) void {
     const key = stripHash(text) ^ gutter_strip_salt ^ a.painter.strip_salt;
     if (!getOrRenderStrip(a, key, gw, sh, a.layout.draw_x0, y, GutterNumCtx, .{ .text = text }, renderGutterNumIntoStrip)) {
         const num_w = a.renderer.measureText(text);
-        _ = a.renderer.drawText(text, a.layout.draw_x0 + gutterWidth(a) - padLeft(a) - num_w - 6.0, y, a.renderer.line_no_brush);
+        _ = a.renderer.drawText(
+            text,
+            snapStripCoord(a, a.layout.draw_x0) + gutterWidth(a) - padLeft(a) - num_w - 6.0,
+            snapStripCoord(a, y),
+            a.renderer.line_no_brush,
+        );
     }
 }
 
@@ -382,7 +394,8 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     const y0 = a.layout.draw_y0 + padTop(
         a,
     );
-    var seg_starts: [256]usize = undefined;
+    var seg_buf: SmallBuf(usize, 256) = .{};
+    defer seg_buf.deinit();
     var line_buf: SmallBuf(u8, 8192) = .{};
     defer line_buf.deinit();
 
@@ -395,7 +408,8 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
     outer: while (line < a.workspace.buffer.lineCount()) : (line += 1) {
         const start = a.workspace.buffer.lineColToByte(line, 0);
         const content = a.workspace.buffer.lineContentInto(line, &line_buf);
-        const nsegs = viewport.wrapSegments(a, content, text_w, &seg_starts);
+        const seg_starts = viewport.wrapSegmentsInto(a, content, text_w, &seg_buf);
+        const nsegs = seg_starts.len;
 
         var seg: usize = seg_start_index;
         seg_start_index = 0; // only the FIRST line starts mid-line
@@ -438,9 +452,7 @@ pub fn drawWrappedLines(a: *App, rows: usize, cursor_lc: anytype, all_cursors: [
                 if (!getOrRenderStrip(a, key, sw, sh, textOriginX(
                     a,
                 ), y, SegTokensCtx, .{ .content = content, .s = s, .e = e }, renderSegTokensIntoStrip)) {
-                    drawTokens(a, content, s, e, textOriginX(
-                        a,
-                    ), y, false);
+                    drawTokens(a, content, s, e, snapStripCoord(a, textOriginX(a)), snapStripCoord(a, y), false);
                 }
             }
 
@@ -472,7 +484,15 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         a,
     );
     const rows: usize = num.clampIntMin(usize, a.layout.draw_h / lh, 1);
-    const extra: usize = if (a.workspace.editor.viewport.scroll_yoff < 0) 1 else 0; // partial row peeking in at the bottom
+    // Cover every row that intersects the pane height (including any partial
+    // bottom row when scroll_yoff == 0 or mid-scroll) so lines slide smoothly
+    // in from the bottom edge instead of popping in/out when yoff crosses 0.
+    const span = a.layout.draw_h - padTop(a) - a.workspace.editor.viewport.scroll_yoff;
+    const draw_rows: usize = if (span > 0.0)
+        @max(rows, num.clampIntMin(usize, @ceil(span / lh), 1))
+    else
+        rows;
+    const extra: usize = draw_rows -| rows;
     const all_cursors = a.workspace.editor.allCursors();
     const cursor_lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
 
@@ -486,7 +506,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
     {
         const lines = a.workspace.buffer.lineCount();
         const first = @min(a.workspace.editor.viewport.scroll_line, lines -| 1);
-        const want_last = a.workspace.editor.viewport.scroll_line + rows + extra;
+        const want_last = a.workspace.editor.viewport.scroll_line + draw_rows;
         const last = if (want_last == 0) 0 else @min(want_last - 1, lines -| 1);
         render.trace("pane draw first={d} last={d} lines={d} rows={d} extra={d} scroll_line={d} yoff={d:.3} band={s} pane_h={d:.2} lh={d:.3}", .{
             first,
@@ -502,15 +522,28 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         });
     }
     if (a.layout.line_wrap) {
-        drawWrappedLines(a, rows + extra, cursor_lc, all_cursors);
+        drawWrappedLines(a, draw_rows, cursor_lc, all_cursors);
     } else {
         var line_buf: SmallBuf(u8, 8192) = .{};
         defer line_buf.deinit();
         var line = a.workspace.editor.viewport.scroll_line;
-        while (line < a.workspace.buffer.lineCount() and line < a.workspace.editor.viewport.scroll_line + rows + extra) : (line += 1) {
+        while (line < a.workspace.buffer.lineCount() and line < a.workspace.editor.viewport.scroll_line + draw_rows) : (line += 1) {
             const y = a.layout.draw_y0 + padTop(
                 a,
             ) + @as(f32, @floatFromInt(line - a.workspace.editor.viewport.scroll_line)) * lh + a.workspace.editor.viewport.scroll_yoff;
+            // Skip rows completely outside band_clip during incremental scroll
+            // passes: avoids redundant text/strip work and prevents 4-pass
+            // strip-cache thrashing when two visible rows share a cache slot.
+            if (a.painter.band_clip) |bc| {
+                if (y >= bc.y + bc.h + 1.0) break;
+                if (y + lh <= bc.y - 1.0) {
+                    if (a.window.show_indent_guides) {
+                        const content_skip = a.workspace.buffer.lineContentInto(line, &line_buf);
+                        drawIndentGuides(a, content_skip, y, lh);
+                    }
+                    continue;
+                }
+            }
             const start = a.workspace.buffer.lineColToByte(line, 0);
             const content = a.workspace.buffer.lineContentInto(line, &line_buf);
 
@@ -520,14 +553,19 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             // below is then clipped to the area RIGHT of the gutter, so at
             // scroll_x > 0 no content bleeds over the numbers (user report:
             // 编辑器文字和行号栏重叠显示).
-            if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
-            drawLspGutterMark(a, line, y, lh);
+            // Skip gutter draws when band_clip sits completely right of the
+            // gutter (e.g. scrollbar-column pass) so we don't burn strip cache
+            // slots on invisible clipped-out line numbers.
+            const gutter_right = a.layout.draw_x0 + gutterWidth(a);
+            const draw_gutter = if (a.painter.band_clip) |bc| (bc.x < gutter_right) else true;
+            if (draw_gutter) {
+                if (a.window.show_line_numbers) drawGutterNumber(a, line, y, lh);
+                drawLspGutterMark(a, line, y, lh);
+            }
 
             // Everything below belongs to the TEXT area: clip it to the span
             // right of the gutter for this row.
-            const text_clip_x = a.layout.draw_x0 + gutterWidth(
-                a,
-            );
+            const text_clip_x = gutter_right;
             a.renderer.pushClip(text_clip_x, a.layout.draw_y0, a.layout.draw_w - gutterWidth(
                 a,
             ), a.layout.draw_h);
@@ -549,21 +587,44 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                     a,
                 );
                 const max_w = text_w + 600.0;
-                const line_w = a.renderer.measureText(content) + 40.0;
-                const w_f = @max(@min(line_w, max_w), 1.0);
-                const sw: i32 = num.clampIntMin(i32, w_f, 1);
+                const tx0 = textOriginX(a);
                 const sh: i32 = num.clampIntMin(i32, lh, 1);
                 const key = stripKey(a, content, 0, text_w);
-                // The strip holds the whole line when it fits under the cap; a
-                // capped (very long) line only works while the visible window is
-                // inside the strip's column range.
-                const strip_covers = (line_w <= max_w) or (a.workspace.editor.viewport.scroll_x + text_w <= w_f);
-                if (!(strip_covers and getOrRenderStrip(a, key, sw, sh, textOriginX(
-                    a,
-                ), y, LineTokensCtx, .{ .content = content }, renderLineTokensIntoStrip))) {
-                    drawTokens(a, content, 0, content.len, textOriginX(
-                        a,
-                    ), y, true);
+                const max_sw: i32 = num.clampIntMin(i32, @max(max_w, 1.0), 1);
+                if (a.renderer.findStripByKey(key, sh)) |bmp| {
+                    const bw_f: f32 = @floatFromInt(bmp.w);
+                    const strip_covers = (bmp.w < max_sw) or (a.workspace.editor.viewport.scroll_x + text_w <= bw_f);
+                    if (strip_covers) {
+                        const in_clip = if (a.painter.band_clip) |bc|
+                            (tx0 < bc.x + bc.w and tx0 + bw_f > bc.x)
+                        else
+                            true;
+                        if (in_clip) a.renderer.drawStrip(bmp, tx0, y, bmp.w, sh);
+                    } else {
+                        const line_w = a.renderer.measureText(content) + 40.0;
+                        const in_clip = if (a.painter.band_clip) |bc|
+                            (tx0 < bc.x + bc.w and tx0 + line_w > bc.x)
+                        else
+                            true;
+                        if (in_clip) drawTokens(a, content, 0, content.len, snapStripCoord(a, tx0), snapStripCoord(a, y), true);
+                    }
+                } else {
+                    const line_w = a.renderer.measureText(content) + 40.0;
+                    const text_in_clip = if (a.painter.band_clip) |bc|
+                        (tx0 < bc.x + bc.w and tx0 + line_w > bc.x)
+                    else
+                        true;
+                    if (text_in_clip) {
+                        const w_f = @max(@min(line_w, max_w), 1.0);
+                        const sw: i32 = num.clampIntMin(i32, w_f, 1);
+                        // The strip holds the whole line when it fits under the cap; a
+                        // capped (very long) line only works while the visible window is
+                        // inside the strip's column range.
+                        const strip_covers = (line_w <= max_w) or (a.workspace.editor.viewport.scroll_x + text_w <= w_f);
+                        if (!(strip_covers and getOrRenderStrip(a, key, sw, sh, tx0, y, LineTokensCtx, .{ .content = content }, renderLineTokensIntoStrip))) {
+                            drawTokens(a, content, 0, content.len, snapStripCoord(a, tx0), snapStripCoord(a, y), true);
+                        }
+                    }
                 }
             }
         }
@@ -589,7 +650,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                 if (a.layout.line_wrap) {
                     const tot = viewport.totalVisualRows(a);
                     const r0 = @min(a.workspace.editor.viewport.scroll_line, tot -| 1);
-                    const r1 = @min(a.workspace.editor.viewport.scroll_line + rows + extra, tot -| 1);
+                    const r1 = @min(a.workspace.editor.viewport.scroll_line + draw_rows -| 1, tot -| 1);
                     const f0 = viewport.rowToLineSeg(a, r0);
                     const f1 = viewport.rowToLineSeg(a, r1);
                     const vs = a.workspace.buffer.lineColToByte(f0.line, 0);
@@ -597,7 +658,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
                     break :blk visibleCursorSlice(all_cursors, vs, ve);
                 } else {
                     const l0 = @min(a.workspace.editor.viewport.scroll_line, lc_max);
-                    const l1 = @min(a.workspace.editor.viewport.scroll_line + rows + extra, lc_max);
+                    const l1 = @min(a.workspace.editor.viewport.scroll_line + draw_rows -| 1, lc_max);
                     const vs = a.workspace.buffer.lineColToByte(l0, 0);
                     const ve = a.workspace.buffer.lineColToByte(l1, std.math.maxInt(usize));
                     break :blk visibleCursorSlice(all_cursors, vs, ve);
@@ -606,12 +667,11 @@ pub fn drawPaneBody(a: *App, active: bool) void {
             for (vis_cursors) |cp| {
                 if (cp.anchor != cp.cursor) continue; // has selection: no caret
                 const lc = a.workspace.buffer.byteToLineCol(cp.cursor);
-                // Visibility guards (unchanged): a no-wrap caret outside the
-                // visible rows, or a wrap caret below the last row, is skipped.
+                // Visibility guards: match the drawn row span [scroll_line, scroll_line + draw_rows).
                 if (!a.layout.line_wrap and
-                    (lc.line < a.workspace.editor.viewport.scroll_line or lc.line > a.workspace.editor.viewport.scroll_line + rows)) continue;
+                    (lc.line < a.workspace.editor.viewport.scroll_line or lc.line >= a.workspace.editor.viewport.scroll_line + draw_rows)) continue;
                 const row_off = caret.caretRowOffset(a, lc);
-                if (a.layout.line_wrap and row_off > rows) continue;
+                if (a.layout.line_wrap and row_off >= draw_rows) continue;
                 // Position comes from the shared caret geometry (caretOrigin /
                 // caretRowOffset above) — the same values caret.caretClientPos() hands
                 // to the IME, so the anchor cannot drift from the drawn block.
@@ -653,6 +713,28 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0 + a.layout.draw_h - bw, a.layout.draw_w, bw, a.renderer.cursor_brush);
         a.renderer.fillRect(a.layout.draw_x0, a.layout.draw_y0, bw, a.layout.draw_h, a.renderer.cursor_brush);
         a.renderer.fillRect(a.layout.draw_x0 + a.layout.draw_w - bw, a.layout.draw_y0, bw, a.layout.draw_h, a.renderer.cursor_brush);
+    }
+    // Paint the portion of draggable pane dividers inside this pane/band clip
+    // so incremental scroll passes redraw dividers cleanly on fresh pixels
+    // without touching inactive panes or double-blending semi-transparent ink.
+    drawPaneSplitters(a);
+}
+
+/// Paint the draggable pane dividers within the active renderer clip.
+pub fn drawPaneSplitters(a: *App) void {
+    if (paneCount(a) < 2) return;
+    const line = @max(1.0, a.renderer.dpi_scale);
+    const brush = if (a.viewport.splitter_hot) a.renderer.cursor_brush else a.renderer.indent_guide_brush;
+    const first = viewport.paneRect(a, 0);
+    const second = viewport.paneRect(a, 1);
+    if (paneCount(a) == 2 and !a.layout.two_vertical) {
+        a.renderer.fillRect(second.x - line * 0.5, first.y, line, first.h, brush);
+    } else if (paneCount(a) == 2) {
+        a.renderer.fillRect(first.x, second.y - line * 0.5, first.w, line, brush);
+    } else {
+        const third = viewport.paneRect(a, 2);
+        a.renderer.fillRect(second.x - line * 0.5, first.y, line, first.h + third.h, brush);
+        a.renderer.fillRect(first.x, third.y - line * 0.5, first.w + second.w, line, brush);
     }
 }
 

@@ -24,7 +24,9 @@ const w = @import("../c.zig").w;
 /// arrive under absolute URIs, so every registry/version-slot lookup must
 /// pass the absolute form or relative-opened files never match.
 pub fn absPathInto(path: []const u8, out: []u8) ?[]const u8 {
-    if (path.len > 2 and path[1] == ':' and (path[2] == '/' or path[2] == '\\')) {
+    const is_drive_abs = path.len > 2 and path[1] == ':' and (path[2] == '/' or path[2] == '\\');
+    const is_unc_or_ext = path.len >= 2 and (path[0] == '\\' or path[0] == '/') and (path[1] == '\\' or path[1] == '/');
+    if (is_drive_abs or is_unc_or_ext) {
         if (path.len > out.len) return null;
         @memcpy(out[0..path.len], path);
         return out[0..path.len];

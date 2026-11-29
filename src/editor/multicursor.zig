@@ -58,15 +58,10 @@ pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const 
     if (n == 0 or n != src.len) return;
 
     var has_buffer_edit = false;
-    var undo_ops: usize = 0;
     for (plans) |plan| {
-        if (plan.del_end > plan.del_start) {
+        if (plan.del_end > plan.del_start or plan.insert.len > 0) {
             has_buffer_edit = true;
-            undo_ops += 1;
-        }
-        if (plan.insert.len > 0) {
-            has_buffer_edit = true;
-            undo_ops += 1;
+            break;
         }
     }
 
@@ -104,7 +99,33 @@ pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const 
         return;
     }
 
-    try self.reserveUndo(undo_ops);
+    var net_growth: isize = 0;
+    var max_need_gap: usize = 0;
+    var sim_watermark: usize = std.math.maxInt(usize);
+    var si: usize = n;
+    while (si > 0) {
+        si -= 1;
+        const plan = plans[si];
+        const s_raw = @min(plan.del_start, sim_watermark);
+        const e_raw = @min(plan.del_end, sim_watermark);
+        const eclipsed = (sim_watermark < plan.del_end) or (sim_watermark < plan.del_start);
+        const s_clamped = @min(s_raw, self.buffer.len);
+        const e_clamped = @min(e_raw, self.buffer.len);
+        if (e_clamped > s_clamped) {
+            net_growth -= @as(isize, @intCast(e_clamped - s_clamped));
+        }
+        sim_watermark = @min(sim_watermark, s_raw);
+        if (!eclipsed and plan.insert.len > 0) {
+            net_growth += @as(isize, @intCast(plan.insert.len));
+            if (net_growth > 0) {
+                max_need_gap = @max(max_need_gap, @as(usize, @intCast(net_growth)));
+            }
+        }
+    }
+
+    try self.reserveUndo(n * 2);
+    try self.buffer.notifications.ensureUnusedCapacity(self.buffer.allocator, n * 2);
+    if (max_need_gap > 0) try self.buffer.ensureGap(max_need_gap);
     self.checkForeignDrift();
     self.beginUndoGroup();
     var group_open = true;
@@ -423,7 +444,7 @@ pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
     const fc = self.focusCursor();
     var tmp: SmallBuf(u8, 16384) = .{};
     defer tmp.deinit();
-    const text = linops.copyRangeInto(self, buf, fc.start(), fc.end(), &tmp);
+    const text = try linops.copyRangeInto(self, buf, fc.start(), fc.end(), &tmp);
     if (text.len == 0) return;
 
     if (self.word_match_whole == null) self.word_match_whole = false;
@@ -612,7 +633,7 @@ pub fn moveSelectionToNextWord(self: *Editor, buf: *const Buffer) !void {
     self.pushCursorHistory();
     var tmp: SmallBuf(u8, 16384) = .{};
     defer tmp.deinit();
-    const text = linops.copyRangeInto(self, buf, hi_cp.start(), hi_cp.end(), &tmp);
+    const text = try linops.copyRangeInto(self, buf, hi_cp.start(), hi_cp.end(), &tmp);
     if (text.len == 0) return;
 
     if (self.word_match_whole == null) self.word_match_whole = false;
@@ -660,7 +681,7 @@ pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
 
     var tmp: SmallBuf(u8, 16384) = .{};
     defer tmp.deinit();
-    const text = linops.copyRangeInto(self, buf, pat_start, pat_end, &tmp);
+    const text = try linops.copyRangeInto(self, buf, pat_start, pat_end, &tmp);
     if (text.len == 0) return;
 
     var matches: std.ArrayListUnmanaged(CursorPos) = .empty;
@@ -737,4 +758,94 @@ pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
 /// add_cursors_to_line_starts (focus Alt-Shift-Ctrl-I).
 pub fn addCursorsToLineStarts(self: *Editor, buf: *const Buffer) void {
     addCursorsToLineBoundary(self, buf, false);
+}
+
+test "applyEditAcrossCursors preserves multi-cursors on pre-reserve and mid-loop OOM" {
+    const alloc = std.testing.allocator;
+    const orig_cs = [_]CursorPos{
+        .{ .cursor = 3, .anchor = 0, .seq = 1 },
+        .{ .cursor = 7, .anchor = 4, .seq = 2 },
+        .{ .cursor = 11, .anchor = 8, .seq = 3 },
+    };
+
+    // 1. OOM on buffer.notifications pre-reservation fails before touching buffer or cursors.
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "aaa bbb ccc");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+        try e.setCursors(&orig_cs, 0, 2);
+        try e.reserveUndo(orig_cs.len * 2);
+
+        buf.notifications.deinit(fa);
+        buf.notifications = .empty;
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, e.insertTextMulti("XX"));
+        failing.fail_index = 10_000;
+
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("aaa bbb ccc", buf.copyRange(0, buf.len, &out));
+        try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+        try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+        try std.testing.expectEqual(@as(usize, 3), e.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 7), e.allCursors()[1].cursor);
+        try std.testing.expectEqual(@as(usize, 11), e.allCursors()[2].cursor);
+    }
+
+    // 2. OOM on buffer.ensureGap pre-reservation fails before touching buffer or cursors.
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "aaa bbb ccc");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+        try e.setCursors(&orig_cs, 0, 2);
+        try e.reserveUndo(orig_cs.len * 2);
+        try buf.notifications.ensureUnusedCapacity(fa, orig_cs.len * 2);
+
+        const big = try alloc.alloc(u8, buf.gap_len + 16);
+        defer alloc.free(big);
+        @memset(big, 'Z');
+
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, e.insertTextMulti(big));
+        failing.fail_index = 10_000;
+
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("aaa bbb ccc", buf.copyRange(0, buf.len, &out));
+        try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+        try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+    }
+
+    // 3. Exhaustive OOM sweep across every allocation (including mid-loop deleteRangeRecorded /
+    // insertAt) must never collapse multi-cursors via deleteRangeRecorded's setSinglePos.
+    var fail_off: usize = 0;
+    while (fail_off < 16) : (fail_off += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "aaa bbb ccc");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+        try e.setCursors(&orig_cs, 0, 2);
+
+        failing.fail_index = failing.alloc_index + fail_off;
+        if (e.insertTextMulti("XX")) |_| {
+            failing.fail_index = 10_000;
+            var out: [32]u8 = undefined;
+            try std.testing.expectEqualStrings("XX XX XX", buf.copyRange(0, buf.len, &out));
+            try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+            try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+            break;
+        } else |err| {
+            failing.fail_index = 10_000;
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+            try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+        }
+    }
+    try std.testing.expect(fail_off < 16);
 }

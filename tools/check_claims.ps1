@@ -1,4 +1,4 @@
-<#
+﻿<#
   tools/check_claims.ps1 - assert the facts the docs claim (P6 claims audit)
 
   The claims audit (tools/baseline/CLAIMS-AUDIT.md) found several
@@ -34,6 +34,17 @@ function ReadText([string]$path) {
 
 function CountMatches([string]$text, [string]$pattern) { return ([regex]::Matches($text, $pattern)).Count }
 
+$script:rxComment = [regex]'(''(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^''\\\r\n])*''|"(?:\\.|[^"\\\r\n])*"|\\\\[^\r\n]*)|(//[^\r\n]*)'
+function ProdCode([string]$text) {
+  $m = [regex]::Match($text, '(?m)^test\s+"')
+  $body = if ($m.Success) { $text.Substring(0, $m.Index) } else { $text }
+  return $script:rxComment.Replace($body, {
+    param($hit)
+    if ($hit.Groups[2].Success) { return '' }
+    return $hit.Value
+  })
+}
+
 # ---- A1: the F8-hide wording is gone, the Ctrl+B wording is in place ------
 # README "P2b-1" section + commit 467a5a1: paint.zig must not advertise F8 as
 # the panel toggle; both the running and the complete title say Ctrl+B.
@@ -68,7 +79,7 @@ Check 'A2g allowed boundary set is build/file_io/platform/test_render' $allowedO
 $readme = ReadText (Join-Path $root 'README.md')
 $archOk = ($readme -match 'src/platform/') -and ($readme -match 'src/input/') -and ($readme -match 'src/widgets/') -and ($readme -match 'src/render/')
 Check 'A3a README names all four layers' $archOk 'README mentions src/platform/, src/input/, src/widgets/, src/render/'
-Check 'A3b README has the four-layer boundary section' ($readme -match '### ' + [char]0x56DB + [char]0x5C42 + [char]0x8FB9 + [char]0x754C) 'heading 四层边界 present'
+Check 'A3b README has the four-layer boundary section' ($readme -match '### ' + [char]0x56DB + [char]0x5C42 + [char]0x8FB9 + [char]0x754C) 'heading four-layer boundary present'
 
 # ---- A4: widget layer API the README claims -----------------------------
 $wmod = ReadText (Join-Path $SrcDir 'widgets\mod.zig')
@@ -84,13 +95,12 @@ Check 'A5a keymap maps F8 to go_to_next_build_error' ($keymap -match 'go_to_next
 Check 'A5b keymap maps Ctrl+B to toggle_build_panel' ($keymap -match 'toggle_build_panel') 'keymap.zig mentions toggle_build_panel'
 
 # ---- A6: build stamp tracks the delivered batch (FINDINGS #5 closed) -----
-# FINDINGS #5 is CLOSED (this checker sync): the stamp advanced to
-# d2-scc-dag with the SCC-dag delivery and the finding was closed in the
-# same commit that un-red this assertion.
+# FINDINGS #5 is CLOSED (this checker sync): the stamp tracks the current
+# delivery batch (r26-11-29-p1-fix) and the finding stays closed.
 $app = ReadText (Join-Path $SrcDir 'app.zig')
 $findings = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
-$a6ok = ($app -match 'build_stamp = "d2-scc-dag"') -and ($findings -match '(?m)^## 5\. build stamp.*CLOSED')
-Check 'A6a build stamp current + FINDINGS #5 closed' $a6ok 'app.zig build_stamp = d2-scc-dag and FINDINGS #5 closed'
+$a6ok = ($app -match 'build_stamp = "r26-11-29-p1-fix"') -and ($findings -match '(?m)^## 5\. build stamp.*CLOSED')
+Check 'A6a build stamp current + FINDINGS #5 closed' $a6ok 'app.zig build_stamp = r26-11-29-p1-fix and FINDINGS #5 closed'
 
 # ---- A7: A6/A9 tool scripts stay parseable by Windows PowerShell 5.1 -----
 # FINDINGS #8: BOM-less non-ASCII breaks 5.1 parsing. Parse (do not run) each
@@ -131,8 +141,8 @@ Check 'A10a platform pins composition + candidate window' $imeOk 'setImeComposit
 $paintSrc = ReadText (Join-Path $SrcDir 'paint.zig')
 $caretSrc = ReadText (Join-Path $SrcDir 'paint\caret.zig')
 $anchorOk = ($caretSrc -match 'pub fn caretClientPos') -and ($caretSrc -match 'pub fn caretOrigin') -and
-            ($caretSrc -match 'pub fn syncImePos') -and ($caretSrc -match '@floor\(p\.x\)')
-Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint/caret.zig: caretRowOffset/caretOrigin/caretClientPos/syncImePos (paint re-exports)'
+            ($caretSrc -match 'pub fn syncImePos') -and ($caretSrc -match 'num\.floorInt\(i32, p\.x\)')
+Check 'A10b one caret anchor + cached IMM push' $anchorOk 'paint/caret.zig: caretOrigin/caretClientPos/syncImePos + num.floorInt(i32, p.x)'
 $cSrc = ReadText (Join-Path $SrcDir 'c.zig')
 $cHeader = ReadText (Join-Path $SrcDir 'c.h')
 $cBindingsOk = ($cSrc -match '@import\("win32"\)') -and ($cHeader -match '#include\s+<imm\.h>')
@@ -160,8 +170,9 @@ $palOk = ($palWin -match 'WM_IME_STARTCOMPOSITION') -and ($palWin -match 'pub fn
 Check 'A10j palette pins the IME to its own input row' $palOk 'palette/win.zig: WM_IME_* + inputCaretPos + composition font (palette re-exports)'
 $ovOk = ($caretSrc -match 'pub fn overlayInputCaretPos') -and ($caretSrc -match 'pub fn overlayPrompt')
 Check 'A10k overlay input row is an IME anchor' $ovOk 'paint.zig: overlayInputCaretPos/caretClientPos share the prompt table'
-$perfOk = ($paintSrc -match 'const animated') -and ((ReadText (Join-Path $SrcDir 'render\d2d.zig')) -match 'if \(animated\) 0 else 1')
-Check 'A10l interactive frames present without a vblank wait' $perfOk 'paint passes animated; render picks sync interval 0/1'
+$d2dSrc = ReadText (Join-Path $SrcDir 'render\d2d.zig')
+$perfOk = ($d2dSrc -match 'Present(?:\.\?)?\(sc,\s*1,\s*0\)') -and ($d2dSrc -match 'SetMaximumFrameLatency(?:\.\?)?\([^,]+,\s*1\)')
+Check 'A10l D2D swapchain presents with VSync + max frame latency 1' $perfOk 'render/d2d.zig: Present(sc, 1, 0) + SetMaximumFrameLatency(1)'
 $vpSrc = ReadText (Join-Path $SrcDir 'viewport.zig')
 $holdOk = ($vpSrc -match 'pub fn sbPaintNeeded') -and ((ReadText (Join-Path $SrcDir 'widgets\mod.zig')) -match 'sbPaintNeeded')
 Check 'A10m post-scroll hold does not repaint identical frames' $holdOk 'viewport.sbPaintNeeded gates the frame-pump paint'
@@ -180,8 +191,8 @@ Check 'A10f FINDINGS #14 registers the IME fix (human check pending)' $fndOk 'FI
 # repaint (which is exactly what a focus loss triggers).
 $vpFix = ($vpSrc -match 'pub fn rowFromPx') -and ($vpSrc -match 'vp\.scroll_line = rowFromPx\(a, vp\.scroll_px\);')
 Check 'A11a every applied px yields its row' $vpFix 'viewport.zig: rowFromPx + the tween landing derives scroll_line from the FINAL px'
-$landFix = ((ReadText (Join-Path $SrcDir 'widgets\mod.zig')) -match 'was_animating')
-Check 'A11b the tick that lands the tween still paints' $landFix 'widgets/mod.zig: was_animating keeps the landing frame from being skipped'
+$landFix = ($wmod -match '\bwas_v_anim\b') -and ($wmod -match '\bwas_x_anim\b')
+Check 'A11b the tick that lands the tween still paints' $landFix 'widgets/mod.zig: was_v_anim + was_x_anim keep vertical/horizontal landing frames from being skipped'
 $blurOk = ($ctl -match "'blur'") -and ($ctl -match 'blur-last-line-covered-after') -and ($ctl -match 'blur-last-line-ink-after') -and ($ctl -match 'blur-killfocus-message')
 Check 'A11c the blur scenario asserts the last line' $blurOk '_regctl.ps1 blur: WM_KILLFOCUS witness + row coverage + ink before/after'
 $rsSrc = ReadText (Join-Path $PSScriptRoot 'run_scenarios.ps1')
@@ -204,11 +215,22 @@ $editSrc = ReadText (Join-Path $SrcDir 'editor\edit.zig')
 $mcSrc = ReadText (Join-Path $SrcDir 'editor\multicursor.zig')
 $emSrc = ReadText (Join-Path $SrcDir 'editor_manager.zig')
 $bufSrc = ReadText (Join-Path $SrcDir 'buffer.zig')
-$mirrorOk = (CountMatches $undoSrc '\.kind = edit\.kind,') -eq 2
-Check 'B1a redo mirror keeps the record kind (r6 P0-1)' $mirrorOk 'undo.zig: applyUndoOne mirror + applyRedoOne push-back, no flip'
-$driftCalls = (CountMatches $editSrc 'checkForeignDrift\(\)') + (CountMatches $mcSrc 'checkForeignDrift\(\)') + (CountMatches (ReadText (Join-Path $SrcDir 'editor\linops.zig')) 'checkForeignDrift\(\)')
-$driftOk = $driftCalls -ge 6
-Check 'B1b drift check at every edit primitive entry (r6 adds deleteAtAllCursors)' $driftOk ('edit/linops/multicursor call sites=' + $driftCalls)
+$linSrc = ReadText (Join-Path $SrcDir 'editor\linops.zig')
+$mirrorOk = ($undoSrc -match 'self\.redo_stack\.appendAssumeCapacity\(edit\)') -and
+            ($undoSrc -match 'self\.undo_stack\.appendAssumeCapacity\(edit\)')
+Check 'B1a redo mirror preserves edit record directly (r6 P0-1)' $mirrorOk 'undo.zig: applyUndoOne appends edit to redo_stack, applyRedoOne appends edit to undo_stack (no kind flip)'
+$editProd = ProdCode $editSrc
+$linProd = ProdCode $linSrc
+$mcProd = ProdCode $mcSrc
+$driftCalls = (CountMatches $editProd 'checkForeignDrift\(\)') + (CountMatches $mcProd 'checkForeignDrift\(\)') + (CountMatches $linProd 'checkForeignDrift\(\)')
+$rawEditMuts = CountMatches $editProd '\b(?:self\.buffer|buf)\.(?:insert|deleteRange)\s*\('
+$rawLinMuts = CountMatches $linProd '\b(?:self\.buffer|buf)\.(?:insert|deleteRange)\s*\('
+$rawMcMuts = CountMatches $mcProd '\b(?:self\.buffer|buf)\.(?:insert|deleteRange)\s*\('
+$editGuardOk = ($editProd -match '(?s)pub fn deleteRangeRecorded\b(?:(?!\bpub fn\b).)*?checkForeignDrift\(\)(?:(?!\bpub fn\b).)*?self\.buffer\.deleteRange\(') -and ($rawEditMuts -eq 1)
+$linGuardOk = ($linProd -match '(?s)pub fn insertAt\b(?:(?!\bpub fn\b).)*?checkForeignDrift\(\)(?:(?!\bpub fn\b).)*?self\.buffer\.insert\(') -and ($rawLinMuts -eq 1)
+$mcGuardOk = ($mcProd -match '(?s)pub fn applyEditAcrossCursors\b(?:(?!\bpub fn\b).)*?checkForeignDrift\(\)') -and ($rawMcMuts -eq 0)
+$driftOk = ($driftCalls -ge 3) -and $editGuardOk -and $linGuardOk -and $mcGuardOk
+Check 'B1b drift check at unified edit primitives + zero unguarded raw buffer mutators' $driftOk ('drift calls=' + $driftCalls + ', raw mutators edit/linops/mc=' + $rawEditMuts + '/' + $rawLinMuts + '/' + $rawMcMuts)
 $resyncOk = (CountMatches $editSrc 'last_seen_serial = self\.buffer\.edit_serial') -eq 1
 Check 'B1c post-delete resync present (r5 P0 one-liner)' $resyncOk 'edit.zig deleteRangeRecorded resyncs after deleteRange'
 $flagOk = ($emSrc -match 'pub fn selfReportFlags') -and ($emSrc -match 'i18n\.t\(\.n_undo_dropped\)') -and ($emSrc -match 'i18n\.t\(\.n_cursor_limit\)')

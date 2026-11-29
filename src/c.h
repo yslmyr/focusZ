@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <shellapi.h> // CommandLineToArgvW
 #include <commdlg.h> // GetSaveFileNameW
+#include <shobjidl.h> // IFileOpenDialog / IShellItem
 #include <imm.h> // IME composition/candidate anchoring
 // GDI+ flat API needs PROPID from propidl.h.
 #include <propidl.h>

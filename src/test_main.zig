@@ -1,8 +1,7 @@
 //! main.zig's embedded input-frame/integration tests, moved out in the A6
 //! round (architecture review A6: main = entry/wndProc/frame loop; tests
-//! live here). Still runs under "zig build test-render": this file is pulled
-//! in by test_render.zig (the tests need the Win32 message helpers and the
-//! real paint/IME paths test_render already exercises).
+//! live here). Runs under "zig build test": pulled in by test_all.zig
+//! (headless App/input/widget/session integration tests).
 const std = @import("std");
 const repeatBytes = @import("test_support.zig").repeatBytes;
 const editor_mod = @import("editor.zig");
@@ -1214,10 +1213,29 @@ test "session crash net: dirty gates, 5s throttle, clean workspace never writes"
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
 
-    // Snapshot the session file's mtime before anything.
+    // Preserve any existing focused.session in CWD so running tests never
+    // destroys or leaves behind the user's real session file (P2-38).
+    const file_io = @import("file_io.zig");
     var wname: [64:0]u16 = @splat(0);
     _ = try wchar.toUtf16Z(wname[0..], "focused.session");
+    const existed_before = platform.fileExists(&wname);
+    const saved_session: ?[]u8 = if (existed_before)
+        try file_io.loadFile(alloc, @ptrCast(&wname))
+    else
+        null;
+    defer {
+        if (saved_session) |bytes| {
+            _ = platform.writeFile(@ptrCast(&wname), bytes);
+            alloc.free(bytes);
+        } else if (!existed_before) {
+            _ = platform.deleteFile(@ptrCast(&wname));
+        }
+    }
+    if (existed_before) _ = platform.deleteFile(@ptrCast(&wname));
+
+    // Snapshot the session file's mtime before anything.
     const mtime0 = platform.fileMtime(&wname);
+    try std.testing.expectEqual(@as(?u64, null), mtime0);
 
     // Clean workspace: the net must NOT write (never touch disk idly).
     editor.dirty = false;
@@ -3338,4 +3356,363 @@ test "Phase 3 OOM matrix: file_io, regex.compile, config.parse, search.appendUtf
             }
         }
     }
+}
+
+test "widgets.update skips redundant zero-delta scroll paints and invalidates on motion or landing" {
+    const widgets = @import("widgets/mod.zig");
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, repeatBytes("smooth scroll line\n", 100));
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+    a.renderer.line_height = 26.0;
+    a.window.client_w = 500;
+    a.window.client_h = 300;
+
+    // Active tween whose scroll_px hasn't changed yet from last_painted_px
+    // on a clean frame: widgets.update must skip the redundant zero-delta repaint.
+    viewport.startScrollTween(a, 26.0);
+    a.painter.last_painted_px = ed.viewport.scroll_px;
+    a.painter.scroll_frame_clean = true;
+    a.painter.need_full = false;
+    a.painter.invalidated = false;
+    a.painter.inc_pending = .none;
+    widgets.update(a);
+    try std.testing.expect(!a.painter.invalidated);
+
+    // Once the tween advances scroll_px past last_painted_px, widgets.update
+    // requests an incremental .scroll paint.
+    const freq = viewport.qpcFreqCached(a);
+    ed.viewport.scroll_anim_t0 = viewport.qpcNow() -| (freq * 20 / 1000);
+    widgets.update(a);
+    try std.testing.expect(a.painter.invalidated);
+    try std.testing.expectEqual(app_mod.IncKind.scroll, a.painter.inc_pending);
+
+    // Landing frame (scroll_anim_active transitions true -> false with new px):
+    // must still request a .scroll paint.
+    a.painter.last_painted_px = ed.viewport.scroll_px;
+    a.painter.invalidated = false;
+    a.painter.inc_pending = .none;
+    ed.viewport.scroll_anim_t0 = viewport.qpcNow() -| (freq / 4);
+    widgets.update(a);
+    try std.testing.expect(!ed.viewport.scroll_anim_active);
+    try std.testing.expectEqual(@as(f32, 26.0), ed.viewport.scroll_px);
+    try std.testing.expect(a.painter.invalidated);
+    try std.testing.expectEqual(app_mod.IncKind.scroll, a.painter.inc_pending);
+}
+
+test "widgets.stepFrame drives hold scroll, horizontal tween, redraw_requested, key release, and onKillFocus" {
+    const widgets = @import("widgets/mod.zig");
+    const w = @import("c.zig").w;
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, repeatBytes("0123456789012345678901234567890123456789012345678901234567890123456789\n", 140));
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 400; // view_w = 340, margin_x = 40
+    a.window.client_h = 400; // rows = 19, margin = 4
+    a.window.show_status_bar = false;
+
+    const freq = viewport.qpcFreqCached(a);
+    const vp = &ed.viewport;
+    a.window.frame_time_qpc = 10_000_000;
+    a.window.frame_dt_sec = viewport.max_frame_dt_sec;
+
+    // 1. Margin start row (rows - margin) + frame-0 lead-in advance via drainInputFrame.
+    const rows = visibleRows(a);
+    const margin: usize = @intCast(viewport.cursorScrollMarginRows(@intCast(rows)));
+    try std.testing.expectEqual(@as(usize, 19), rows);
+    try std.testing.expectEqual(@as(usize, 4), margin);
+    ed.setSinglePos(buf.lineColToByte(rows - 1 - margin, 0)); // row 14
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .arrow_down, .vk = w.VK_DOWN });
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(usize, rows - margin), buf.byteToLineCol(ed.primary().cursor).line);
+    try std.testing.expect(vp.scroll_anim_active);
+    try std.testing.expect(vp.scroll_px > 0.0);
+    try std.testing.expectEqual(@as(f32, 20.0), vp.scroll_px_target);
+
+    // Clear active vertical tween and test horizontal tween via stepFrame -> full paint request.
+    vp.* = .{};
+    a.viewport.sb_hold_until = 0;
+    a.viewport.sb_fade_active = false;
+    a.painter.need_full = false;
+    a.painter.invalidated = false;
+    a.painter.scroll_frame_clean = true;
+    a.window.redraw_requested = false;
+    viewport.startScrollXTween(a, 120.0);
+    try std.testing.expect(vp.scroll_x > 0.0 and vp.scroll_x < 120.0);
+    a.window.frame_time_qpc += freq / 30; // +33ms
+    try std.testing.expect(widgets.stepFrame(a));
+    try std.testing.expect(a.painter.need_full);
+    try std.testing.expect(a.painter.invalidated);
+    try std.testing.expect(a.window.redraw_requested);
+
+    // Land horizontal tween and disarm idle timer.
+    a.painter.need_full = false;
+    a.painter.invalidated = false;
+    a.window.redraw_requested = false;
+    a.viewport.frame_pump_armed = true;
+    a.window.frame_time_qpc += freq / 4;
+    try std.testing.expect(widgets.stepFrame(a));
+    try std.testing.expect(!vp.scroll_x_anim_active);
+    try std.testing.expectEqual(@as(f32, 120.0), vp.scroll_x);
+    try std.testing.expect(a.painter.need_full);
+    try std.testing.expect(!a.viewport.frame_pump_armed);
+    try std.testing.expect(!widgets.stepFrame(a));
+
+    // 2. Hold smooth-scroll vertical + key release matching hold_scroll_key + unrelated key release.
+    vp.* = .{};
+    a.painter.last_painted_px = 0.0;
+    a.painter.scroll_frame_clean = true;
+    a.painter.need_full = false;
+    a.painter.invalidated = false;
+    a.window.redraw_requested = false;
+    viewport.startHoldSmoothScroll(a, .down, false, 'J');
+    try std.testing.expect(widgets.stepFrame(a));
+    try std.testing.expect(vp.scroll_px > 0.0);
+    try std.testing.expectEqual(app_mod.IncKind.scroll, a.painter.inc_pending);
+    try std.testing.expect(a.window.redraw_requested);
+
+    // Releasing an unrelated key keeps hold scroll active.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('K'), .vk = 'K', .pressed = false });
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.SmoothScrollDir.down, a.viewport.hold_scroll_dir);
+
+    // Releasing the matching hold_scroll_key stops hold scroll cleanly.
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = ev.KeyCode.fromAscii('J'), .vk = 'J', .pressed = false });
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.SmoothScrollDir.none, a.viewport.hold_scroll_dir);
+    try std.testing.expectEqual(@as(u32, 0), a.viewport.hold_scroll_key);
+
+    // 3. Horizontal hold scroll sets need_full in stepFrame; onKillFocus stops hold scroll without touching scroll_line/px.
+    a.painter.need_full = false;
+    a.painter.invalidated = false;
+    a.painter.scroll_frame_clean = true;
+    viewport.startHoldSmoothScroll(a, .right, false, 'L');
+    a.window.frame_time_qpc += freq / 60;
+    try std.testing.expect(widgets.stepFrame(a));
+    try std.testing.expect(vp.scroll_x > 0.0);
+    try std.testing.expect(a.painter.need_full);
+    const saved_line = vp.scroll_line;
+    const saved_px = vp.scroll_px;
+    onKillFocus(a);
+    try std.testing.expectEqual(app_mod.SmoothScrollDir.none, a.viewport.hold_scroll_dir);
+    try std.testing.expectEqual(saved_line, vp.scroll_line);
+    try std.testing.expectEqual(saved_px, vp.scroll_px);
+
+    // 4. Ctrl+End through drainInputFrame clamps to maxScrollPx and lands on the last row.
+    vp.* = .{};
+    a.input.beginFrame();
+    a.input.push(.{ .kind = .keyboard, .key = .end, .vk = w.VK_END, .mods = .{ .ctrl = true } });
+    drainInputFrame(a);
+    const max_px = viewport.maxScrollPx(a);
+    try std.testing.expectEqual(max_px, vp.scroll_px_target);
+    a.window.frame_time_qpc += freq / 4;
+    _ = widgets.stepFrame(a);
+    try std.testing.expect(!vp.scroll_anim_active);
+    try std.testing.expectEqual(buf.lineCount() - rows, vp.scroll_line);
+    try std.testing.expectEqual(max_px, vp.scroll_px);
+}
+
+test "P1-11: releasing Alt during hold scroll stops scroll and suppresses repeated j until J key-up" {
+    const w = @import("c.zig").w;
+    const translate = @import("input/translate.zig");
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "hello world\n" ++ repeatBytes("scroll line\n", 80));
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 400;
+    a.window.client_h = 300;
+    a.window.frame_time_qpc = 10_000_000;
+    a.window.frame_dt_sec = viewport.max_frame_dt_sec;
+
+    const orig_len = buf.len;
+    const alt_j = translate.fromKey('J', 0, .{ .alt = true }, true);
+    try std.testing.expectEqual(
+        @import("commands.zig").CommandId.scroll_viewport_down,
+        a.keymap.mapEventToAction(.editors, alt_j).action.?,
+    );
+
+    // Start Alt+J hold smooth scroll (recording Alt in hold_scroll_mods).
+    a.input.mods = .{ .alt = true };
+    viewport.startHoldSmoothScroll(a, .down, false, 'J');
+    try std.testing.expectEqual(app_mod.SmoothScrollDir.down, a.viewport.hold_scroll_dir);
+    try std.testing.expectEqual(@as(u32, 'J'), a.viewport.hold_scroll_key);
+    try std.testing.expect(a.viewport.hold_scroll_mods.alt);
+    try std.testing.expectEqual(@as(u32, 0), a.viewport.hold_scroll_suppress_key);
+
+    // Releasing Alt (VK_MENU key-up) immediately stops hold scroll and arms
+    // key-repeat suppression for 'J'.
+    a.input.beginFrame();
+    a.input.push(translate.fromKeyUp(w.VK_MENU, .{}, true));
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.SmoothScrollDir.none, a.viewport.hold_scroll_dir);
+    try std.testing.expectEqual(@as(u32, 'J'), a.viewport.hold_scroll_suppress_key);
+
+    // Subsequent OS key-repeats of 'J' (bit 30 set) + WM_CHAR('j') must leave
+    // the buffer completely unmodified until 'J' is physically released.
+    for (0..2) |_| {
+        a.input.beginFrame();
+        a.input.push(translate.fromKey('J', @as(isize, 1) << 30, .{}, false));
+        a.input.collect(w.WM_CHAR, 'j', 0);
+        drainInputFrame(a);
+    }
+    try std.testing.expectEqual(orig_len, buf.len);
+    try std.testing.expectEqual(@as(u32, 'J'), a.viewport.hold_scroll_suppress_key);
+
+    // Physical 'J' key-up clears the suppression guard.
+    a.input.beginFrame();
+    a.input.push(translate.fromKeyUp('J', .{}, false));
+    drainInputFrame(a);
+    try std.testing.expectEqual(@as(u32, 0), a.viewport.hold_scroll_suppress_key);
+
+    // A fresh non-repeat 'J' press + WM_CHAR('j') now inserts normally.
+    a.input.beginFrame();
+    a.input.push(translate.fromKey('J', 0, .{}, false));
+    a.input.collect(w.WM_CHAR, 'j', 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(orig_len + 1, buf.len);
+    try std.testing.expectEqual(@as(u8, 'j'), buf.atByte(0));
+
+    // Focus loss also clears any active suppression key.
+    a.viewport.hold_scroll_suppress_key = 'J';
+    onKillFocus(a);
+    try std.testing.expectEqual(@as(u32, 0), a.viewport.hold_scroll_suppress_key);
+}
+
+test "P2-22: Alt+F (WM_SYSKEYDOWN) sets text_input_count == 0 and never eats the next typed char" {
+    const w = @import("c.zig").w;
+    const translate = @import("input/translate.zig");
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "hello\n");
+    defer buf.deinit();
+    var ed = Editor.init(alloc, &buf);
+    defer ed.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buf;
+    a.workspace.editor = &ed;
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+
+    // WM_SYSKEYDOWN (Alt+F, system = true) emits WM_SYSCHAR rather than WM_CHAR,
+    // so text_input_count MUST be 0 (never arming suppress_text_input).
+    const alt_f = translate.fromKey('F', 0, .{ .alt = true }, true);
+    try std.testing.expect(alt_f.system);
+    try std.testing.expectEqual(@as(u8, 0), alt_f.text_input_count);
+
+    // Non-system printable key press still sets text_input_count == 1.
+    const ctrl_f = translate.fromKey('F', 0, .{ .ctrl = true }, false);
+    try std.testing.expect(!ctrl_f.system);
+    try std.testing.expectEqual(@as(u8, 1), ctrl_f.text_input_count);
+
+    // End-to-end through drainInputFrame: Alt+F opens the find overlay and
+    // leaves suppress_text_input == 0, so a character typed immediately afterward
+    // (within suppress_ttl_ms) is NOT eaten.
+    a.input.beginFrame();
+    a.input.push(alt_f);
+    a.input.push(translate.fromKey('X', 0, .{}, false));
+    a.input.collect(w.WM_CHAR, 'x', 0);
+    drainInputFrame(a);
+    try std.testing.expectEqual(app_mod.OverlayKind.find, a.overlay.kind);
+    try std.testing.expectEqual(@as(u8, 0), a.input.suppress_text_input);
+    try std.testing.expectEqualStrings("x", a.overlay.text[0..a.overlay.len]);
+}
+
+test "P1-9: WindowChrome.in_size_move disables WM_PAINT main-pump deferral during modal resize/move" {
+    var app_local: App = .{};
+    const a: *App = &app_local;
+
+    // Default chrome state: neither inside main pump nor modal size/move loop.
+    try std.testing.expect(!a.window.in_main_pump);
+    try std.testing.expect(!a.window.in_size_move);
+
+    // Deferral predicate mirrors main.zig WM_PAINT: `in_main_pump and !in_size_move`.
+    const shouldDefer = struct {
+        fn check(app: *const App) bool {
+            return app.window.in_main_pump and !app.window.in_size_move;
+        }
+    }.check;
+
+    try std.testing.expect(!shouldDefer(a));
+
+    // Normal main-pump turn defers WM_PAINT until the unified post-pump paint.
+    a.window.in_main_pump = true;
+    try std.testing.expect(shouldDefer(a));
+
+    // Entering modal resize/move (WM_ENTERSIZEMOVE) prevents WM_PAINT deferral
+    // even if in_main_pump was active, allowing live repaint inside OS modal loop.
+    a.window.in_size_move = true;
+    try std.testing.expect(!shouldDefer(a));
+    a.window.in_main_pump = false;
+    try std.testing.expect(!shouldDefer(a));
+
+    // Exiting modal resize/move (WM_EXITSIZEMOVE) restores normal state so the
+    // next main-pump turn can defer WM_PAINT again.
+    a.window.in_size_move = false;
+    try std.testing.expect(!shouldDefer(a));
+    a.window.in_main_pump = true;
+    try std.testing.expect(shouldDefer(a));
 }

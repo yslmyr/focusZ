@@ -9,8 +9,14 @@ const Class = struct {
     fn set(self: *Class, c: u8) void {
         self.bits[c / 8] |= @as(u8, 1) << @intCast(c % 8);
     }
-    fn has(self: *const Class, c: u8) bool {
-        const hit = (self.bits[c / 8] >> @intCast(c % 8)) & 1 != 0;
+    fn rawHas(self: *const Class, c: u8) bool {
+        return (self.bits[c / 8] >> @intCast(c % 8)) & 1 != 0;
+    }
+    fn has(self: *const Class, c: u8, case_fold: bool) bool {
+        const hit = if (case_fold)
+            self.rawHas(c) or self.rawHas(std.ascii.toLower(c)) or self.rawHas(std.ascii.toUpper(c))
+        else
+            self.rawHas(c);
         return if (self.negate) !hit else hit;
     }
 };
@@ -131,7 +137,7 @@ pub const Regex = struct {
                 },
                 .class => |cl| {
                     if (at >= text.len) return null;
-                    if (!cl.has(text[at])) return null;
+                    if (!cl.has(text[at], self.case_fold)) return null;
                     at += 1;
                     p += 1;
                 },
@@ -341,8 +347,23 @@ const Parser = struct {
             }
             if (self.peek() == '-' and self.i + 1 < self.pat.len and self.pat[self.i + 1] != ']') {
                 self.i += 1;
-                const hi = self.peek() orelse return error.UnterminatedClass;
+                var hi = self.peek() orelse return error.UnterminatedClass;
                 self.i += 1;
+                if (hi == '\\') {
+                    const e = self.peek() orelse return error.UnterminatedClass;
+                    self.i += 1;
+                    switch (e) {
+                        'd', 'w', 's' => {
+                            cl.set(ch);
+                            cl.set('-');
+                            fillClass(cl, e);
+                            continue;
+                        },
+                        'n' => hi = '\n',
+                        't' => hi = '\t',
+                        else => hi = e,
+                    }
+                }
                 var n: u16 = ch;
                 while (n <= hi) : (n += 1) cl.set(@intCast(n));
             } else {
@@ -595,4 +616,54 @@ test "compile handles long flat concatenation and OOM cleanup cleanly" {
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
+}
+
+test "case_fold applies to positive and negated character classes" {
+    const alloc = std.testing.allocator;
+
+    var re_lo = try compile(alloc, "[a-z]+", true);
+    defer re_lo.deinit();
+    const m1 = re_lo.find("123HELLO456", 0).?;
+    try std.testing.expectEqualStrings("HELLO", "123HELLO456"[m1.start..m1.end]);
+
+    var re_hi = try compile(alloc, "[A-Z]+", true);
+    defer re_hi.deinit();
+    const m2 = re_hi.find("123hello456", 0).?;
+    try std.testing.expectEqualStrings("hello", "123hello456"[m2.start..m2.end]);
+
+    // Negated class with case_fold must exclude both cases of listed letters.
+    var re_neg = try compile(alloc, "[^a-z]+", true);
+    defer re_neg.deinit();
+    try std.testing.expect(re_neg.find("ABCabc", 0) == null);
+    const m3 = re_neg.find("ABC123xyz", 0).?;
+    try std.testing.expectEqualStrings("123", "ABC123xyz"[m3.start..m3.end]);
+
+    // Case-sensitive class stays strict.
+    var re_cs = try compile(alloc, "[a-z]+", false);
+    defer re_cs.deinit();
+    try std.testing.expect(re_cs.find("HELLO", 0) == null);
+}
+
+test "parseClass handles escaped range upper bounds" {
+    const alloc = std.testing.allocator;
+
+    // Escaped ']' as upper bound must not terminate the class early.
+    var re_bracket = try compile(alloc, "[Z-\\]]+", false);
+    defer re_bracket.deinit();
+    const m1 = re_bracket.find("Y Z[\\] ^", 0).?;
+    try std.testing.expectEqualStrings("Z[\\]", "Y Z[\\] ^"[m1.start..m1.end]);
+
+    // [a-\]] has ch ('a'=97) > hi (']'=93) but still parses cleanly without TrailingGarbage.
+    var re_empty_range = try compile(alloc, "[a-\\]]", false);
+    defer re_empty_range.deinit();
+    try std.testing.expect(re_empty_range.find("]", 0) == null);
+
+    // Escaped control chars in range bounds.
+    var re_ctrl = try compile(alloc, "[\\t-\\n]+", false);
+    defer re_ctrl.deinit();
+    const m2 = re_ctrl.find("x\t\ny", 0).?;
+    try std.testing.expectEqualStrings("\t\n", "x\t\ny"[m2.start..m2.end]);
+
+    // Dangling backslash at end of range returns UnterminatedClass without leaking.
+    try std.testing.expectError(error.UnterminatedClass, compile(alloc, "[a-\\", false));
 }

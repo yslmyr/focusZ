@@ -23,6 +23,7 @@ const SmallBuf = @import("small_buf.zig").SmallBuf;
 const editor_manager = @import("editor_manager.zig");
 const paint = @import("paint.zig");
 const search = @import("search.zig");
+const projects = @import("projects.zig");
 const build_run = @import("build_run.zig");
 const overlay = @import("overlay.zig");
 const app_mod = @import("app.zig");
@@ -141,10 +142,16 @@ pub fn paletteChooseLanguage(a: *App, name: []const u8) void {
 }
 
 pub fn openPaletteFiles(a: *App) void {
-    search.refreshFileList(
-        a,
-    ) catch |err| reportRefreshErr(a, "openPaletteFiles", err);
+    if (search.fileListMatchesCurrentRoot(a)) {
+        if (a.search.file_list_stale and !a.search.indexing) {
+            search.startRefreshFileListAsync(a, false);
+        }
+    } else if (!search.indexerMatchesCurrentRoot(a)) {
+        search.startRefreshFileListAsync(a, true);
+    }
     a.palette.file_list = a.search.file_list;
+    a.palette.file_list_root = a.search.file_list_root;
+    a.palette.files_loading = a.search.indexing;
     a.palette.open(.files);
 }
 
@@ -182,20 +189,25 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .open_another_editor_instance => {
             platform.spawnSelf();
         },
-        .open_project, .switch_to_project => search.openProjectPalette(
-            a,
-        ),
+        .add_project => {
+            projects.addProjectInteractive(a);
+            return;
+        },
+        .delete_project => {
+            projects.openDeleteProjectPalette(a);
+            return;
+        },
+        .open_project, .switch_to_project => {
+            projects.openSwitchProjectPalette(a);
+            return;
+        },
         .close_project => {
-            if (a.layout.project_root) |pr| {
-                a.allocator.free(pr);
-                a.layout.project_root = null;
-            }
+            projects.closeActiveProject(a);
+            return;
         },
         .reload_workspace => {
-            search.refreshFileList(
-                a,
-            ) catch |err| reportRefreshErr(a, "reload_workspace", err);
             search.freeSearchCache(a);
+            search.startRefreshFileListAsync(a, false);
         },
         .choose_theme => {
             theme_manager.refreshThemeList(
@@ -211,17 +223,43 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .choose_language => a.palette.open(.languages),
         .choose_interface_language => a.palette.open(.ui_langs),
-        .open_projects_directory, .open_global_config, .open_project_config, .show_default_config => {
-            const rel: []const u8 = switch (action) {
-                .open_projects_directory => "projects",
-                .open_global_config => "global.focus-config",
-                .open_project_config => "focus-config",
-                else => platform.default_config_rel,
+        .open_projects_directory => {
+            if (projects.registryFilePath(a.allocator)) |path| {
+                defer a.allocator.free(path);
+                var wbuf: [1024:0]u16 = @splat(0);
+                if (wchar.toUtf16Z(wbuf[0..], path)) |_| {
+                    if (!platform.fileExists(@ptrCast(&wbuf))) {
+                        projects.saveRegistry(a);
+                    }
+                } else |_| {}
+                editor_manager.openFile(a, path) catch |err| reportOpenErr(a, "open_projects_directory", err);
+            } else |err| {
+                reportOpenErr(a, "open_projects_directory", err);
+            }
+        },
+        .open_project_config => {
+            const root = a.layout.project_root orelse {
+                a.notify.push(i18n.t(.n_project_no_active));
+                return;
             };
+            if (std.fs.path.join(a.allocator, &.{ root, "focus-config" })) |path| {
+                defer a.allocator.free(path);
+                var wbuf: [1024:0]u16 = @splat(0);
+                if (wchar.toUtf16Z(wbuf[0..], path)) |_| {
+                    if (!platform.fileExists(@ptrCast(&wbuf))) {
+                        _ = platform.writeSmallFile(@ptrCast(&wbuf), "[0]\r\n[[settings]]\r\n");
+                    }
+                } else |_| {}
+                editor_manager.openFile(a, path) catch |err| reportOpenErr(a, "open_project_config", err);
+            } else |err| {
+                reportOpenErr(a, "open_project_config", err);
+            }
+        },
+        .open_global_config, .show_default_config => {
+            const rel: []const u8 = if (action == .open_global_config) "global.focus-config" else platform.default_config_rel;
             if (theme_manager.configFilePath(a.allocator, rel)) |path| {
                 defer a.allocator.free(path);
                 editor_manager.openFile(a, path) catch {
-                    // project config may live in the CWD
                     editor_manager.openFile(a, rel) catch |err| reportOpenErr(a, @tagName(action), err);
                 };
             }
@@ -319,7 +357,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             } else {
                 a.workspace.editor.moveVerticalSteps(rows, true, shift);
             }
-            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line -| rows);
+            const base = if (a.workspace.editor.viewport.scroll_anim_active)
+                viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px_target)
+            else
+                a.workspace.editor.viewport.scroll_line;
+            viewport.scrollToLineTarget(a, base -| rows);
             paint.invalidate(a, hwnd);
         },
         // .open_entry / .open_entry_in_side_pane committed the removed
@@ -336,7 +378,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             } else {
                 a.workspace.editor.moveVerticalSteps(rows, false, shift);
             }
-            viewport.scrollToLineTarget(a, a.workspace.editor.viewport.scroll_line + rows);
+            const base = if (a.workspace.editor.viewport.scroll_anim_active)
+                viewport.rowFromPx(a, a.workspace.editor.viewport.scroll_px_target)
+            else
+                a.workspace.editor.viewport.scroll_line;
+            viewport.scrollToLineTarget(a, base + rows);
             paint.invalidate(a, hwnd);
         },
         .move_left => a.workspace.editor.moveLeft(shift),
@@ -641,19 +687,27 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             return;
         },
         .scroll_viewport_left => {
-            a.workspace.editor.viewport.scroll_x = if (a.layout.line_wrap)
+            const vp = &a.workspace.editor.viewport;
+            const next_x: f32 = if (a.layout.line_wrap)
                 0
             else
-                @max(a.workspace.editor.viewport.scroll_x - 40.0 * a.renderer.dpi_scale, 0);
+                @max(vp.scroll_x - 40.0 * a.renderer.dpi_scale, 0);
+            vp.scroll_x = next_x;
+            vp.scroll_x_target = next_x;
+            vp.scroll_x_anim_start = next_x;
+            vp.scroll_x_anim_active = false;
+            vp.scroll_x_frame_qpc = 0;
             paint.invalidate(a, hwnd);
             return;
         },
         .scroll_viewport_right => {
-            if (a.layout.line_wrap) {
-                a.workspace.editor.viewport.scroll_x = 0;
-            } else {
-                a.workspace.editor.viewport.scroll_x += 40.0 * a.renderer.dpi_scale;
-            }
+            const vp = &a.workspace.editor.viewport;
+            const next_x: f32 = if (a.layout.line_wrap) 0 else vp.scroll_x + 40.0 * a.renderer.dpi_scale;
+            vp.scroll_x = next_x;
+            vp.scroll_x_target = next_x;
+            vp.scroll_x_anim_start = next_x;
+            vp.scroll_x_anim_active = false;
+            vp.scroll_x_frame_qpc = 0;
             paint.invalidate(a, hwnd);
             return;
         },
@@ -725,7 +779,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .toggle_indent_guides => a.window.show_indent_guides = !a.window.show_indent_guides,
         .copy_current_line_info => {
             const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
-            var buf: [128]u8 = undefined;
+            var buf: [2048]u8 = undefined;
             const info = std.fmt.bufPrint(&buf, "{s}:{d}:{d}", .{
                 a.workspace.slots.items[a.workspace.active].path orelse "untitled", lc.line + 1, lc.col + 1,
             }) catch return;
@@ -753,10 +807,15 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // kept a stale dirty on the unchanged buffer).
             a.workspace.buffer.replaceAll(content[0..norm.len]) catch return;
             // The reload discarded any local edits: content == disk now.
+            const new_mtime = platform.fileMtime(@ptrCast(&wbuf));
             a.workspace.editor.dirty = false;
             a.workspace.slots.items[a.workspace.active].had_crlf = norm.had_crlf;
             a.workspace.slots.items[a.workspace.active].encoding = enc;
-            a.workspace.slots.items[a.workspace.active].mtime = platform.fileMtime(@ptrCast(&wbuf));
+            a.workspace.slots.items[a.workspace.active].mtime = new_mtime;
+            editor_manager.syncSiblingDirty(a, a.workspace.buffer, false);
+            editor_manager.syncSiblingHadCrlf(a, a.workspace.buffer, norm.had_crlf);
+            editor_manager.syncSiblingEncoding(a, a.workspace.buffer, enc);
+            editor_manager.syncSiblingMtime(a, a.workspace.buffer, new_mtime);
             a.workspace.editor.clearUndoRedo();
             // The new content may be shorter: clamp to a CODEPOINT boundary
             // before the next keystroke records against a stale cursor — a
@@ -779,12 +838,20 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             }
         },
         .convert_buffer_to_crlf => {
-            if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = true;
+            if (a.workspace.slots.items.len > a.workspace.active) {
+                a.workspace.slots.items[a.workspace.active].had_crlf = true;
+                editor_manager.syncSiblingHadCrlf(a, a.workspace.buffer, true);
+            }
             a.workspace.editor.dirty = true;
+            editor_manager.syncSiblingDirty(a, a.workspace.buffer, true);
         },
         .convert_buffer_to_lf => {
-            if (a.workspace.slots.items.len > a.workspace.active) a.workspace.slots.items[a.workspace.active].had_crlf = false;
+            if (a.workspace.slots.items.len > a.workspace.active) {
+                a.workspace.slots.items[a.workspace.active].had_crlf = false;
+                editor_manager.syncSiblingHadCrlf(a, a.workspace.buffer, false);
+            }
             a.workspace.editor.dirty = true;
+            editor_manager.syncSiblingDirty(a, a.workspace.buffer, true);
         },
         .save => editor_manager.saveFileNotify(
             a,
@@ -799,6 +866,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // Save As over an existing file arm a bogus conflict dialog
             // (fixes-recheck P2 #9)
             a.workspace.slots.items[a.workspace.active].mtime = null;
+            editor_manager.syncSiblingPath(a, a.workspace.buffer, a.workspace.active, picked);
+            editor_manager.syncSiblingMtime(a, a.workspace.buffer, null);
             editor_manager.updateTitle(a, hwnd);
             editor_manager.saveFileNotify(
                 a,
@@ -831,10 +900,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         },
         .move_current_file => {
             const path = a.workspace.slots.items[a.workspace.active].path orelse return;
-            const picked = editor_manager.promptSaveAs(
+            var picked_owned: ?[]u8 = editor_manager.promptSaveAs(
                 a,
             ) orelse return;
-            defer a.allocator.free(picked);
+            defer if (picked_owned) |po| a.allocator.free(po);
+            const picked = picked_owned.?;
             // Same path = plain save: without this guard the flow fell
             // through to deleteFile and destroyed the file it had just
             // saved — silently, because the clean slot kept dirty=false
@@ -842,13 +912,11 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // case-insensitive: "README.txt" vs "readme.txt" is the SAME
             // file, so the comparison ignores case (fixes-recheck r3 P3 #5).
             if (pathsEqualCaseInsensitive(picked, path)) {
-                if (a.allocator.dupe(u8, picked)) |picked_dup| {
-                    if (a.workspace.slots.items[a.workspace.active].path) |old_path| a.allocator.free(old_path);
-                    a.workspace.slots.items[a.workspace.active].path = picked_dup;
-                    editor_manager.updateTitle(a, hwnd);
-                } else |_| {
-                    // Best-effort: keep existing case-equivalent path string on OOM and proceed with save.
-                }
+                if (a.workspace.slots.items[a.workspace.active].path) |old_path| a.allocator.free(old_path);
+                a.workspace.slots.items[a.workspace.active].path = picked;
+                picked_owned = null;
+                editor_manager.syncSiblingPath(a, a.workspace.buffer, a.workspace.active, picked);
+                editor_manager.updateTitle(a, hwnd);
                 editor_manager.saveFileNotify(a);
                 return;
             }
@@ -879,16 +947,14 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 return;
             };
             _ = platform.deleteFile(@ptrCast(&wbuf));
-            // swap ownership: free the OLD path instead of orphaning it
-            // (re-review §六 move_current_file). mtime stays as saveFile
-            // recorded it — the FRESH baseline of the new file.
-            if (a.allocator.dupe(u8, picked)) |fresh| {
-                if (saved_path) |old_path| a.allocator.free(old_path);
-                a.workspace.slots.items[a.workspace.active].path = fresh;
-            } else |_| {
-                a.workspace.slots.items[a.workspace.active].path = saved_path;
-                a.workspace.slots.items[a.workspace.active].mtime = saved_mtime; // dupe failed: keep the old
-            }
+            // Swap ownership without an extra fallible dupe: free the OLD path
+            // and transfer `picked` directly into the active slot, then sync
+            // path & fresh mtime across all siblings so no sibling can ever
+            // write back to or resurrect the deleted old path (P1-1).
+            if (saved_path) |old_path| a.allocator.free(old_path);
+            picked_owned = null;
+            editor_manager.syncSiblingMtime(a, a.workspace.buffer, a.workspace.slots.items[a.workspace.active].mtime);
+            editor_manager.syncSiblingPath(a, a.workspace.buffer, a.workspace.active, picked);
             editor_manager.updateTitle(a, hwnd);
         },
         .delete_current_file => {
@@ -900,6 +966,9 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // (re-review §六 delete_current_file)
             a.allocator.free(path);
             a.workspace.slots.items[a.workspace.active].path = null;
+            a.workspace.slots.items[a.workspace.active].mtime = null;
+            editor_manager.syncSiblingPath(a, a.workspace.buffer, a.workspace.active, null);
+            editor_manager.syncSiblingMtime(a, a.workspace.buffer, null);
             editor_manager.updateTitle(a, hwnd);
         },
 
@@ -907,9 +976,12 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .split_left, .split_right => editor_manager.splitPane(a, false),
         .split_top, .split_bottom => editor_manager.splitPane(a, true),
         .duplicate_editor, .duplicate_editor_left, .duplicate_editor_right, .duplicate_editor_top, .duplicate_editor_bottom => {
+            const prev_panes = a.layout.panes.items.len;
             editor_manager.splitPane(a, action == .duplicate_editor_top or action == .duplicate_editor_bottom);
-            a.layout.panes.items[a.layout.panes.items.len - 1].editor_idx = a.workspace.active;
-            editor_manager.activatePane(a, a.layout.panes.items.len - 1);
+            if (a.layout.panes.items.len > prev_panes) {
+                a.layout.panes.items[a.layout.panes.items.len - 1].editor_idx = a.workspace.active;
+                editor_manager.activatePane(a, a.layout.panes.items.len - 1);
+            }
         },
         .move_editor_left, .move_editor_right, .move_editor_top, .move_editor_bottom => {
             if (a.layout.panes.items.len < 2) return;
@@ -1021,6 +1093,372 @@ test "viewport scroll actions do not snap back to cursor and clamp/invalidate cl
     execute(a, .center_viewport_on_cursor);
     try t.expectEqual(@as(f32, @floatFromInt(25 -| (rows / 2))) * 20.0, editor.viewport.scroll_px_target);
     try t.expect(a.painter.invalidated);
+}
+
+test "repeated arrow down/up past viewport edge scrolls monotonically without backward jump" {
+    const t = std.testing;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var text_list: std.ArrayList(u8) = .empty;
+    defer text_list.deinit(t.allocator);
+    for (0..180) |_| {
+        try text_list.appendSlice(t.allocator, "0123456789 smooth arrow scroll line content\n");
+    }
+    var buffer = try Buffer.init(t.allocator, text_list.items);
+    defer buffer.deinit();
+    var editor = Editor.init(t.allocator, &buffer);
+    defer editor.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        if (a.layout.wrap_first_row.len > 0) {
+            std.heap.page_allocator.free(a.layout.wrap_first_row);
+            a.layout.wrap_first_row = &.{};
+        }
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buffer, .editor = &editor });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+    a.renderer.dpi_scale = 1.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 500;
+    a.window.client_h = 400;
+    a.window.show_status_bar = false;
+
+    const freq = viewport.qpcFreqCached(a);
+    const vp = &editor.viewport;
+
+    for ([_]f32{ 27.569233, 55.138466 }) |lh| {
+        a.renderer.line_height = lh;
+        a.layout.line_wrap = false;
+        vp.* = .{};
+
+        const rows = viewport.visibleRows(a);
+        const margin: usize = @intCast(viewport.cursorScrollMarginRows(@intCast(rows)));
+        try t.expect(rows >= 4);
+        // Park caret on the last row before the bottom scroll margin triggers.
+        editor.setSinglePos(buffer.lineColToByte(rows - 1 -| margin, 0));
+
+        // Hold Down arrow: 12 presses at 30ms repeat interval (< 100ms tween duration),
+        // with 10ms frame-pump ticks between repeats. scroll_px must NEVER jump backwards.
+        var prev_px: f32 = vp.scroll_px;
+        var saw_mid_tween_key = false;
+        for (0..12) |_| {
+            if (vp.scroll_anim_active and vp.scroll_px > 0.0 and vp.scroll_line == 0) {
+                saw_mid_tween_key = true;
+            }
+            execute(a, .move_down);
+            try t.expect(vp.scroll_px >= prev_px);
+            prev_px = vp.scroll_px;
+
+            // Advance 3 x 10ms timer ticks before the next key repeat.
+            for (0..3) |_| {
+                vp.scroll_anim_t0 -|= freq * 10 / 1000;
+                _ = viewport.updateScrollTween(a);
+                try t.expect(vp.scroll_px >= prev_px);
+                prev_px = vp.scroll_px;
+            }
+        }
+        try t.expect(saw_mid_tween_key);
+
+        // Let the final tween land and verify exact landing invariant.
+        vp.scroll_anim_t0 = viewport.qpcNow() -| (freq / 4);
+        _ = viewport.updateScrollTween(a);
+        try t.expect(!vp.scroll_anim_active);
+        try t.expectEqual(@as(usize, 12), vp.scroll_line);
+        try t.expectEqual(@as(f32, 0.0), viewport.activePaneYOff(a));
+
+        // Now move to top margin boundary and hold Up arrow: scroll_px must stay non-increasing.
+        editor.setSinglePos(buffer.lineColToByte(vp.scroll_line + margin, 0));
+        prev_px = vp.scroll_px;
+        for (0..6) |_| {
+            execute(a, .move_up);
+            try t.expect(vp.scroll_px <= prev_px);
+            prev_px = vp.scroll_px;
+            for (0..3) |_| {
+                vp.scroll_anim_t0 -|= freq * 10 / 1000;
+                _ = viewport.updateScrollTween(a);
+                try t.expect(vp.scroll_px <= prev_px);
+                prev_px = vp.scroll_px;
+            }
+        }
+        vp.scroll_anim_t0 = viewport.qpcNow() -| (freq / 4);
+        _ = viewport.updateScrollTween(a);
+        try t.expectEqual(@as(usize, 6), vp.scroll_line);
+
+        // Sub-row wheel/scrollbar offset: moving within interior rows preserves the offset,
+        // and stepping past the bottom margin scrolls smoothly forward without snapping backwards.
+        const subrow_px = 4.0 * lh + lh * 0.45;
+        _ = viewport.setScrollPxDirect(a, subrow_px);
+        const applied_subrow = vp.scroll_px;
+        editor.setSinglePos(buffer.lineColToByte(4 + margin + 1, 0));
+        execute(a, .move_down); // still inside interior [view_top + margin, view_bot - margin]
+        try t.expectEqual(applied_subrow, vp.scroll_px);
+        try t.expect(!vp.scroll_anim_active);
+
+        // Step into bottom margin from sub-row position: must start from applied_subrow (no backward kick).
+        editor.setSinglePos(buffer.lineColToByte(4 + rows - 1 -| margin, 0));
+        execute(a, .move_down); // crosses bottom margin
+        try t.expect(vp.scroll_anim_active);
+        try t.expect(vp.scroll_px >= applied_subrow);
+        try t.expect(vp.scroll_px_target > applied_subrow);
+
+        // Moving into top margin (or clipped top row when margin == 0) from a sub-row offset
+        // smoothly scrolls UP to reveal it.
+        _ = viewport.setScrollPxDirect(a, subrow_px);
+        const applied_subrow2 = vp.scroll_px;
+        editor.setSinglePos(buffer.lineColToByte(5 + margin, 0));
+        execute(a, .move_up); // line 4 + margin: < view_top + margin
+        try t.expect(vp.scroll_anim_active);
+        try t.expect(vp.scroll_px <= applied_subrow2);
+        try t.expectApproxEqAbs(4.0 * lh, vp.scroll_px_target, 0.01);
+
+        // Wrap mode: repeated Down past bottom margin also stays monotonic.
+        a.layout.line_wrap = true;
+        vp.* = .{};
+        editor.setSinglePos(buffer.lineColToByte(rows - 1 -| margin, 0));
+        prev_px = 0.0;
+        for (0..8) |_| {
+            execute(a, .move_down);
+            try t.expect(vp.scroll_px >= prev_px);
+            prev_px = vp.scroll_px;
+            for (0..3) |_| {
+                vp.scroll_anim_t0 -|= freq * 10 / 1000;
+                _ = viewport.updateScrollTween(a);
+                try t.expect(vp.scroll_px >= prev_px);
+                prev_px = vp.scroll_px;
+            }
+        }
+    }
+}
+
+test "cursor margin starts at rows - margin with frame-0 lead-in advance and Ctrl+End max scroll clamping" {
+    const t = std.testing;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var text_list: std.ArrayList(u8) = .empty;
+    defer text_list.deinit(t.allocator);
+    for (0..120) |_| {
+        try text_list.appendSlice(t.allocator, "0123456789012345678901234567890123456789012345678901234567890123456789\n");
+    }
+    var buffer = try Buffer.init(t.allocator, text_list.items);
+    defer buffer.deinit();
+    var editor = Editor.init(t.allocator, &buffer);
+    defer editor.deinit();
+
+    var app_local: App = .{};
+    app_local.allocator = t.allocator;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(t.allocator);
+        a.layout.panes.deinit(t.allocator);
+        a.deferred.deinit(t.allocator);
+    }
+    try a.workspace.slots.append(t.allocator, .{ .buffer = &buffer, .editor = &editor });
+    try a.layout.panes.append(t.allocator, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = &buffer;
+    a.workspace.editor = &editor;
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.viewport.char_advance = 8.0;
+    a.window.client_w = 400; // gutter=52 + pad=8 => view_w=340, 5-char margin=40px
+    a.window.client_h = 400; // rows=19 => margin=4
+    a.window.show_status_bar = false;
+
+    const rows = viewport.visibleRows(a);
+    const margin: usize = @intCast(viewport.cursorScrollMarginRows(@intCast(rows)));
+    try t.expectEqual(@as(usize, 19), rows);
+    try t.expectEqual(@as(usize, 4), margin);
+
+    const freq = viewport.qpcFreqCached(a);
+    const vp = &editor.viewport;
+    a.window.frame_time_qpc = 50_000_000;
+    a.window.frame_dt_sec = viewport.max_frame_dt_sec;
+
+    // Caret inside safe zone (row 13) -> move_down to row 14 (last row before rows - margin = 15): no scroll.
+    editor.setSinglePos(buffer.lineColToByte(rows - 2 - margin, 0));
+    execute(a, .move_down);
+    try t.expect(!vp.scroll_anim_active);
+    try t.expectEqual(@as(f32, 0.0), vp.scroll_px);
+
+    // Cross margin start row (rows - margin = 15): scroll_px advances immediately on frame 0 via lead-in.
+    const prev_px = vp.scroll_px;
+    execute(a, .move_down);
+    try t.expectEqual(@as(usize, rows - margin), buffer.byteToLineCol(editor.primary().cursor).line);
+    try t.expect(vp.scroll_anim_active);
+    try t.expectEqual(@as(f32, 20.0), vp.scroll_px_target);
+    try t.expect(vp.scroll_px > prev_px);
+
+    // Horizontal right movement past 5-char margin initiates horizontal tween with frame-0 lead-in.
+    editor.setSinglePos(buffer.lineColToByte(0, 37)); // 37 * 8 = 296 <= 340 - 40 = 300
+    execute(a, .move_right); // col 38 -> 304 > 300
+    try t.expect(vp.scroll_x_anim_active);
+    try t.expect(vp.scroll_x > 0.0);
+    try t.expect(vp.scroll_x_target > 0.0);
+
+    // Ctrl+End clamps target to maxScrollPx and lands cleanly on buffer.lineCount() - rows.
+    execute(a, .jump_to_file_end);
+    const max_px = viewport.maxScrollPx(a);
+    try t.expect(vp.scroll_px_target <= max_px);
+    try t.expectEqual(max_px, vp.scroll_px_target);
+    a.window.frame_time_qpc += freq / 4;
+    _ = viewport.updateScrollTween(a);
+    try t.expect(!vp.scroll_anim_active);
+    try t.expectEqual(buffer.lineCount() - rows, vp.scroll_line);
+    try t.expectEqual(max_px, vp.scroll_px);
+    try t.expectEqual(vp.scroll_line, viewport.rowFromPx(a, vp.scroll_px));
+}
+
+test "P2-5: duplicate_editor respects 4-pane cap without overwriting pane 3" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    var bufs: [4]Buffer = undefined;
+    var eds: [4]Editor = undefined;
+    for (0..4) |i| {
+        bufs[i] = try Buffer.init(alloc, "hello\n");
+        eds[i] = Editor.init(alloc, &bufs[i]);
+    }
+    defer for (0..4) |i| {
+        eds[i].deinit();
+        bufs[i].deinit();
+    };
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    for (0..4) |i| {
+        try a.workspace.slots.append(alloc, .{ .buffer = &bufs[i], .editor = &eds[i] });
+        try a.layout.panes.append(alloc, .{ .editor_idx = i });
+    }
+    a.renderer.line_height = 20.0;
+    a.window.client_w = 800;
+    a.window.client_h = 600;
+    editor_manager.activatePane(a, 0);
+    try t.expectEqual(@as(usize, 0), a.layout.active_pane);
+    try t.expectEqual(@as(usize, 0), a.workspace.active);
+
+    execute(a, .duplicate_editor_right);
+    try t.expectEqual(@as(usize, 4), a.layout.panes.items.len);
+    try t.expectEqual(@as(usize, 3), a.layout.panes.items[3].editor_idx);
+    try t.expectEqual(@as(usize, 0), a.layout.active_pane);
+    try t.expectEqual(@as(usize, 0), a.workspace.active);
+}
+
+test "P1-1 and P2-6: split actions sync metadata/dirty and close_editor avoids pane aliasing" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    const tmp_path = "test_actions_split_sync.txt";
+    var wtmp: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(wtmp[0..], tmp_path);
+    defer _ = platform.deleteFile(@ptrCast(&wtmp));
+    try t.expect(platform.writeSmallFile(@ptrCast(&wtmp), "line1\r\nline2\r\n"));
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        for (a.workspace.slots.items, 0..) |slot, i| {
+            var seen_buf = false;
+            for (a.workspace.slots.items[0..i]) |prev| {
+                if (prev.buffer == slot.buffer) {
+                    seen_buf = true;
+                    break;
+                }
+            }
+            slot.editor.deinit();
+            alloc.destroy(slot.editor);
+            if (!seen_buf) {
+                slot.buffer.deinit();
+                alloc.destroy(slot.buffer);
+            }
+            if (slot.path) |p| alloc.free(p);
+        }
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+        editor_manager.freeClosedPaths(a);
+    }
+
+    const bp = try alloc.create(Buffer);
+    bp.* = try Buffer.init(alloc, "initial\n");
+    const ep = try alloc.create(Editor);
+    ep.* = Editor.init(alloc, bp);
+    const p0 = try alloc.dupe(u8, tmp_path);
+    try a.workspace.slots.append(alloc, .{
+        .buffer = bp,
+        .editor = ep,
+        .path = p0,
+        .had_crlf = false,
+        .mtime = platform.fileMtime(@ptrCast(&wtmp)),
+    });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.renderer.line_height = 20.0;
+    a.window.client_w = 800;
+    a.window.client_h = 600;
+    editor_manager.activatePane(a, 0);
+
+    // Split pane: 2 panes, 2 slots sharing the same *Buffer.
+    execute(a, .split_right);
+    try t.expectEqual(@as(usize, 2), a.layout.panes.items.len);
+    try t.expectEqual(@as(usize, 2), a.workspace.slots.items.len);
+    try t.expectEqual(a.workspace.slots.items[0].buffer, a.workspace.slots.items[1].buffer);
+
+    // convert_buffer_to_crlf / lf syncs had_crlf + dirty across siblings.
+    execute(a, .convert_buffer_to_crlf);
+    try t.expect(a.workspace.slots.items[0].had_crlf);
+    try t.expect(a.workspace.slots.items[1].had_crlf);
+    try t.expect(a.workspace.slots.items[0].editor.dirty);
+    try t.expect(a.workspace.slots.items[1].editor.dirty);
+
+    execute(a, .convert_buffer_to_lf);
+    try t.expect(!a.workspace.slots.items[0].had_crlf);
+    try t.expect(!a.workspace.slots.items[1].had_crlf);
+    try t.expect(a.workspace.slots.items[0].editor.dirty);
+    try t.expect(a.workspace.slots.items[1].editor.dirty);
+
+    // reload_from_disk syncs dirty=false, had_crlf=true (disk file is CRLF), encoding, mtime.
+    execute(a, .reload_from_disk);
+    try t.expect(!a.workspace.slots.items[0].editor.dirty);
+    try t.expect(!a.workspace.slots.items[1].editor.dirty);
+    try t.expect(a.workspace.slots.items[0].had_crlf);
+    try t.expect(a.workspace.slots.items[1].had_crlf);
+    try t.expectEqual(a.workspace.slots.items[0].encoding, a.workspace.slots.items[1].encoding);
+    try t.expectEqual(a.workspace.slots.items[0].mtime, a.workspace.slots.items[1].mtime);
+
+    // delete_current_file clears path & mtime across ALL sibling slots.
+    execute(a, .delete_current_file);
+    try t.expect(a.workspace.slots.items[0].path == null);
+    try t.expect(a.workspace.slots.items[1].path == null);
+    try t.expect(a.workspace.slots.items[0].mtime == null);
+    try t.expect(a.workspace.slots.items[1].mtime == null);
+
+    // Ctrl+W (.close_editor) in 2nd split pane removes the redundant pane instead of aliasing slot 0.
+    execute(a, .close_editor);
+    try t.expectEqual(@as(usize, 1), a.layout.panes.items.len);
+    try t.expectEqual(@as(usize, 0), a.layout.active_pane);
+    try t.expectEqual(@as(usize, 0), a.layout.panes.items[0].editor_idx);
+    try t.expectEqual(@as(usize, 1), a.workspace.slots.items.len);
 }
 
 test {
