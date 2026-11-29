@@ -212,7 +212,7 @@ pub fn finishBuild(a: *App, hwnd: w.HWND) void {
     a.build.error_idx = 0;
     // Opt-in diagnostics (FOCUSZ_TRACE): the controlled driver asserts the
     // whole build lifecycle on this line instead of guessing from pixels.
-    @import("render.zig").trace("build done exit={d} errors={d} bytes={d}", .{
+    platform.trace("build done exit={d} errors={d} bytes={d}", .{
         exit_code,
         a.build.error_count,
         a.build.text.len,
@@ -257,7 +257,7 @@ pub fn gotoBuildError(a: *App, hwnd: w.HWND, forward: bool) void {
     const err = a.build.errors[a.build.error_idx];
     // Opt-in diagnostics (FOCUSZ_TRACE): exact error-navigation evidence (the
     // pixel effect is only a caret move when the target file is already open).
-    @import("render.zig").trace("build error jump file={s} line={d} idx={d}/{d}", .{
+    platform.trace("build error jump file={s} line={d} idx={d}/{d}", .{
         err.file,
         err.line,
         a.build.error_idx,

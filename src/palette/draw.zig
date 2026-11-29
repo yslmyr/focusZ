@@ -5,16 +5,15 @@
 const std = @import("std");
 const num = @import("../num.zig");
 const commands = @import("../commands.zig");
-const pal = @import("../palette.zig");
-const Palette = pal.Palette;
+const types = @import("types.zig");
 const render = @import("../render.zig");
 const w = @import("../c.zig").w;
 const platform = @import("../platform/mod.zig");
-const shadow_margin = Palette.shadow_margin;
-const shadow_steps = Palette.shadow_steps;
-const shadow_peak_alpha = Palette.shadow_peak_alpha;
-const content_radius = Palette.content_radius;
-const list_cap = Palette.list_cap;
+const shadow_margin = types.shadow_margin;
+const shadow_steps = types.shadow_steps;
+const shadow_peak_alpha = types.shadow_peak_alpha;
+const content_radius = types.content_radius;
+const list_cap = types.list_cap;
 
 fn drawText(r: *render.Renderer, s: []const u8, x: f32, y: f32, brush: ?render.Brush) void {
     _ = r.drawText(s, x, y, brush);
@@ -55,7 +54,7 @@ fn commandDisplayName(cmd: commands.Command) []const u8 {
 
 /// Prompt of the input row (paint draws it, inputCaretPos measures it):
 /// one table, so the caret the IME follows is the caret that is painted.
-pub fn promptText(self: *const Palette) []const u8 {
+pub fn promptText(self: anytype) []const u8 {
     const i18n = @import("../i18n.zig");
     return switch (self.mode) {
         .commands => "\u{276F} ",
@@ -71,16 +70,16 @@ pub fn promptText(self: *const Palette) []const u8 {
 
 /// Selectable row height: one text line plus breathing room top/bottom —
 /// rows at exactly line_height looked cramped for a pointer target.
-pub fn rowHeight(self: *Palette) f32 {
+pub fn rowHeight(self: anytype) f32 {
     return self.renderer.line_height + 12.0 * self.renderer.dpi_scale;
 }
 
 /// Window-coordinate inset where the opaque panel starts (shadow margin).
-pub fn contentInset(self: *Palette) f32 {
+pub fn contentInset(self: anytype) f32 {
     return shadow_margin * self.renderer.dpi_scale;
 }
 
-pub fn paint(self: *Palette, hdc: w.HDC) void {
+pub fn paint(self: anytype, hdc: w.HDC) void {
     const size = self.clientSize() orelse return;
     const wpx: i32 = size.w;
     const hpx: i32 = size.h;
@@ -249,12 +248,12 @@ pub fn paint(self: *Palette, hdc: w.HDC) void {
             // truncation): clip r.text on a code-point boundary instead
             // of dropping the whole row's text.
             const label = std.fmt.bufPrint(&row_buf, "{s}:{d}: {s}", .{ pathTail(r.file), r.line, r.text }) catch blk: {
-                // Reuse notify.truncateCodepoint: the hand-rolled bound
+                // Reuse wchar.truncateUtf8: the hand-rolled bound
                 // check here inspected the INCLUDED byte (the same bug
                 // shape notify already fixed) and could emit an invalid
                 // UTF-8 tail into the renderer's unreachable walker.
                 const plen = (std.fmt.bufPrint(&row_buf, "{s}:{d}: ", .{ pathTail(r.file), r.line }) catch continue).len;
-                const tlen = @import("../notify.zig").truncateCodepoint(r.text, row_buf.len - plen);
+                const tlen = @import("../wchar.zig").truncateUtf8(r.text, row_buf.len - plen);
                 if (tlen == 0) continue;
                 @memcpy(row_buf[plen..][0..tlen], r.text[0..tlen]);
                 break :blk row_buf[0 .. plen + tlen];

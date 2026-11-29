@@ -66,7 +66,7 @@ pub const Diag = struct {
 /// Per-document diagnostics slot (single consumer: the UI drains with
 /// takeDiagnostics; the reader thread overwrites wholesale under the lock).
 pub const DocDiags = struct {
-    path: [521:0]u8 = @splat(0), // utf-8 file path
+    path: [2048:0]u8 = @splat(0), // utf-8 file path
     path_len: u16 = 0,
     version: i64 = 0,
     count: u16 = 0,
@@ -102,7 +102,7 @@ pub const Client = struct {
 
     /// Definition answer slots (kind-tagged id 2000-2999).
     def_found: bool = false,
-    def_path: [521:0]u8 = @splat(0),
+    def_path: [2048:0]u8 = @splat(0),
     def_line: u32 = 0,
     def_col: u32 = 0,
     def_serial: u64 = 0,
@@ -134,7 +134,7 @@ pub const Client = struct {
     splitter: protocol.FrameSplitter = .{},
 
     const DocVersion = struct {
-        path: [521:0]u8 = @splat(0),
+        path: [2048:0]u8 = @splat(0),
         len: u16 = 0,
         version: i64 = 0,
         stamp: u64 = 0,
@@ -199,7 +199,7 @@ pub const Client = struct {
 
         var abs_buf: [2048]u8 = undefined;
         const root_abs = absPathInto(root_dir, &abs_buf) orelse return error.BadRoot;
-        var uri_buf: [1024]u8 = undefined;
+        var uri_buf: [6200]u8 = undefined;
         const root_uri = protocol.pathToUri(root_abs, &uri_buf) orelse return error.BadRoot;
 
         const init_id = self.takeId();
@@ -289,17 +289,18 @@ pub const Client = struct {
     }
 
     /// Orderly shutdown: request -> exit -> terminate (TTextEditor's
-    /// three-stage ladder, compressed). Idempotent.
+    /// three-stage ladder, compressed). Capped at 500ms graceful + 200ms
+    /// post-kill wait so 4 hung servers never stall UI teardown for 16s (P2-17).
+    /// Idempotent.
     pub fn stop(self: *Client) void {
         const st = self.state.load(.acquire);
         if (st == .stopped and self.reader == null) return;
         if (st != .stopped) {
             _ = self.requestNoWait("shutdown", "{}");
             _ = self.notifyRaw("exit", "{}");
-            if (!platform.waitProcess(&self.proc, 3000)) {
-                if (!platform.waitProcess(&self.proc, 1000)) {
-                    platform.terminateProcess(&self.proc);
-                }
+            if (!platform.waitProcess(&self.proc, 500)) {
+                platform.terminateProcess(&self.proc);
+                _ = platform.waitProcess(&self.proc, 200);
             }
         }
         if (self.reader) |t| {
@@ -387,7 +388,7 @@ pub const Client = struct {
     pub fn documentOpened(self: *Client, path: []const u8, language_id: []const u8, text: []const u8) !void {
         var abs_buf: [2048]u8 = undefined;
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
-        var uri_buf: [1024]u8 = undefined;
+        var uri_buf: [6200]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
 
         // Pre-prepare opened_paths entry so post-send OOM cannot skip recording didOpen.
@@ -487,7 +488,7 @@ pub const Client = struct {
     pub fn documentChanged(self: *Client, path: []const u8, text: []const u8) !void {
         var abs_buf: [2048]u8 = undefined;
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
-        var uri_buf: [1024]u8 = undefined;
+        var uri_buf: [6200]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
         const ver: i64 = blk: {
             platform.acquireSrwLockExclusive(&self.out_lock);
@@ -529,7 +530,7 @@ pub const Client = struct {
     pub fn documentClosed(self: *Client, path: []const u8) !void {
         var abs_buf: [2048]u8 = undefined;
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
-        var uri_buf: [1024]u8 = undefined;
+        var uri_buf: [6200]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
         self.clearVersionSlot(path_abs); // absolute key (P0-4)
 
@@ -574,7 +575,7 @@ pub const Client = struct {
     fn positionRequest(self: *Client, serial: u64, method: []const u8, path: []const u8, line: u32, col_utf16: u32) !void {
         var abs_buf: [2048]u8 = undefined;
         const path_abs = absPathInto(path, &abs_buf) orelse return error.BadPath;
-        var uri_buf: [1024]u8 = undefined;
+        var uri_buf: [6200]u8 = undefined;
         const uri = protocol.pathToUri(path_abs, &uri_buf) orelse return error.BadPath;
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
@@ -805,7 +806,7 @@ pub const Client = struct {
         if (id >= 2000 and id < 3000) {
             // Definition answer: Location | Location[] | LocationLink[] —
             // take the FIRST location, store (path, line, utf16 col).
-            var path_buf: [521:0]u8 = @splat(0);
+            var path_buf: [2048:0]u8 = @splat(0);
             var line: u32 = 0;
             var col: u32 = 0;
             var found = false;
@@ -900,7 +901,7 @@ pub const Client = struct {
 
     /// Parse the definition result's FIRST location from any of the three
     /// legal shapes (Location, Location[], LocationLink[]).
-    fn extractFirstLocation(res: std.json.Value, path_buf: *[521:0]u8, out_line: *u32, out_col: *u32) bool {
+    fn extractFirstLocation(res: std.json.Value, path_buf: *[2048:0]u8, out_line: *u32, out_col: *u32) bool {
         const proto = @import("protocol.zig");
         var loc: ?std.json.ObjectMap = null;
         switch (res) {
@@ -1012,7 +1013,7 @@ pub const Client = struct {
         if (p != .object) return;
         const uri_v = p.object.get("uri") orelse return;
         if (uri_v != .string) return;
-        var pbuf: [512]u8 = undefined;
+        var pbuf: [2048]u8 = undefined;
         const path = protocol.uriToPath(uri_v.string, &pbuf) orelse return;
 
         var doc: DocDiags = .{};
@@ -1149,7 +1150,7 @@ pub const Client = struct {
     pub fn takeDefinition(self: *Client, serial: u64, out_path: []u8, out_line: *u32, out_col: *u32) bool {
         platform.acquireSrwLockExclusive(&self.out_lock);
         defer platform.releaseSrwLockExclusive(&self.out_lock);
-        if (!self.def_found or self.def_serial != serial) return false;
+        if (out_path.len == 0 or !self.def_found or self.def_serial != serial) return false;
         const n = @min(std.mem.sliceTo(&self.def_path, 0).len, out_path.len - 1);
         @memcpy(out_path[0..n], self.def_path[0..n]);
         out_path[n] = 0;
@@ -1393,4 +1394,78 @@ test "lsp client: opened_paths tracks >8 live docs and deinit frees unconsumed c
     defer c_err.deinit();
     try std.testing.expectError(error.BadRoot, c_err.start("nonexistent.exe", &bad_root, null, 0));
     try std.testing.expectEqual(State.stopped, c_err.getState());
+}
+
+test "P2-17: handleDiagnostics, DocVersion, and definition preserve >600-byte paths without truncation" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var sink: std.ArrayListUnmanaged(u8) = .empty;
+    defer sink.deinit(alloc);
+
+    var c = Client.init(alloc);
+    defer c.deinit();
+    c.test_out = &sink;
+    c.state.store(.running, .release);
+
+    var path_arr: [700]u8 = undefined;
+    const prefix = "C:\\long_workspace\\";
+    @memcpy(path_arr[0..prefix.len], prefix);
+    var pos: usize = prefix.len;
+    while (pos + 24 < 660) {
+        const seg = "nested_directory_level_\\";
+        @memcpy(path_arr[pos..][0..seg.len], seg);
+        pos += seg.len;
+    }
+    const tail = "module.ts";
+    @memcpy(path_arr[pos..][0..tail.len], tail);
+    pos += tail.len;
+    const long_path = path_arr[0..pos];
+    try t.expect(long_path.len > 600);
+
+    try c.documentOpened(long_path, "typescript", "const x = 1;");
+    try c.documentChanged(long_path, "const x = 2;"); // version 2
+    try t.expect(c.knowsDocument(long_path));
+    try t.expectEqual(@as(?i64, 2), c.knownDocVersion(long_path));
+
+    var uri_buf: [2048]u8 = undefined;
+    const uri = protocol.pathToUri(long_path, &uri_buf).?;
+
+    // Stale version 1 diagnostic for >600-byte path must still be filtered out.
+    var msg_buf: [4096]u8 = undefined;
+    const stale_msg = try std.fmt.bufPrint(
+        &msg_buf,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":1,\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":1}}}},\"severity\":1,\"message\":\"stale\"}}]}}}}",
+        .{uri},
+    );
+    c.handleMessage(stale_msg);
+    var diags: DocDiags = .{};
+    try t.expect(!c.takeDiagnostics(long_path, &diags));
+
+    // Fresh version 2 diagnostic preserves the full >600-byte path and message.
+    const fresh_msg = try std.fmt.bufPrint(
+        &msg_buf,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":6}},\"end\":{{\"line\":0,\"character\":7}}}},\"severity\":2,\"message\":\"long path ok\"}}]}}}}",
+        .{uri},
+    );
+    c.handleMessage(fresh_msg);
+    try t.expect(c.takeDiagnostics(long_path, &diags));
+    try t.expectEqualStrings(long_path, diags.pathSlice());
+    try t.expectEqual(@as(u16, 1), diags.count);
+    try t.expectEqualStrings("long path ok", diags.diags[0].msg[0..diags.diags[0].msg_len]);
+
+    // Definition response for >600-byte path also round-trips without truncation.
+    const def_msg = try std.fmt.bufPrint(
+        &msg_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2001,\"result\":{{\"uri\":\"{s}\",\"range\":{{\"start\":{{\"line\":3,\"character\":4}},\"end\":{{\"line\":3,\"character\":8}}}}}}}}",
+        .{uri},
+    );
+    c.handleMessage(def_msg);
+    var out_path: [2048]u8 = @splat(0);
+    var out_line: u32 = 0;
+    var out_col: u32 = 0;
+    try t.expect(c.takeDefinition(2001, &out_path, &out_line, &out_col));
+    const got_len = std.mem.indexOfScalar(u8, &out_path, 0) orelse out_path.len;
+    try t.expectEqualStrings(long_path, out_path[0..got_len]);
+    try t.expectEqual(@as(u32, 3), out_line);
+    try t.expectEqual(@as(u32, 4), out_col);
 }

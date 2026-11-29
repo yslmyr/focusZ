@@ -10,7 +10,6 @@ const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const Editor = @import("../editor.zig").Editor;
 const viewport = @import("../viewport.zig");
-const render = @import("../render.zig");
 const highlight = @import("../highlight.zig");
 const caret = @import("caret.zig");
 const prim = @import("primitives.zig");
@@ -34,9 +33,7 @@ const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
 const strip_lang_mix: u64 = 0xD6E8FEB86659FD93;
 const strip_seg_mix: u64 = 0x9E3779B97F4A7C15;
 const strip_width_mix: u64 = 0xC2B2AE3D27D4EB4F;
-pub fn replace_prompt() []const u8 {
-    return i18n.t(.p_replace);
-}
+pub const replace_prompt = caret.replace_prompt;
 
 /// FNV-1a 64 over bytes — strip cache key base. One implementation lives in
 /// render/hash.zig now (the measure cache used to carry a second copy over
@@ -508,7 +505,7 @@ pub fn drawPaneBody(a: *App, active: bool) void {
         const first = @min(a.workspace.editor.viewport.scroll_line, lines -| 1);
         const want_last = a.workspace.editor.viewport.scroll_line + draw_rows;
         const last = if (want_last == 0) 0 else @min(want_last - 1, lines -| 1);
-        render.trace("pane draw first={d} last={d} lines={d} rows={d} extra={d} scroll_line={d} yoff={d:.3} band={s} pane_h={d:.2} lh={d:.3}", .{
+        platform.trace("pane draw first={d} last={d} lines={d} rows={d} extra={d} scroll_line={d} yoff={d:.3} band={s} pane_h={d:.2} lh={d:.3}", .{
             first,
             last,
             lines,

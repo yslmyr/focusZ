@@ -13,7 +13,6 @@ const platform = @import("../platform/mod.zig");
 const i18n = @import("../i18n.zig");
 const num = @import("../num.zig");
 const SmallBuf = @import("../small_buf.zig").SmallBuf;
-const render = @import("../render.zig");
 const editor = @import("../editor.zig");
 const Editor = editor.Editor;
 const commands = @import("../commands.zig");
@@ -88,7 +87,7 @@ pub fn handleText(a: *App, cp: u16) bool {
             // combined codepoint) and that the buffer really grew by the UTF-8
             // length of that codepoint.
             const full_cp = std.unicode.utf8Decode(s) catch 0xFFFD;
-            @import("../render.zig").trace("text_input cp=0x{X} bytes={d} cursor={d}", .{
+            platform.trace("text_input cp=0x{X} bytes={d} cursor={d}", .{
                 full_cp,
                 s.len,
                 a.workspace.editor.focusCursor().cursor,

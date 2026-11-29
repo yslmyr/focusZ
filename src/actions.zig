@@ -9,7 +9,6 @@
 
 const std = @import("std");
 
-const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
@@ -99,18 +98,19 @@ fn pathsEqualCaseInsensitive(a_path: []const u8, b_path: []const u8) bool {
 }
 
 // ---- interface language (i18n): apply + persist (focused.lang follows
-// the focused.theme convention — exe/CWD-relative, tiny, parse-tolerant).
+// the focused.theme convention — exe-dir-relative (P2-8), tiny, parse-tolerant).
 pub fn saveUiLangPref(s: i18n.Setting) void {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], i18n.pref_file) catch return;
+    var path_buf: [1024 * 3]u8 = undefined;
+    const pref_path = editor_manager.exeRelativePathBuf(&path_buf, i18n.pref_file);
+    var wname: [1024:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], pref_path) catch return;
     _ = platform.writeSmallFile(@ptrCast(&wname), i18n.settingBytes(s));
 }
 
 /// Startup preference; null keeps the default (system language).
+/// Reads `<exe_dir>\focused.lang`, falling back to CWD `focused.lang` (P2-8).
 pub fn loadUiLangPref(allocator: std.mem.Allocator) ?i18n.Setting {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], i18n.pref_file) catch return null;
-    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
+    const content = editor_manager.loadExeRelativeFile(allocator, i18n.pref_file) orelse return null;
     defer allocator.free(content);
     return i18n.parseSetting(content);
 }
@@ -164,7 +164,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
     // Opt-in diagnostics (FOCUSZ_TRACE): one line per executed command. The
     // controlled driver asserts on this for keys whose effect is not a pixel
     // change (F8/Shift-F8 error navigation with no error list yet).
-    render.trace("action {s}", .{@tagName(action)});
+    platform.trace("action {s}", .{@tagName(action)});
     const hwnd = a.window.hwnd;
     // Shift comes from the event that triggered the command (P2b-2): the
     // dispatcher installs the triggering event's modifiers on a.input before
@@ -208,6 +208,8 @@ pub fn execute(a: *App, action: commands.CommandId) void {
         .reload_workspace => {
             search.freeSearchCache(a);
             search.startRefreshFileListAsync(a, false);
+            @import("config.zig").loadConfig(a);
+            @import("lsp/manager.zig").onProjectSwitch(a);
         },
         .choose_theme => {
             theme_manager.refreshThemeList(
@@ -217,9 +219,10 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             a.palette.open(.themes);
         },
         .edit_current_theme => {
-            // Open every available theme (focus opens the ACTIVE one; we have
-            // no persistent theme setting yet, so offer the first found).
-            if (a.themes.list.len > 0) editor_manager.openFile(a, a.themes.list[0]) catch |err| reportOpenErr(a, "edit_current_theme", err);
+            if (theme_manager.resolveCurrentThemePath(a, a.allocator)) |path| {
+                defer a.allocator.free(path);
+                editor_manager.openFile(a, path) catch |err| reportOpenErr(a, "edit_current_theme", err);
+            }
         },
         .choose_language => a.palette.open(.languages),
         .choose_interface_language => a.palette.open(.ui_langs),
@@ -743,7 +746,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
             // always fails, so the command silently did nothing.
             editor_manager.newUntitledBuffer(a) catch |err| reportEditErr(a, "newUntitledBuffer", err);
         },
-        .cursor_go_back => @import("history.zig").goBack(a, hwnd),
+        .cursor_go_back => editor_manager.goBack(a, hwnd),
         .lsp_goto_definition => @import("lsp/manager.zig").requestDefinition(a),
         .lsp_completion_trigger => @import("lsp/manager.zig").requestCompletion(a),
         .lsp_hover => {
@@ -765,7 +768,7 @@ pub fn execute(a: *App, action: commands.CommandId) void {
                 // Best-effort: hover tooltip is advisory; omit on transport/OOM failure.
             };
         },
-        .cursor_go_forward => @import("history.zig").goForward(a, hwnd),
+        .cursor_go_forward => editor_manager.goForward(a, hwnd),
         .go_to_previous_buffer => editor_manager.activateBuffer(a, (a.workspace.active + a.workspace.slots.items.len - 1) % a.workspace.slots.items.len),
         .go_to_next_buffer => editor_manager.activateBuffer(a, (a.workspace.active + 1) % a.workspace.slots.items.len),
         .toggle_line_wrap => {
@@ -1463,4 +1466,5 @@ test "P1-1 and P2-6: split actions sync metadata/dirty and close_editor avoids p
 
 test {
     _ = @import("overlay.zig");
+    _ = @import("theme_manager.zig");
 }

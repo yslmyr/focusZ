@@ -3,7 +3,6 @@
 const std = @import("std");
 
 const num = @import("num.zig");
-const render = @import("render.zig");
 const Editor = @import("editor.zig").Editor;
 const build = @import("build_system.zig");
 const theme = @import("theme.zig");
@@ -328,7 +327,7 @@ pub const wrapSegmentsInto = viewport.wrapSegmentsInto;
 
 /// Integer client pixel position (what IMM takes; see caretOrigin).
 /// Prompt of the REPLACE row (the second, stacked bar of the replace overlay).
-pub const replace_prompt = pane.replace_prompt;
+pub const replace_prompt = caret.replace_prompt;
 
 const gutter_strip_salt: u64 = 0xAB1749C6D3F7A115;
 

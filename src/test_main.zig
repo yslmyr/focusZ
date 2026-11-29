@@ -1083,14 +1083,14 @@ test "navigation history: jump anchors, thresholds, edit shift, back/forward acr
     // Deterministically: walk lands on the first entry whose (slot,line)
     // differs; from line 2 that is the line-12 anchor.
 
-    hist.goBack(a, null);
+    editor_manager.goBack(a, null);
     try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.primary().cursor);
     // and back again to the line-2 anchor.
-    hist.goBack(a, null);
+    editor_manager.goBack(a, null);
     try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.primary().cursor);
 
     // goForward returns to line 12.
-    hist.goForward(a, null);
+    editor_manager.goForward(a, null);
     try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.primary().cursor);
 
     // Cross-buffer: anchor buffer1's line 12, switch to buffer 2, land on
@@ -1102,10 +1102,10 @@ test "navigation history: jump anchors, thresholds, edit shift, back/forward acr
     edB.setSinglePos(a.workspace.buffer.lineColToByte(2, 0));
     hist.pushCurrentBeforeJump(a); // anchor = buffer2 line 2
     edB.setSinglePos(a.workspace.buffer.lineColToByte(0, 0));
-    hist.goBack(a, null); // first hop: buffer2 line 2 (the anchor above us)
+    editor_manager.goBack(a, null); // first hop: buffer2 line 2 (the anchor above us)
     try std.testing.expectEqual(@as(usize, 1), a.workspace.active);
     try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(2, 0)), a.workspace.editor.primary().cursor);
-    hist.goBack(a, null); // second hop: cross back to buffer 1, line 12
+    editor_manager.goBack(a, null); // second hop: cross back to buffer 1, line 12
     try std.testing.expectEqual(@as(usize, 0), a.workspace.active);
     try std.testing.expectEqual(@as(usize, a.workspace.buffer.lineColToByte(12, 0)), a.workspace.editor.primary().cursor);
 }
@@ -1141,12 +1141,12 @@ test "navigation history: a frame-tick update after goBack keeps goForward alive
     try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor).line);
 
     // The user goes back to line 0, and THE SAME FRAME's tick runs.
-    hist.goBack(a, null);
+    editor_manager.goBack(a, null);
     try std.testing.expectEqual(@as(usize, 0), a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor).line);
     hist.update(a); // the frame tick — must not touch the forward tail
 
     // goForward is alive: back to line 10.
-    hist.goForward(a, null);
+    editor_manager.goForward(a, null);
     try std.testing.expectEqual(@as(usize, 10), a.workspace.buffer.byteToLineCol(a.workspace.editor.primary().cursor).line);
 }
 
@@ -1181,7 +1181,17 @@ test "watcher flags the search cache stale; next keystroke rebuilds" {
     a.build.out.clearRetainingCapacity();
     a.build.out.appendSlice(alloc, "newmarker\n") catch unreachable;
     a.build.text = a.build.out.items;
+    const RefreshHost = struct {
+        fn call(h: *anyopaque) void {
+            const host_app: *App = @ptrCast(@alignCast(h));
+            if (host_app.search.cache_stale) {
+                host_app.search.cache_stale = false;
+                @import("search.zig").buildSearchCache(host_app);
+            }
+        }
+    };
     a.palette.host = a;
+    a.palette.refresh_search_cache = RefreshHost.call;
     a.palette.run_search = null; // rebuild path is what we assert; scanning via runSearch directly below
     a.palette.rerunSearch();
     try std.testing.expect(!a.search.cache_stale); // consumed
@@ -1213,11 +1223,13 @@ test "session crash net: dirty gates, 5s throttle, clean workspace never writes"
     try app_local.workspace.slots.append(alloc, .{ .buffer = &buffer, .editor = &editor });
     defer app_local.workspace.slots.deinit(alloc);
 
-    // Preserve any existing focused.session in CWD so running tests never
+    // Preserve any existing session file so running tests never
     // destroys or leaves behind the user's real session file (P2-38).
     const file_io = @import("file_io.zig");
-    var wname: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(wname[0..], "focused.session");
+    const sp = try editor_manager.sessionFilePath(alloc);
+    defer alloc.free(sp);
+    var wname: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(wname[0..], sp);
     const existed_before = platform.fileExists(&wname);
     const saved_session: ?[]u8 = if (existed_before)
         try file_io.loadFile(alloc, @ptrCast(&wname))
@@ -1683,7 +1695,7 @@ test "lsp acceptCompletion replaces prefix across all cursors in 1 undo step" {
     a.compl_labels[0] = "print";
     a.compl_path_len = 0;
 
-    @import("lsp/manager.zig").acceptCompletion(a, null);
+    @import("lsp/actions.zig").acceptCompletion(a, null);
     var out: [64]u8 = undefined;
     try std.testing.expectEqualStrings("print + print + print", buffer.copyRange(0, buffer.len, &out));
     try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
@@ -3050,10 +3062,7 @@ test "Phase 0 regression: LSP Client.diags is zero-initialized and viewport clam
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
-        if (a.layout.wrap_first_row.len > 0) {
-            std.heap.page_allocator.free(a.layout.wrap_first_row);
-            a.layout.wrap_first_row = &.{};
-        }
+        viewport.freeWrapTables(a);
         a.workspace.slots.deinit(alloc);
         a.layout.panes.deinit(alloc);
         a.deferred.deinit(alloc);
@@ -3715,4 +3724,35 @@ test "P1-9: WindowChrome.in_size_move disables WM_PAINT main-pump deferral durin
     try std.testing.expect(!shouldDefer(a));
     a.window.in_main_pump = true;
     try std.testing.expect(shouldDefer(a));
+}
+
+test "P2-12: flushPendingModalEvents holds latched flags during modal dialog and drains after exit" {
+    const alloc = std.testing.allocator;
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+
+    // While a native Win32 modal dialog runs its nested message loop,
+    // flushPendingModalEvents must NOT clear or dispatch any latched events.
+    a.window.in_modal_dialog = true;
+    a.window.pending_modal_load_done = true;
+    a.window.pending_modal_build_done = true;
+    a.window.pending_modal_watch = true;
+    a.window.pending_modal_lsp = true;
+    a.search.cache_stale = false;
+    main.flushPendingModalEvents(a);
+    try std.testing.expect(a.window.pending_modal_load_done);
+    try std.testing.expect(a.window.pending_modal_build_done);
+    try std.testing.expect(a.window.pending_modal_watch);
+    try std.testing.expect(a.window.pending_modal_lsp);
+    try std.testing.expect(!a.search.cache_stale);
+
+    // Once the modal dialog exits, flushing drains latched watch + lsp flags.
+    a.window.in_modal_dialog = false;
+    a.window.pending_modal_load_done = false;
+    a.window.pending_modal_build_done = false;
+    main.flushPendingModalEvents(a);
+    try std.testing.expect(!a.window.pending_modal_watch);
+    try std.testing.expect(!a.window.pending_modal_lsp);
+    try std.testing.expect(a.search.cache_stale);
 }

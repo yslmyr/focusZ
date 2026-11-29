@@ -7,10 +7,9 @@ const num = @import("../num.zig");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const viewport = @import("../viewport.zig");
-const confirm_mod = @import("../widgets/confirm.zig");
+const confirm_mod = @import("../confirm_dialog.zig");
 const overlay_mod = @import("../overlay.zig");
 const prim = @import("primitives.zig");
-const widgets_build_panel = @import("../widgets/build_panel.zig");
 const statusBarHeight = viewport.statusBarHeight;
 const lineHeight = viewport.lineHeight;
 const gutterWidth = viewport.gutterWidth;
@@ -27,8 +26,8 @@ const activePaneYOff = viewport.activePaneYOff;
 pub const ConfirmRect = struct { x: f32, y: f32, w: f32, h: f32 };
 
 pub fn paintBuildPanel(a: *App, wpx: i32, hpx: i32) void {
-    _ = hpx; // geometry comes from build_panel.rect() (single source with the hit test)
-    const rect = widgets_build_panel.rect(a);
+    _ = hpx; // geometry comes from viewport.buildPanelRect() (single source with the hit test)
+    const rect = viewport.buildPanelRect(a);
     const ph = rect.h;
     const py = rect.y;
     a.renderer.fillRect(rect.x, py, rect.w, ph, a.renderer.overlay_bg_brush);

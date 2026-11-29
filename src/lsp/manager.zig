@@ -14,10 +14,10 @@
 const std = @import("std");
 
 const app_mod = @import("../app.zig");
+const types = @import("types.zig");
 const client_mod = @import("client.zig");
 const platform = @import("../platform/mod.zig");
 const viewport = @import("../viewport.zig");
-const editor_manager = @import("../editor_manager.zig");
 const protocol = @import("protocol.zig");
 const w = @import("../c.zig").w;
 const i18n = @import("../i18n.zig");
@@ -32,20 +32,11 @@ pub const change_debounce_ms: u64 = 300;
 /// Max simultaneously running server processes (per (def,root) pairs).
 pub const max_servers: usize = 4;
 
-/// One language's server description. `command` is a full quoted-ready
-/// command line (the probe functions build it); `{TSSERVER}` inside it is
-/// substituted with the detected tsserver library path when present.
-pub const Definition = struct {
-    name: []const u8,
-    exts: []const []const u8,
-    language_id: []const u8,
-    command: []const u8,
-    /// Non-null: probe fn that may fill `extra_out` (e.g. the tsserver
-    /// library dir) — returned separately so initialize can route it into
-    /// initializationOptions.
-    detect: ?*const fn (cmd_out: []u8, extra_out: ?[]u8) ?[]const u8 = null,
-    init_options_key: ?[]const u8 = null, // e.g. "tsserver" -> {tsserver:{path:...}}
-};
+pub const Definition = types.Definition;
+pub const Server = types.Server;
+const cleanPathForCompare = types.cleanPathForCompare;
+const rootsEqual = types.rootsEqual;
+const isPathUnderRoot = types.isPathUnderRoot;
 
 /// Probe: pyright via the same volta/npm layout as TS (npm-global shim
 /// cannot be spawned directly on Windows — resolve node.exe + cli.js).
@@ -160,84 +151,6 @@ pub fn isTsPath(a: *App, path: []const u8) bool {
     return std.mem.eql(u8, d.name, "typescript");
 }
 
-fn cleanPathForCompare(raw: []const u8, buf: []u8) []const u8 {
-    var s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len == 0) return s;
-
-    var unc = false;
-    if (s.len >= 4 and (s[0] == '\\' or s[0] == '/') and (s[1] == '\\' or s[1] == '/') and s[2] == '?' and (s[3] == '\\' or s[3] == '/')) {
-        const rest = s[4..];
-        if (rest.len >= 4 and std.ascii.eqlIgnoreCase(rest[0..3], "UNC") and (rest[3] == '\\' or rest[3] == '/')) {
-            s = rest[4..];
-            unc = true;
-        } else {
-            s = rest;
-        }
-    }
-    if (!unc and s.len >= 2 and (s[0] == '\\' or s[0] == '/') and (s[1] == '\\' or s[1] == '/')) {
-        unc = true;
-    }
-    if (unc) {
-        var k: usize = 0;
-        while (k < s.len and (s[k] == '\\' or s[k] == '/')) : (k += 1) {}
-        s = s[k..];
-    }
-
-    var out_len: usize = 0;
-    if (unc) {
-        if (buf.len < 2) return s;
-        buf[0] = '\\';
-        buf[1] = '\\';
-        out_len = 2;
-    }
-    var prev_slash = false;
-    for (s) |ch| {
-        const c: u8 = if (ch == '/') '\\' else ch;
-        if (c == '\\') {
-            if (prev_slash) continue;
-            prev_slash = true;
-        } else {
-            prev_slash = false;
-        }
-        if (out_len >= buf.len) return s;
-        buf[out_len] = c;
-        out_len += 1;
-    }
-    if (!unc and out_len == 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
-        if (out_len < buf.len) {
-            buf[out_len] = '\\';
-            out_len += 1;
-        }
-    } else {
-        while (out_len > 1 and buf[out_len - 1] == '\\') {
-            if (!unc and out_len == 3 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') break;
-            if (unc and out_len == 2) break;
-            out_len -= 1;
-        }
-    }
-    return buf[0..out_len];
-}
-
-fn rootsEqual(a_path: []const u8, b_path: []const u8) bool {
-    var ba: [2048]u8 = undefined;
-    var bb: [2048]u8 = undefined;
-    const sa = cleanPathForCompare(a_path, &ba);
-    const sb = cleanPathForCompare(b_path, &bb);
-    if (sa.len == 0 or sb.len == 0) return false;
-    return std.ascii.eqlIgnoreCase(sa, sb);
-}
-
-fn isPathUnderRoot(path: []const u8, root: []const u8) bool {
-    var bp: [2048]u8 = undefined;
-    var br: [2048]u8 = undefined;
-    const sp = cleanPathForCompare(path, &bp);
-    const sr = cleanPathForCompare(root, &br);
-    if (sr.len == 0 or sp.len < sr.len) return false;
-    if (!std.ascii.eqlIgnoreCase(sp[0..sr.len], sr)) return false;
-    if (sp.len == sr.len) return true;
-    return sr[sr.len - 1] == '\\' or sp[sr.len] == '\\';
-}
-
 fn hasRootMarker(dir: []const u8) bool {
     const wchar_mod = @import("../wchar.zig");
     const markers = [_][]const u8{
@@ -263,22 +176,6 @@ fn hasRootMarker(dir: []const u8) bool {
     }
     return false;
 }
-
-/// One running server: which definition + what root it was started for.
-pub const Server = struct {
-    def: *const Definition,
-    root: [1024]u8 = undefined,
-    root_len: u16 = 0,
-    client: *client_mod.Client,
-
-    pub fn rootSlice(self: *const Server) []const u8 {
-        return self.root[0..self.root_len];
-    }
-
-    fn matches(self: *const Server, def: *const Definition, root: []const u8) bool {
-        return self.def == def and rootsEqual(self.rootSlice(), root);
-    }
-};
 
 /// Full buffer text into a fresh allocation (LSP sends whole documents).
 fn bufferText(a: *App, buf: *Buffer) ?[]u8 {
@@ -487,10 +384,12 @@ pub fn stopConfigServers(a: *App) void {
     }
 }
 
-/// Called from the 1s timer AND the WM notify: debounce flush, drain
-/// diagnostics into paintable state (lazy start happens in onOpen, which
-/// knows the language; the tick only flushes/serves already-seen languages).
-pub fn tick(a: *App) void {
+/// Called from `lsp/actions.zig`'s 1s timer AND WM notify: debounce flush,
+/// self-heal missed didOpen, and drain diagnostics/hover/completion into
+/// paintable state (definition landing lives in `lsp/actions.zig` via
+/// `pollDefinition` so `lsp/manager.zig` stays free of `editor_manager.zig`
+/// and `history.zig`).
+pub fn tickCore(a: *App) void {
     // Self-heal missed didOpen: argv-opened files (the first slot) bypass
     // editor_manager.openFile entirely, and any open racing window/server
     // creation silently drops the notification — either way the server
@@ -604,24 +503,35 @@ pub fn tick(a: *App) void {
                 }
             }
         }
-        // Definition harvest: jump when the answer matches the in-flight serial.
-        var def_path: [1024]u8 = undefined;
-        var def_line: u32 = 0;
-        var def_col: u32 = 0;
-        if (s.client.takeDefinition(a.lsp_def_req, &def_path, &def_line, &def_col)) {
-            a.lsp_def_req = 0;
-            const plen = std.mem.len(@as([*:0]const u8, @ptrCast(&def_path)));
-            jumpToDefinitionResult(a, def_path[0..plen], def_line, def_col);
-        } else if (a.lsp_def_req != 0 and s.client.defAnswerArrived(a.lsp_def_req)) {
-            // The server ANSWERED with no location: tell the user instead
-            // of silence (cold-start F12 felt completely dead).
-            a.lsp_def_req = 0;
-            a.notify.push(@import("../i18n.zig").t(.n_lsp_no_definition));
-        }
     }
     if (drained_any) {
         if (a.window.hwnd) |h| app_mod.invalidate(a, h);
     }
+}
+
+/// Drain any ready go-to-definition response matching `a.lsp_def_req`.
+/// Returns the byte length written into `path_buf` when a location was found,
+/// or `null` when still in flight or empty (pushing `n_lsp_no_definition` toast
+/// when the server explicitly answered with no location).
+pub fn pollDefinition(a: *App, path_buf: *[2048]u8, out_line: *u32, out_col16: *u32) ?usize {
+    if (a.lsp_def_req == 0) return null;
+    for (a.lsp_servers.items) |*s| {
+        var def_line: u32 = 0;
+        var def_col: u32 = 0;
+        if (s.client.takeDefinition(a.lsp_def_req, path_buf, &def_line, &def_col)) {
+            a.lsp_def_req = 0;
+            out_line.* = def_line;
+            out_col16.* = def_col;
+            return std.mem.indexOfScalar(u8, path_buf, 0) orelse path_buf.len;
+        } else if (a.lsp_def_req != 0 and s.client.defAnswerArrived(a.lsp_def_req)) {
+            // The server ANSWERED with no location: tell the user instead
+            // of silence (cold-start F12 felt completely dead).
+            a.lsp_def_req = 0;
+            a.notify.push(i18n.t(.n_lsp_no_definition));
+            return null;
+        }
+    }
+    return null;
 }
 
 /// Absolute comparison key for diagnostics lookups (review 2026-11-04
@@ -650,7 +560,7 @@ fn takeOne(a: *App, s: *Server, out: *client_mod.DocDiags) bool {
     return false;
 }
 
-fn pathLen(p: *const [521]u8) usize {
+fn pathLen(p: *const [2048]u8) usize {
     return std.mem.indexOfScalar(u8, p, 0) orelse p.len;
 }
 
@@ -769,14 +679,14 @@ pub fn onClose(a: *App, path: []const u8) void {
     }
 }
 
-fn isWordChar(c: u8) bool {
+pub fn isWordChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
         (c >= '0' and c <= '9') or c == '_' or c == '$';
 }
 
 /// The word being typed at the caret (backwards scan) into caller-supplied `out`.
 /// Empty when the caret is not in/after a word.
-fn currentWordPrefix(a: *App, out: []u8) []const u8 {
+pub fn currentWordPrefix(a: *App, out: []u8) []const u8 {
     const buf = a.workspace.buffer;
     const cur = a.workspace.editor.focusCursor().cursor;
     var start = cur;
@@ -832,7 +742,7 @@ fn fireCompletion(a: *App) void {
 
 /// True when the in-flight completion still belongs to the ACTIVE file
 /// (no tab switch since it fired).
-fn complBelongsToActive(a: *App, buf: []u8) bool {
+pub fn complBelongsToActive(a: *App, buf: []u8) bool {
     if (a.compl_path_len == 0) return true; // no request context: tolerate
     if (a.workspace.active >= a.workspace.slots.items.len) return false;
     const path = a.workspace.slots.items[a.workspace.active].path orelse return false;
@@ -845,76 +755,6 @@ fn complBelongsToActive(a: *App, buf: []u8) bool {
 pub fn requestCompletion(a: *App) void {
     fireCompletion(a);
     a.compl_retries = 2; // fresh USER trigger: up to two empty-answer retries
-}
-
-/// Accept the selected label: replace the word prefix across every cursor.
-pub fn acceptCompletion(a: *App, hwnd: @import("../c.zig").w.HWND) void {
-    if (!a.compl_open or a.compl_sel >= a.compl_count) return;
-    var ab: [2048]u8 = undefined;
-    if (!complBelongsToActive(a, &ab)) { // P1: never accept cross-file
-        closeCompletion(a, hwnd);
-        return;
-    }
-    const label = a.compl_labels[a.compl_sel];
-    const buf = a.workspace.buffer;
-    const ed = a.workspace.editor;
-    const all = ed.allCursors();
-    const n = all.len;
-    if (n == 0) {
-        closeCompletion(a, hwnd);
-        return;
-    }
-    const CursorEditPlan = @import("../editor.zig").CursorEditPlan;
-    var plans_stack: [64]CursorEditPlan = undefined;
-    var plans_heap: ?[]CursorEditPlan = null;
-    defer if (plans_heap) |h| ed.allocator.free(h);
-    const plans: []CursorEditPlan = if (n <= 64) plans_stack[0..n] else blk: {
-        plans_heap = ed.allocator.alloc(CursorEditPlan, n) catch {
-            closeCompletion(a, hwnd);
-            return;
-        };
-        break :blk plans_heap.?;
-    };
-    var g_start: usize = 0;
-    while (g_start < n) {
-        var cur_start = all[g_start].start();
-        while (cur_start > 0 and isWordChar(buf.at(cur_start - 1))) cur_start -= 1;
-        var cur_end = all[g_start].end();
-        var g_end = g_start + 1;
-        while (g_end < n) : (g_end += 1) {
-            var next_start = all[g_end].start();
-            while (next_start > 0 and isWordChar(buf.at(next_start - 1))) next_start -= 1;
-            const next_end = all[g_end].end();
-            const overlaps = (next_start < cur_end) or
-                (next_start == cur_end and (cur_start == cur_end or next_start == next_end));
-            if (!overlaps) break;
-            cur_start = @min(cur_start, next_start);
-            cur_end = @max(cur_end, next_end);
-        }
-        plans[g_start] = .{
-            .del_start = cur_start,
-            .del_end = cur_end,
-            .insert = label,
-            .new_cursor = cur_start + label.len,
-            .new_anchor = cur_start + label.len,
-        };
-        for (plans[g_start + 1 .. g_end]) |*noop| {
-            noop.* = .{
-                .del_start = cur_end,
-                .del_end = cur_end,
-                .insert = "",
-                .new_cursor = cur_end,
-                .new_anchor = cur_end,
-            };
-        }
-        g_start = g_end;
-    }
-    ed.applyEditAcrossCursors(buf, plans) catch |err| {
-        platform.trace("lsp acceptCompletion applyEditAcrossCursors failed: {}", .{err});
-        a.notify.push(i18n.t(.n_op_failed));
-    };
-    closeCompletion(a, hwnd);
-    editor_manager.afterEdit(a, hwnd);
 }
 
 /// Close the popup and release its label memory.
@@ -967,36 +807,6 @@ pub fn requestDefinition(a: *App) void {
     };
 }
 
-/// Land a definition answer: open the target file and jump to line/col.
-fn jumpToDefinitionResult(a: *App, path: []const u8, line: u32, col16: u32) void {
-    if (path.len == 0) return;
-    // P2-18: push return anchor BEFORE jumping so Alt+- / goBack returns here.
-    if (a.workspace.slots.items.len > 0) {
-        @import("../history.zig").pushCurrentBeforeJump(a);
-    }
-    editor_manager.openFile(a, path) catch return;
-    const buf = a.workspace.buffer;
-    const target_line = @min(line, buf.lineCount() -| 1);
-    const line_start = buf.lineColToByte(target_line, 0);
-    const line_len = buf.lineLenNoNewline(target_line);
-    var lb: SmallBuf(u8, 8192) = .{};
-    defer lb.deinit();
-    const content = buf.lineContentInto(target_line, &lb);
-    // UTF-16 units -> BYTE offset (review 2026-11-04 P0-1): the old call used
-    // byteToUtf16Units (the inverse), which happens to be the identity on
-    // ASCII lines but lands mid-multibyte-character on CJK/emoji lines.
-    // utf16UnitsToByte clamps past-EOL columns itself.
-    const col_byte = protocol.utf16UnitsToByte(content[0..@min(line_len, content.len)], col16);
-    viewport.jumpToLineNoAnchor(a, target_line);
-    a.workspace.editor.setSinglePos(line_start + col_byte);
-    // Ensure horizontal/wrapped cursor visibility after landing on target col (P2-18).
-    viewport.ensureCursorVisible(a);
-    if (a.window.hwnd) |h| {
-        editor_manager.updateTitle(a, h);
-        app_mod.invalidate(a, h);
-    }
-}
-
 /// Auto-complete trigger from the typing path: a word char or "." (after
 /// the caret) opens/refreshes the popup; anything else closes it. The
 /// server not running / non-LSP files are silent no-ops.
@@ -1012,12 +822,6 @@ pub fn onTextTyped(a: *App, cp: u16) void {
         return;
     }
     requestCompletion(a);
-}
-
-/// WM notify (diagnostics/hover arrived): drain now — keeps the UI
-/// responsive without waiting for the 1s tick.
-pub fn onNotify(a: *App) void {
-    tick(a);
 }
 
 /// Diagnostics for a path (for painting; null = none).
@@ -1086,12 +890,12 @@ test "lsp manager: QPC equality does not premature-flush and flushDidChange clea
     // Simulate tick running on the same QPC tick as onChange (lsp_pending_at == qpcNow() or slightly ahead).
     onChange(&a, "C:\\proj\\a.ts", &buf);
     a.lsp_pending_at = viewport.qpcNow() + a.qpc_freq; // strictly >= qpcNow()
-    tick(&a);
+    tickCore(&a);
     try std.testing.expect(a.lsp_pending_path_len > 0);
 
     // Once debounce expires with no available server (hwnd == null), flushDidChange must clear pending so it does not storm.
     a.lsp_pending_at = 0;
-    tick(&a);
+    tickCore(&a);
     try std.testing.expectEqual(@as(usize, 0), a.lsp_pending_path_len);
     try std.testing.expectEqual(@as(usize, 0), a.lsp_pending_buf.items.len);
 }
@@ -1147,7 +951,7 @@ test "lsp manager: onTextTyped and requestCompletion flush didChange before comp
     const cmp_pos = std.mem.indexOf(u8, sink.items, "\"method\":\"textDocument/completion\"") orelse return error.MissingCompletion;
     try std.testing.expect(chg_pos < cmp_pos);
 
-    // Deliver a matching completion response and harvest via tick (allocates compl_arena, checks prefix).
+    // Deliver a matching completion response and harvest via tickCore (allocates compl_arena, checks prefix).
     var msg_buf: [256]u8 = undefined;
     const msg = try std.fmt.bufPrint(
         &msg_buf,
@@ -1155,124 +959,80 @@ test "lsp manager: onTextTyped and requestCompletion flush didChange before comp
         .{a.compl_request_serial},
     );
     c.handleMessage(msg);
-    tick(&a);
+    tickCore(&a);
     try std.testing.expect(a.compl_open);
     try std.testing.expectEqual(@as(usize, 1), a.compl_count);
     try std.testing.expectEqualStrings("fooBar", a.compl_labels[0]);
     // shutdown frees a.compl_arena and destroys c without leaking.
 }
 
-test "lsp manager: overlapping multi-cursor acceptCompletion merges cleanly and undoes in 1 step" {
-    const alloc = std.testing.allocator;
+test "P2-17: tickCore and diagsFor preserve >600-byte diagnostic paths without truncation" {
+    const t = std.testing;
+    const alloc = t.allocator;
     const Editor = @import("../editor.zig").Editor;
-    const CursorPos = @import("../editor.zig").CursorPos;
 
-    var buf = try Buffer.init(alloc, "pr + pr");
+    var path_arr: [700]u8 = undefined;
+    const prefix = "C:\\proj\\";
+    @memcpy(path_arr[0..prefix.len], prefix);
+    var pos: usize = prefix.len;
+    while (pos + 24 < 660) {
+        const seg = "deep_nested_segment_dir\\";
+        @memcpy(path_arr[pos..][0..seg.len], seg);
+        pos += seg.len;
+    }
+    const tail = "long_diag_file.ts";
+    @memcpy(path_arr[pos..][0..tail.len], tail);
+    pos += tail.len;
+    const long_path = path_arr[0..pos];
+    try t.expect(long_path.len > 600);
+
+    var buf = try Buffer.init(alloc, "const x: number = 'bad';\n");
     defer buf.deinit();
     var ed = Editor.init(alloc, &buf);
     defer ed.deinit();
 
     var a: App = .{};
     a.allocator = alloc;
-    defer a.deferred.deinit(alloc);
-    defer a.workspace.slots.deinit(alloc);
-    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed });
-    a.workspace.active = 0;
-    a.workspace.buffer = &buf;
-    a.workspace.editor = &ed;
-
-    // Two cursors inside the first "pr" (byte 1 and byte 2) + one in the second "pr" (byte 7).
-    const cs = [_]CursorPos{
-        .{ .cursor = 1, .anchor = 1, .seq = 1 },
-        .{ .cursor = 2, .anchor = 2, .seq = 2 },
-        .{ .cursor = 7, .anchor = 7, .seq = 3 },
-    };
-    try ed.setCursors(&cs, 0, 2);
-
-    a.compl_open = true;
-    a.compl_count = 1;
-    a.compl_sel = 0;
-    a.compl_labels[0] = "print";
-    a.compl_path_len = 0;
-
-    acceptCompletion(&a, null);
-    var out: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("print + print", buf.copyRange(0, buf.len, &out));
-    try std.testing.expectEqual(@as(usize, 2), ed.cursorCount());
-    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
-    try std.testing.expectEqual(@as(usize, 13), ed.allCursors()[1].cursor);
-
-    try ed.undo();
-    try std.testing.expectEqualStrings("pr + pr", buf.copyRange(0, buf.len, &out));
-    try std.testing.expectEqual(@as(usize, 3), ed.cursorCount());
-
-    // Also test |pr (0) + pr| (2) boundary overlap: must not double-insert.
-    try ed.setCursors(&[_]CursorPos{
-        .{ .cursor = 0, .anchor = 0, .seq = 10 },
-        .{ .cursor = 2, .anchor = 2, .seq = 11 },
-    }, 0, 1);
-    a.compl_open = true;
-    a.compl_count = 1;
-    a.compl_sel = 0;
-    a.compl_labels[0] = "print";
-    acceptCompletion(&a, null);
-    try std.testing.expectEqualStrings("print + pr", buf.copyRange(0, buf.len, &out));
-    try std.testing.expectEqual(@as(usize, 1), ed.cursorCount());
-    try std.testing.expectEqual(@as(usize, 5), ed.allCursors()[0].cursor);
-}
-
-test "lsp manager: jumpToDefinitionResult applies def_col via UTF-16 conversion and frees >8KB line with buf.allocator" {
-    const alloc = std.testing.allocator;
-    const Editor = @import("../editor.zig").Editor;
-
-    // Distinct buffer allocator to verify lineContentInto/SmallBuf frees with buf.allocator (not a.allocator).
-    var buf_arena = std.heap.ArenaAllocator.init(alloc);
-    defer buf_arena.deinit();
-
-    var long_line: [9000]u8 = undefined;
-    @memset(long_line[0..8900], ' ');
-    // "😀" is 4 UTF-8 bytes / 2 UTF-16 units; "fn" follows at byte 8904 (UTF-16 col 8902).
-    @memcpy(long_line[8900..8904], "😀");
-    @memcpy(long_line[8904..8906], "fn");
-    @memset(long_line[8906..], ' ');
-
-    var initial = try alloc.alloc(u8, 4 + long_line.len);
-    defer alloc.free(initial);
-    @memcpy(initial[0..4], "top\n");
-    @memcpy(initial[4..], &long_line);
-
-    var buf = try Buffer.init(buf_arena.allocator(), initial);
-    defer buf.deinit();
-    var ed = Editor.init(alloc, &buf);
-    defer ed.deinit();
-
-    var a: App = .{};
-    a.allocator = alloc;
-    a.renderer.line_height = 20.0;
-    a.viewport.char_advance = 8.0;
-    a.window.client_w = 800;
-    a.window.client_h = 600;
+    a.qpc_freq = 10_000_000;
+    a.layout.project_root = @constCast("C:\\proj");
     defer {
-        if (a.layout.wrap_first_row.len > 0) {
-            std.heap.page_allocator.free(a.layout.wrap_first_row);
-            a.layout.wrap_first_row = &.{};
-        }
+        a.layout.project_root = null;
+        shutdown(&a);
         a.deferred.deinit(alloc);
         a.workspace.slots.deinit(alloc);
     }
-    var p_buf = "C:\\proj\\def.ts".*;
-    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed, .path = &p_buf });
+
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf, .editor = &ed, .path = long_path });
     a.workspace.active = 0;
     a.workspace.buffer = &buf;
     a.workspace.editor = &ed;
 
-    // Jump to line 1, UTF-16 column 8902 -> byte 8904 on line 1 (offset 4 + 8904 = 8908).
-    jumpToDefinitionResult(&a, "C:\\proj\\def.ts", 1, 8902);
-    try std.testing.expectEqual(@as(usize, 4 + 8904), ed.focusCursor().cursor);
-    // P2-18: return anchor recorded in history AND horizontal scroll adjusted for far column.
-    try std.testing.expectEqual(@as(usize, 1), a.workspace.cursor_hist_len);
-    try std.testing.expectEqual(@as(usize, 0), a.workspace.cursor_hist[0].line);
-    try std.testing.expect(ed.viewport.scroll_x_target > 0.0 or ed.viewport.scroll_x > 0.0);
+    const c = try alloc.create(client_mod.Client);
+    c.* = client_mod.Client.init(alloc);
+    c.state.store(.running, .release);
+    try c.documentOpened(long_path, "typescript", "const x: number = 'bad';\n");
+
+    var srv = Server{ .def = &builtin_defs[0], .client = c };
+    const root = "C:\\proj";
+    srv.root_len = root.len;
+    @memcpy(srv.root[0..root.len], root);
+    try a.lsp_servers.append(alloc, srv);
+
+    var uri_buf: [2048]u8 = undefined;
+    const uri = protocol.pathToUri(long_path, &uri_buf).?;
+    var msg_buf: [4096]u8 = undefined;
+    const msg = try std.fmt.bufPrint(
+        &msg_buf,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":1,\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":5}}}},\"severity\":1,\"message\":\"type mismatch\"}}]}}}}",
+        .{uri},
+    );
+    c.handleMessage(msg);
+    tickCore(&a);
+
+    const stored = diagsFor(&a, long_path) orelse return error.MissingLongPathDiags;
+    try t.expectEqualStrings(long_path, stored.pathSlice());
+    try t.expectEqual(@as(u16, 1), stored.count);
+    try t.expectEqualStrings("type mismatch", stored.diags[0].msg[0..stored.diags[0].msg_len]);
 }
 
 test "P1-4: rootFor isolates retained files outside project_root and resolves markers" {

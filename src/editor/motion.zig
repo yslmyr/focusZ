@@ -1,12 +1,10 @@
 //! Editor motion operations (A6 split of editor.zig; architecture review
-//! 2026-09-23 A6): plain functions on Editor, wired into the Editor struct
-//! as decl aliases by editor.zig. Cross-group calls go through
-//! self.method() and keep working regardless of home file.
+//! 2026-09-23 A6): plain functions on Editor (passed as `anytype` to keep
+//! src/editor/ a strict DAG with zero cycle back to editor.zig).
 
 const std = @import("std");
-const ed = @import("../editor.zig");
-const Editor = ed.Editor;
 const Buffer = @import("../buffer.zig").Buffer;
+const types = @import("types.zig");
 
 fn clampLineColNoCr(buf: *const Buffer, line: usize, col: usize) usize {
     const lstart = buf.lineColToByte(line, 0);
@@ -23,13 +21,13 @@ fn throughWordLeft(buf: *const Buffer, start_pos: usize) usize {
     while (pos > 0) {
         const p2 = buf.prevChar(pos);
         const cp = buf.codepointAt(p2) orelse break;
-        if ((ed.charClass(cp) & ed.CharClass.word) != 0) break;
+        if ((types.charClass(cp) & types.CharClass.word) != 0) break;
         pos = p2;
     }
     while (pos > 0) {
         const p2 = buf.prevChar(pos);
         const cp = buf.codepointAt(p2) orelse break;
-        if ((ed.charClass(cp) & ed.CharClass.word) == 0) break;
+        if ((types.charClass(cp) & types.CharClass.word) == 0) break;
         pos = p2;
     }
     return pos;
@@ -39,25 +37,25 @@ fn throughWordRight(buf: *const Buffer, start_pos: usize) usize {
     var pos = start_pos;
     while (pos < buf.len) {
         const cp = buf.codepointAt(pos) orelse break;
-        if ((ed.charClass(cp) & ed.CharClass.word) != 0) break;
+        if ((types.charClass(cp) & types.CharClass.word) != 0) break;
         pos = buf.nextChar(pos);
     }
     while (pos < buf.len) {
         const cp = buf.codepointAt(pos) orelse break;
-        if ((ed.charClass(cp) & ed.CharClass.word) == 0) break;
+        if ((types.charClass(cp) & types.CharClass.word) == 0) break;
         pos = buf.nextChar(pos);
     }
     return pos;
 }
 
-pub fn moveTo(self: *Editor, pos: usize, shift: bool) void {
+pub fn moveTo(self: anytype, pos: usize, shift: bool) void {
     self.col_sel = null;
     const prev = self.primary();
     const lc = self.buffer.byteToLineCol(pos);
     self.setSingle(pos, if (!shift) pos else prev.anchor, lc.col);
 }
 
-fn moveHorizontal(self: *Editor, right: bool, shift: bool) void {
+fn moveHorizontal(self: anytype, right: bool, shift: bool) void {
     self.col_sel = null;
     for (self.allCursorsMut()) |*c| {
         if (!shift and !c.isEmpty()) {
@@ -66,7 +64,7 @@ fn moveHorizontal(self: *Editor, right: bool, shift: bool) void {
             c.anchor = pos;
             c.desired_col = self.buffer.byteToLineCol(pos).col;
         } else {
-            const pos = if (right) ed.nextCluster(self.buffer, c.cursor) else ed.prevCluster(self.buffer, c.cursor);
+            const pos = if (right) types.nextCluster(self.buffer, c.cursor) else types.prevCluster(self.buffer, c.cursor);
             c.cursor = pos;
             if (!shift) c.anchor = pos;
             c.desired_col = self.buffer.byteToLineCol(pos).col;
@@ -75,15 +73,15 @@ fn moveHorizontal(self: *Editor, right: bool, shift: bool) void {
     self.normalizeCursors();
 }
 
-pub fn moveLeft(self: *Editor, shift: bool) void {
+pub fn moveLeft(self: anytype, shift: bool) void {
     moveHorizontal(self, false, shift);
 }
 
-pub fn moveRight(self: *Editor, shift: bool) void {
+pub fn moveRight(self: anytype, shift: bool) void {
     moveHorizontal(self, true, shift);
 }
 
-pub fn moveVerticalSteps(self: *Editor, steps: usize, up: bool, shift: bool) void {
+pub fn moveVerticalSteps(self: anytype, steps: usize, up: bool, shift: bool) void {
     self.col_sel = null;
     if (steps == 0) return;
     const total_lines = self.buffer.lineCount();
@@ -121,15 +119,15 @@ pub fn moveVerticalSteps(self: *Editor, steps: usize, up: bool, shift: bool) voi
     self.normalizeCursors();
 }
 
-pub fn moveUp(self: *Editor, shift: bool) void {
+pub fn moveUp(self: anytype, shift: bool) void {
     moveVerticalSteps(self, 1, true, shift);
 }
 
-pub fn moveDown(self: *Editor, shift: bool) void {
+pub fn moveDown(self: anytype, shift: bool) void {
     moveVerticalSteps(self, 1, false, shift);
 }
 
-pub fn moveHome(self: *Editor, shift: bool) void {
+pub fn moveHome(self: anytype, shift: bool) void {
     self.col_sel = null;
     for (self.allCursorsMut()) |*c| {
         const lc = self.buffer.byteToLineCol(c.cursor);
@@ -149,7 +147,7 @@ pub fn moveHome(self: *Editor, shift: bool) void {
     self.normalizeCursors();
 }
 
-pub fn moveEnd(self: *Editor, shift: bool) void {
+pub fn moveEnd(self: anytype, shift: bool) void {
     self.col_sel = null;
     for (self.allCursorsMut()) |*c| {
         const lc = self.buffer.byteToLineCol(c.cursor);
@@ -165,7 +163,7 @@ pub fn moveEnd(self: *Editor, shift: bool) void {
     self.normalizeCursors();
 }
 
-pub fn moveByWord(self: *Editor, buf: *const Buffer, dir_right: bool, through_word: bool, shift: bool) void {
+pub fn moveByWord(self: anytype, buf: *const Buffer, dir_right: bool, through_word: bool, shift: bool) void {
     self.col_sel = null;
     self.word_match_whole = null;
     self.pushCursorHistory();
@@ -173,7 +171,7 @@ pub fn moveByWord(self: *Editor, buf: *const Buffer, dir_right: bool, through_wo
         const pos = if (through_word)
             (if (dir_right) throughWordRight(buf, c.cursor) else throughWordLeft(buf, c.cursor))
         else
-            (if (dir_right) ed.wordBoundaryRight(buf, c.cursor) else ed.wordBoundaryLeft(buf, c.cursor));
+            (if (dir_right) types.wordBoundaryRight(buf, c.cursor) else types.wordBoundaryLeft(buf, c.cursor));
         c.cursor = pos;
         if (!shift) c.anchor = pos;
         c.desired_col = buf.byteToLineCol(pos).col;
@@ -181,7 +179,7 @@ pub fn moveByWord(self: *Editor, buf: *const Buffer, dir_right: bool, through_wo
     self.normalizeCursors();
 }
 
-pub fn moveToFileEdge(self: *Editor, end: bool, shift: bool) void {
+pub fn moveToFileEdge(self: anytype, end: bool, shift: bool) void {
     self.col_sel = null;
     self.pushCursorHistory();
     const target = if (end) self.buffer.len else 0;
@@ -197,14 +195,14 @@ pub fn moveToFileEdge(self: *Editor, end: bool, shift: bool) void {
     self.normalizeCursors();
 }
 
-pub fn selectAll(self: *Editor) void {
+pub fn selectAll(self: anytype) void {
     self.col_sel = null;
     self.pushCursorHistory();
     self.setSingleSelection(0, self.buffer.len);
 }
 
 /// jump_to_matching_bracket (focus Ctrl+M) across all cursors.
-pub fn jumpToMatchingBracket(self: *Editor, buf: *const Buffer) void {
+pub fn jumpToMatchingBracket(self: anytype, buf: *const Buffer) void {
     self.col_sel = null;
     if (buf.len == 0) return;
     self.pushCursorHistory();
@@ -257,7 +255,7 @@ pub fn jumpToMatchingBracket(self: *Editor, buf: *const Buffer) void {
 }
 
 /// move_up_to_empty_line / move_down_to_empty_line across all cursors.
-pub fn moveToEmptyLine(self: *Editor, buf: *const Buffer, up: bool, shift: bool) void {
+pub fn moveToEmptyLine(self: anytype, buf: *const Buffer, up: bool, shift: bool) void {
     self.col_sel = null;
     self.pushCursorHistory();
     var line_buf: [8192]u8 = undefined;

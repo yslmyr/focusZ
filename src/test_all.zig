@@ -29,9 +29,12 @@ test {
     _ = @import("viewport.zig");
     _ = @import("projects.zig");
     _ = @import("search.zig");
+    _ = @import("palette.zig");
+    _ = @import("palette/draw.zig");
     _ = @import("palette/filter.zig");
     _ = @import("lsp/protocol.zig");
     _ = @import("lsp/client.zig");
+    _ = @import("lsp/actions.zig");
     _ = @import("lsp/e2e.zig");
     _ = @import("test_main.zig");
 }

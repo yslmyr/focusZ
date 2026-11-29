@@ -602,6 +602,7 @@ fn ensureMonoFastPath() bool {
 
 /// Bitmap verdict for one codepoint, probing the font face on first sight.
 fn monoCodepointOk(cp: u32) bool {
+    if (cp < 0x20 or cp == 0x7F) return false;
     if (cp >= mono_bitmap_cps) return false;
     const byte = cp >> 3;
     const bit = @as(u8, 1) << @intCast(cp & 7);
@@ -791,4 +792,57 @@ test "calcLineHeight guards zero em and zero ascent+descent against NaN" {
     const want = (@as(f32, 2400.0) / 2048.0) * px * line_height_scale;
     try std.testing.expectApproxEqAbs(want, normal, 0.001);
     try std.testing.expect(@as(i32, @intFromFloat(z_em)) > 0);
+}
+
+test "monoCodepointOk and monoFastWidth reject control characters" {
+    const saved_state = mono_state;
+    const saved_adv = mono_adv;
+    const saved_upem = mono_upem;
+    const saved_probed = mono_probed[0..5].*;
+    const saved_ok = mono_ok[0..5].*;
+    const saved_p12 = mono_probed[12];
+    const saved_o12 = mono_ok[12];
+    const saved_p15 = mono_probed[15];
+    const saved_o15 = mono_ok[15];
+    defer {
+        mono_state = saved_state;
+        mono_adv = saved_adv;
+        mono_upem = saved_upem;
+        mono_probed[0..5].* = saved_probed;
+        mono_ok[0..5].* = saved_ok;
+        mono_probed[12] = saved_p12;
+        mono_ok[12] = saved_o12;
+        mono_probed[15] = saved_p15;
+        mono_ok[15] = saved_o15;
+    }
+
+    // Even if cached bitmap bits were set for C0 controls / DEL, control chars
+    // must always bypass the mono fast path so DWrite expands tabs/controls.
+    @memset(mono_probed[0..4], 0xFF);
+    @memset(mono_ok[0..4], 0xFF);
+    mono_probed[15] |= 0x80; // 0x7F
+    mono_ok[15] |= 0x80;
+    for (0..0x20) |cp| {
+        try std.testing.expect(!monoCodepointOk(@intCast(cp)));
+    }
+    try std.testing.expect(!monoCodepointOk('\t'));
+    try std.testing.expect(!monoCodepointOk(0x7F));
+    try std.testing.expect(!monoCodepointOk(mono_bitmap_cps));
+
+    // Printable ASCII stays fast-path eligible when probed ok, while any run
+    // containing '\t' forces monoFastWidth to return null.
+    mono_state = .ready;
+    mono_adv = 1024;
+    mono_upem = 2048;
+    mono_probed[4] |= 0x01; // 0x20 (' ')
+    mono_ok[4] |= 0x01;
+    mono_probed[12] |= 0x02; // 0x61 ('a')
+    mono_ok[12] |= 0x02;
+    try std.testing.expect(monoCodepointOk(' '));
+    try std.testing.expect(monoCodepointOk('a'));
+
+    const plain = [_]u16{ 'a', ' ' };
+    try std.testing.expectApproxEqAbs(@as(f32, 14.0), monoFastWidth(&plain, 14.0).?, 0.001);
+    const tabbed = [_]u16{ 'a', '\t', ' ' };
+    try std.testing.expectEqual(@as(?f32, null), monoFastWidth(&tabbed, 14.0));
 }

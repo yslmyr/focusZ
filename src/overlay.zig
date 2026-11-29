@@ -2,7 +2,6 @@
 const std = @import("std");
 
 const field = @import("field.zig");
-const render = @import("render.zig");
 const commands = @import("commands.zig");
 const file_io = @import("file_io.zig");
 const app_mod = @import("app.zig");
@@ -148,7 +147,7 @@ pub fn handleText(a: *App, cp: u16) bool {
             // Opt-in diagnostics (FOCUSZ_TRACE): a character reached the
             // overlay's field through the WM_CHAR path. The controlled driver
             // asserts on this line for direct (non-IME, non-paste) typing.
-            render.trace("overlay text cp=0x{X} bytes={d} kind={s}", .{ cp, s.len, @tagName(a.overlay.kind) });
+            platform.trace("overlay text cp=0x{X} bytes={d} kind={s}", .{ cp, s.len, @tagName(a.overlay.kind) });
             _ = if (into_replace)
                 field.insert(&a.overlay.replace_text, &a.overlay.replace_len, s)
             else
@@ -195,7 +194,7 @@ pub fn overlayPaste(a: *App) void {
         .none, .confirm => return,
         else => {},
     }
-    const text = file_io.clipboardReadText(null, a.allocator) orelse return;
+    const text = file_io.clipboardReadText(a.window.hwnd, a.allocator) orelse return;
     defer a.allocator.free(text);
     const into_replace = a.overlay.kind == .replace and a.overlay.field == 1;
     const buf = if (into_replace) &a.overlay.replace_text else &a.overlay.text;

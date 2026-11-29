@@ -7,8 +7,8 @@ const SmallBuf = @import("../small_buf.zig").SmallBuf;
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const viewport = @import("../viewport.zig");
-const render = @import("../render.zig");
 const platform = @import("../platform/mod.zig");
+const i18n = @import("../i18n.zig");
 const gutterWidth = viewport.gutterWidth;
 const lineHeight = viewport.lineHeight;
 const measurePrefixBytes = viewport.measurePrefixBytes;
@@ -19,9 +19,11 @@ const textOriginX = viewport.textOriginX;
 const statusBarHeight = viewport.statusBarHeight;
 const paneRect = viewport.paneRect;
 const activePaneYOff = viewport.activePaneYOff;
-const pane = @import("pane.zig");
-pub const replace_prompt = pane.replace_prompt;
 const visibleRows = viewport.visibleRows;
+
+pub fn replace_prompt() []const u8 {
+    return i18n.t(.p_replace);
+}
 
 pub fn wrapRowOfCursor(a: *App, lc: anytype) usize {
     // The row table (viewport) holds every line's absolute first visual row;
@@ -82,7 +84,6 @@ pub const CaretPos = struct { x: i32, y: i32 };
 /// measures it): shared so the two can never disagree about where the typed
 /// text starts.
 pub fn overlayPrompt(kind: app_mod.OverlayKind) []const u8 {
-    const i18n = @import("../i18n.zig");
     return switch (kind) {
         .go_to_line => i18n.t(.p_goto),
         .find, .replace => i18n.t(.p_find), // the replace row has its own prompt below

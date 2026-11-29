@@ -1,7 +1,6 @@
 // buffer/editor lifecycle, session, clipboard (focus editors.jai).
 const std = @import("std");
 
-const render = @import("render.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const EditNotification = @import("buffer.zig").EditNotification;
 const Editor = @import("editor.zig").Editor;
@@ -436,6 +435,17 @@ pub fn afterEdit(a: *App, hwnd: w.HWND) void {
     invalidate(a, hwnd);
 }
 
+fn activeProjectName(a: *const App) ?[]const u8 {
+    if (a.projects.active_idx) |idx| {
+        if (idx < a.projects.items.items.len) return a.projects.items.items[idx].name;
+    }
+    if (a.layout.project_root) |pr| {
+        const base = std.fs.path.basename(pr);
+        return if (base.len > 0) base else pr;
+    }
+    return null;
+}
+
 pub fn updateTitle(a: *App, hwnd: w.HWND) void {
     // focus update_window_title: "file.name • file.path • <project> - Focus".
     // [modified on disk] rides here too (report step #6): the state-bar
@@ -449,7 +459,7 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
         "untitled";
     const name = std.fs.path.basename(base);
     const dir = std.fs.path.dirname(base) orelse "";
-    const proj_opt = @import("projects.zig").activeProjectName(a);
+    const proj_opt = activeProjectName(a);
     const title = if (proj_opt) |proj|
         std.fmt.bufPrint(&utf8buf, "{s}{s}{s} • {s} • [{s}] • Focused [build {s}]", .{
             name,
@@ -479,6 +489,27 @@ pub fn updateTitle(a: *App, hwnd: w.HWND) void {
         a.window.last_title_hwnd = hwnd;
         a.window.last_title_hash = title_hash;
         a.window.last_title_len = title.len;
+    }
+}
+
+fn gotoHistoryEntry(a: *App, e: app_mod.HistoryEntry, hwnd: w.HWND) void {
+    if (e.slot >= a.workspace.slots.items.len) return;
+    if (e.slot != a.workspace.active) activateBuffer(a, e.slot);
+    a.workspace.editor.clearExtraCursors();
+    viewport.jumpToLineNoAnchor(a, e.line);
+    updateTitle(a, hwnd);
+    app_mod.invalidate(a, hwnd);
+}
+
+pub fn goBack(a: *App, hwnd: w.HWND) void {
+    if (@import("history.zig").stepBack(a)) |e| {
+        gotoHistoryEntry(a, e, hwnd);
+    }
+}
+
+pub fn goForward(a: *App, hwnd: w.HWND) void {
+    if (@import("history.zig").stepForward(a)) |e| {
+        gotoHistoryEntry(a, e, hwnd);
     }
 }
 
@@ -584,11 +615,39 @@ pub fn finishAsyncLoad(a: *App, hwnd: w.HWND) void {
 /// appendSlot exists to prevent (architecture review 2026-09-26, A2).
 fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
     if (!a.loader.done.load(.acquire)) return;
+    a.loader.done.store(false, .release);
     if (a.loader.thread) |t| t.join();
     a.loader.thread = null;
-    const content = a.loader.content orelse return;
+    const path_units = std.mem.len(@as([*:0]const u16, &a.loader.path));
+    const content = a.loader.content orelse {
+        const fail_path = if (path_units > 0)
+            file_io.utf16ToUtf8Alloc(a.allocator, a.loader.path[0..path_units]) catch null
+        else
+            null;
+        defer if (fail_path) |fp| a.allocator.free(fp);
+        platform.trace("finishAsyncLoadInner: async read failed for {s}", .{fail_path orelse "<unknown>"});
+        a.notify.push(i18n.t(.n_op_failed));
+        return;
+    };
     a.loader.content = null;
     defer std.heap.page_allocator.free(content);
+
+    // Decode path from the async path buffer before allocating a new Buffer/Editor
+    // so if the same file was opened synchronously while the async load was in
+    // flight (P2-4), we activate the existing slot without creating an unshared
+    // duplicate buffer.
+    const path8 = try file_io.utf16ToUtf8Alloc(a.allocator, a.loader.path[0..path_units]);
+    defer a.allocator.free(path8);
+
+    for (a.workspace.slots.items, 0..) |slot, i| {
+        if (slot.path) |p| {
+            if (pathsEqualIgnoreCase(p, path8)) {
+                activateBuffer(a, i);
+                afterEdit(a, hwnd);
+                return;
+            }
+        }
+    }
 
     const norm = stripCrlf(content);
     const bp = try a.allocator.create(Buffer);
@@ -599,12 +658,6 @@ fn finishAsyncLoadInner(a: *App, hwnd: w.HWND) !void {
     errdefer a.allocator.destroy(ep);
     ep.* = Editor.init(a.allocator, bp);
     errdefer ep.deinit();
-    // path from the async path buffer, via the bounded converter (the
-    // old manual loop could slice path_buf past its end for long non-ASCII
-    // paths — each CJK unit writes up to 3 bytes into a 1024-byte buffer).
-    const path_units = std.mem.len(@as([*:0]const u16, &a.loader.path));
-    const path8 = try file_io.utf16ToUtf8Alloc(a.allocator, a.loader.path[0..path_units]);
-    defer a.allocator.free(path8);
     const path_owned = try a.allocator.dupe(u8, path8);
     errdefer a.allocator.free(path_owned);
     const idx = try appendSlot(a, bp, ep, path_owned, .{
@@ -1579,16 +1632,65 @@ fn formatSessionBytes(a: *App, alloc: std.mem.Allocator) std.ArrayList(u8) {
     return list;
 }
 
+/// Resolve a persistence file (`focused.session`, `focused.theme`, `focused.lang`)
+/// relative to the executable directory (P2-8), falling back to `filename` only
+/// if `exeDirPath` fails.
+pub fn exeRelativePath(alloc: std.mem.Allocator, filename: []const u8) ![]u8 {
+    var exe_dir_buf: [1024 * 3]u8 = undefined;
+    if (platform.exeDirPath(&exe_dir_buf)) |dir| {
+        return std.fs.path.join(alloc, &.{ dir, filename });
+    }
+    return alloc.dupe(u8, filename);
+}
+
+/// Resolve `<exe_dir>\focused.session` (falling back to `"focused.session"` only
+/// if `exeDirPath` fails).
+pub fn sessionFilePath(alloc: std.mem.Allocator) ![]u8 {
+    return exeRelativePath(alloc, "focused.session");
+}
+
+/// Allocator-free `<exe_dir>\<filename>` formatter into a caller-supplied buffer,
+/// falling back to `filename` if `exeDirPath` fails or doesn't fit.
+pub fn exeRelativePathBuf(buf: []u8, filename: []const u8) []const u8 {
+    var dir_buf: [1024 * 3]u8 = undefined;
+    if (platform.exeDirPath(&dir_buf)) |dir| {
+        const sep: []const u8 = if (dir.len > 0 and (dir[dir.len - 1] == '\\' or dir[dir.len - 1] == '/')) "" else "\\";
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ dir, sep, filename }) catch filename;
+    }
+    return filename;
+}
+
+/// Load a persistence file from `<exe_dir>\<filename>`, falling back to
+/// CWD-relative `filename` for smooth migration from pre-P2-8 installs.
+pub fn loadExeRelativeFile(alloc: std.mem.Allocator, filename: []const u8) ?[]u8 {
+    var tried_rel = false;
+    if (exeRelativePath(alloc, filename)) |full| {
+        defer alloc.free(full);
+        tried_rel = std.mem.eql(u8, full, filename);
+        var wfull: [1024:0]u16 = @splat(0);
+        if (wchar.toUtf16Z(wfull[0..], full)) |_| {
+            if (file_io.loadFile(alloc, @ptrCast(&wfull))) |content| {
+                return content;
+            } else |_| {}
+        } else |_| {}
+    } else |_| {}
+
+    if (tried_rel) return null;
+    var wrel: [128:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wrel[0..], filename) catch return null;
+    return file_io.loadFile(alloc, @ptrCast(&wrel)) catch null;
+}
+
 pub fn saveSession(a: *App) void {
     const alloc = a.allocator;
     var list = formatSessionBytes(a, alloc);
     defer list.deinit(alloc);
     if (list.items.len == 0) return; // nothing persistent
-    const n = list.items.len;
-    const buf = list.items;
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return;
-    _ = platform.writeSmallFile(@ptrCast(&wname), buf[0..n]);
+    const path = sessionFilePath(alloc) catch return;
+    defer alloc.free(path);
+    var wname: [1024:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], path) catch return;
+    _ = platform.writeSmallFile(@ptrCast(&wname), list.items);
 }
 
 pub const LoadedSession = struct { paths: [][]u8, active: usize, win: ?platform.Placement };
@@ -1633,9 +1735,7 @@ fn parseSessionContent(a: *App, allocator: std.mem.Allocator, content: []const u
 }
 
 pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?LoadedSession {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
-    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
+    const content = loadExeRelativeFile(allocator, "focused.session") orelse return null;
     defer allocator.free(content);
     return parseSessionContent(a, allocator, content);
 }
@@ -1644,9 +1744,7 @@ pub fn loadSession(a: *App, allocator: std.mem.Allocator) ?LoadedSession {
 /// project root must not be restored there, but the window should still
 /// open where it was last closed.
 pub fn loadWinPlacement(allocator: std.mem.Allocator) ?platform.Placement {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], "focused.session") catch return null;
-    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return null;
+    const content = loadExeRelativeFile(allocator, "focused.session") orelse return null;
     defer allocator.free(content);
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |raw_line| {
@@ -1730,16 +1828,15 @@ pub fn handleAutoClose(a: *App, hwnd: w.HWND, s: []const u8) bool {
         };
         var pool: std.ArrayListUnmanaged(u8) = .empty;
         defer pool.deinit(ed.allocator);
-        var tmp: [16384]u8 = undefined;
-        var tmp_heap: ?[]u8 = null;
-        defer if (tmp_heap) |h| ed.allocator.free(h);
+        var tmp: SmallBuf(u8, 16384) = .{};
+        defer tmp.deinit();
 
         for (all, 0..) |cp, i| {
             const off = pool.items.len;
             if (!cp.isEmpty()) {
                 const s0 = cp.start();
                 const e0 = cp.end();
-                const sel_text = ed.copyRangeBig(buf, s0, e0, &tmp, &tmp_heap);
+                const sel_text = @import("editor/linops.zig").copyRangeInto(ed, buf, s0, e0, &tmp) catch return false;
                 pool.ensureUnusedCapacity(ed.allocator, pr.open.len + sel_text.len + pr.close.len) catch return false;
                 pool.appendSliceAssumeCapacity(pr.open);
                 pool.appendSliceAssumeCapacity(sel_text);
@@ -1804,13 +1901,59 @@ pub fn cleanupGlobals(a: *App) void {
         a.layout.project_root = null;
     }
     a.projects.deinit(alloc);
-    @import("projects.zig").freePaletteProjectList(a);
-    @import("search.zig").cleanupFileIndex(a);
+    if (a.palette.project_list.len > 0) {
+        for (a.palette.project_list) |it| {
+            if (it.name.len > 0) alloc.free(@constCast(it.name));
+            if (it.path.len > 0) alloc.free(@constCast(it.path));
+        }
+        alloc.free(@constCast(a.palette.project_list));
+        a.palette.project_list = &.{};
+    }
+    // Stop background file indexing and release search-cache / file-list arenas
+    // directly here so editor_manager never imports search.zig (Wave 2 DAG).
+    a.search.indexer.cancel.store(true, .release);
+    if (a.search.indexer.thread) |t| {
+        t.join();
+        a.search.indexer.thread = null;
+    }
+    if (a.search.indexer.result_arena) |*arena| {
+        arena.deinit();
+        a.search.indexer.result_arena = null;
+    }
+    a.search.indexer.result_files = &.{};
+    a.search.indexer.result_root = &.{};
+    a.search.indexer.result_truncated = false;
+    a.search.indexer.done.store(false, .release);
+    a.search.indexing = false;
+    a.palette.files_loading = false;
+    if (a.palette.file_list.ptr == a.search.file_list.ptr) {
+        a.palette.file_list = &.{};
+    }
+    if (a.palette.file_list_root.ptr == a.search.file_list_root.ptr) {
+        a.palette.file_list_root = &.{};
+    }
+    for (a.search.cache) |sf| {
+        if (sf.kind == .build) alloc.free(sf.path);
+        alloc.free(sf.content);
+    }
+    if (a.search.cache.len > 0) alloc.free(a.search.cache);
+    a.search.cache = &.{};
+    a.search.arena_len = 0;
+    if (a.search.file_list_arena) |*arena| {
+        arena.deinit();
+        a.search.file_list_arena = null;
+    }
+    a.search.file_list = &.{};
+    a.search.file_list_root = &.{};
+    a.search.file_list_valid = false;
+    a.search.file_list_truncated = false;
     a.clipboard_meta.deinit(alloc);
 }
 
 /// Save-as dialog; returns a heap path the caller owns, or null.
 pub fn promptSaveAs(a: *App) ?[]u8 {
+    a.window.in_modal_dialog = true;
+    defer a.window.in_modal_dialog = false;
     return platform.saveFileDialog(a.allocator, a.window.hwnd, "untitled.txt");
 }
 
@@ -2495,4 +2638,93 @@ test "P2-11: saveSession preserves >1200B project root and loadSession trims CRL
     try t.expectEqual(@as(usize, 2), sess.paths.len);
     try t.expectEqualStrings("C:\\proj\\a.zig", sess.paths[0]);
     try t.expectEqualStrings("C:\\proj\\b.zig", sess.paths[1]);
+}
+
+test "P2-4: finishAsyncLoad deduplicates already-open path and handles null content cleanly" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var buf0 = try Buffer.init(alloc, "original content\n");
+    defer buf0.deinit();
+    var ed0 = Editor.init(alloc, &buf0);
+    defer ed0.deinit();
+    var buf1 = try Buffer.init(alloc, "other content\n");
+    defer buf1.deinit();
+    var ed1 = Editor.init(alloc, &buf1);
+    defer ed1.deinit();
+
+    const p0 = try alloc.dupe(u8, "C:\\FakeWorkspace\\BigFile.Zig");
+    defer alloc.free(p0);
+    const p1 = try alloc.dupe(u8, "C:\\FakeWorkspace\\Other.Zig");
+    defer alloc.free(p1);
+
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    const a: *App = &app_local;
+    defer {
+        a.workspace.slots.deinit(alloc);
+        a.layout.panes.deinit(alloc);
+        a.deferred.deinit(alloc);
+    }
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf0, .editor = &ed0, .path = p0 });
+    try a.workspace.slots.append(alloc, .{ .buffer = &buf1, .editor = &ed1, .path = p1 });
+    try a.layout.panes.append(alloc, .{ .editor_idx = 1 });
+    a.renderer.line_height = 20.0;
+    a.renderer.dpi_scale = 1.0;
+    a.window.client_w = 600;
+    a.window.client_h = 400;
+    activateBuffer(a, 1);
+    try t.expectEqual(@as(usize, 1), a.workspace.active);
+
+    // 1. In-flight async load for the same file (different case & slash style) activates
+    // existing slot 0, frees page_allocator content, and does NOT open a duplicate slot.
+    _ = try wchar.toUtf16Z(a.loader.path[0..], "c:/fakeworkspace/bigfile.zig");
+    a.loader.content = try std.heap.page_allocator.dupe(u8, "duplicate async body\n");
+    a.loader.done.store(true, .release);
+
+    finishAsyncLoad(a, null);
+    try t.expectEqual(@as(usize, 2), a.workspace.slots.items.len);
+    try t.expectEqual(@as(usize, 0), a.workspace.active);
+    try t.expect(a.loader.content == null);
+    try t.expect(!a.loader.done.load(.acquire));
+    var out: [64]u8 = undefined;
+    try t.expectEqualStrings("original content\n", buf0.copyRange(0, buf0.len, &out));
+
+    // 2. Null content (async disk read failure) resets loader.done cleanly without adding a slot.
+    _ = try wchar.toUtf16Z(a.loader.path[0..], "C:\\FakeWorkspace\\Missing.Zig");
+    a.loader.content = null;
+    a.loader.done.store(true, .release);
+
+    finishAsyncLoad(a, null);
+    try t.expectEqual(@as(usize, 2), a.workspace.slots.items.len);
+    try t.expect(!a.loader.done.load(.acquire));
+}
+
+test "P2-8: exeRelativePath and sessionFilePath resolve relative to exe dir" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const sp = try sessionFilePath(alloc);
+    defer alloc.free(sp);
+    const tp = try exeRelativePath(alloc, "focused.theme");
+    defer alloc.free(tp);
+    var lbuf: [1024 * 3]u8 = undefined;
+    const lp = exeRelativePathBuf(&lbuf, "focused.lang");
+
+    var dir_buf: [1024 * 3]u8 = undefined;
+    if (platform.exeDirPath(&dir_buf)) |dir| {
+        const exp_s = try std.fs.path.join(alloc, &.{ dir, "focused.session" });
+        defer alloc.free(exp_s);
+        const exp_t = try std.fs.path.join(alloc, &.{ dir, "focused.theme" });
+        defer alloc.free(exp_t);
+        const exp_l = try std.fs.path.join(alloc, &.{ dir, "focused.lang" });
+        defer alloc.free(exp_l);
+        try t.expectEqualStrings(exp_s, sp);
+        try t.expectEqualStrings(exp_t, tp);
+        try t.expectEqualStrings(exp_l, lp);
+    } else {
+        try t.expectEqualStrings("focused.session", sp);
+        try t.expectEqualStrings("focused.theme", tp);
+        try t.expectEqualStrings("focused.lang", lp);
+    }
 }

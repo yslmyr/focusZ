@@ -71,6 +71,7 @@ test "scroll frames match a clean repaint at fractional positions in both direct
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        viewport.freeWrapTables(a);
         app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
@@ -231,6 +232,7 @@ test "tween shift frames (whole-pixel BitBlt fast path) match a clean repaint" {
     app_local.allocator = alloc;
     const a: *App = &app_local;
     defer {
+        viewport.freeWrapTables(a);
         app_local.clipboard_meta.deinit(alloc);
         app_local.workspace.buffer = undefined;
         app_local.workspace.editor = undefined;
@@ -2394,10 +2396,7 @@ const CaretFx = struct {
         self.buffer.deinit();
         a.deferred.deinit(std.testing.allocator);
         a.clipboard_meta.deinit(std.testing.allocator);
-        if (a.layout.wrap_first_row.len > 0) {
-            std.heap.page_allocator.free(a.layout.wrap_first_row);
-            a.layout.wrap_first_row = &.{};
-        }
+        viewport.freeWrapTables(a);
         a.workspace.buffer = undefined;
         a.workspace.editor = undefined;
         a.layout.panes = .empty;
@@ -3519,10 +3518,7 @@ test "Phase 0 regression: renderer tolerates invalid UTF-8, negative wrap_w, and
         try fx.setup("hello world\nsecond line");
         defer fx.teardown();
         const a = &fx.app;
-        defer if (a.layout.wrap_first_row.len > 0) {
-            std.heap.page_allocator.free(a.layout.wrap_first_row);
-            a.layout.wrap_first_row = &.{};
-        };
+        defer viewport.freeWrapTables(a);
         a.window.client_w = 20;
         a.layout.line_wrap = true;
         const px = try fx.paintAndRead();
@@ -3535,10 +3531,7 @@ test "Phase 0 regression: renderer tolerates invalid UTF-8, negative wrap_w, and
         try fx.setup("short line\nlast line");
         defer fx.teardown();
         const a = &fx.app;
-        defer if (a.layout.wrap_first_row.len > 0) {
-            std.heap.page_allocator.free(a.layout.wrap_first_row);
-            a.layout.wrap_first_row = &.{};
-        };
+        defer viewport.freeWrapTables(a);
         a.layout.line_wrap = true;
         fx.syncLayout();
         const lc = widgets.editors.hitTest(a, 100, 1000);

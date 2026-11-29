@@ -3,203 +3,317 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Buffer = @import("buffer.zig").Buffer;
+const types = @import("editor/types.zig");
+const undo_ops = @import("editor/undo.zig");
+const multicursor_ops = @import("editor/multicursor.zig");
+const linops_ops = @import("editor/linops.zig");
+const edit_ops = @import("editor/edit.zig");
+const motion_ops = @import("editor/motion.zig");
 
-pub const max_cursors: usize = 10_000;
-pub const CursorEditPlan = @import("editor/multicursor.zig").CursorEditPlan;
-
-/// One caret position (file-level so Edit / CursorSnapshot can reference it;
-/// `Editor.CursorPos` is an alias kept for existing call sites).
-pub const CursorPos = struct {
-    cursor: usize = 0,
-    anchor: usize = 0,
-    desired_col: usize = 0,
-    seq: u64 = 0,
-
-    pub fn start(self: CursorPos) usize {
-        return @min(self.cursor, self.anchor);
-    }
-
-    pub fn end(self: CursorPos) usize {
-        return @max(self.cursor, self.anchor);
-    }
-
-    pub fn isEmpty(self: CursorPos) bool {
-        return self.cursor == self.anchor;
-    }
-
-    pub fn isReversed(self: CursorPos) bool {
-        return self.cursor < self.anchor;
-    }
-};
-
-pub const CursorSnapshot = struct {
-    primary_index: usize = 0,
-    focus_index: usize = 0,
-    one: CursorPos = .{},
-    many: []CursorPos = &.{},
-};
-
-pub const ColumnBoxState = struct {
-    anchor_line: usize = 0,
-    anchor_px: f32 = 0,
-    active_line: usize = 0,
-    active_px: f32 = 0,
-};
-
-pub const Edit = struct {
-    kind: enum { insert, delete },
-    pos: usize,
-    text: []u8, // owned copy
-    group: u32 = 0, // undo group: entries with the same id undo as ONE step
-    /// Full multi-cursor state when the GROUP started — set on the group's
-    /// FIRST record only (null falls back to the record pos).
-    cursors_before: ?CursorSnapshot = null,
-    /// Full multi-cursor state when the GROUP finished — stamped by
-    /// `endUndoGroup()`, `stampUndoAfter()`, or back-filled when the next group starts.
-    cursors_after: ?CursorSnapshot = null,
-
-    pub fn deinit(self: *Edit, allocator: Allocator) void {
-        allocator.free(self.text);
-        if (self.cursors_before) |*cb| Editor.deinitSnapshot(cb, allocator);
-        if (self.cursors_after) |*ca| Editor.deinitSnapshot(ca, allocator);
-    }
-};
-
-/// focus keeps the viewport ON the editor (src/editors.jai: Editor has a
-/// Viewport) — scroll state belongs to the viewing context, never to a
-/// global that must be saved/restored across pane switches. splitPane
-/// creates a NEW editor over the same buffer (focus's duplicate_editor
-/// copies cursors and the viewport), so every pane scrolls independently.
-pub const EditorViewport = struct {
-    scroll_line: usize = 0,
-    scroll_x: f32 = 0, // horizontal scroll in px
-    scroll_x_target: f32 = 0, // horizontal tween target, in px
-    scroll_x_anim_start: f32 = 0,
-    scroll_x_anim_t0: u64 = 0,
-    scroll_x_anim_active: bool = false,
-    scroll_x_frame_qpc: u64 = 0,
-    scroll_x_frame_start: f32 = 0,
-    scroll_px: f32 = 0, // applied viewport top, in px
-    scroll_px_target: f32 = 0, // tween target, in px
-    scroll_anim_start: f32 = 0,
-    scroll_anim_t0: u64 = 0,
-    scroll_anim_active: bool = false,
-    scroll_frame_qpc: u64 = 0,
-    scroll_frame_start_px: f32 = 0,
-    scroll_yoff: f32 = 0, // sub-row draw offset, in (-lh, 0]
-};
+pub const max_cursors = types.max_cursors;
+pub const DeleteDir = types.DeleteDir;
+pub const CursorPos = types.CursorPos;
+pub const CursorSnapshot = types.CursorSnapshot;
+pub const ColumnBoxState = types.ColumnBoxState;
+pub const EditKind = types.EditKind;
+pub const Edit = types.Edit;
+pub const CursorEditPlan = types.CursorEditPlan;
+pub const EditorViewport = types.EditorViewport;
+pub const deinitSnapshot = types.deinitSnapshot;
+pub const clampPosToBuffer = types.clampPosToBuffer;
+pub const CharClass = types.CharClass;
+pub const charClass = types.charClass;
+pub const prevCluster = types.prevCluster;
+pub const nextCluster = types.nextCluster;
+pub const wordBoundaryLeft = types.wordBoundaryLeft;
+pub const wordBoundaryRight = types.wordBoundaryRight;
+pub const selectWordAt = types.selectWordAt;
 
 pub const Editor = struct {
-    // NOTE: the ~60 operation methods are split across editor/{undo,
-    // multicursor,linops,motion,edit}.zig and wired below as decl aliases
-    // (architecture review A6). Cross-group calls keep the self.method()
-    // form; the group files are plain fns on Editor.
-    // A6 split: the operation groups live in editor/*.zig as plain fns on
-    // Editor, wired in as decl aliases (self.method() resolves identically).
+    // Re-export pure types/constants on Editor for existing `Editor.*` callers.
+    pub const CursorPos = types.CursorPos;
+    pub const CursorSnapshot = types.CursorSnapshot;
+    pub const ColumnBoxState = types.ColumnBoxState;
+    pub const EditKind = types.EditKind;
+    pub const Edit = types.Edit;
+    pub const CursorEditPlan = types.CursorEditPlan;
+    pub const EditorViewport = types.EditorViewport;
+    pub const DeleteDir = types.DeleteDir;
+    pub const max_undo_entries = types.max_undo_entries;
+    pub const indent_unit = types.indent_unit;
+    pub const clampPosToBuffer = types.clampPosToBuffer;
+    pub const deinitSnapshot = types.deinitSnapshot;
+    pub const LineSpan = linops_ops.LineSpan;
+    pub const CaseMode = linops_ops.CaseMode;
+    pub const sortDescByCursor = multicursor_ops.sortDescByCursor;
+    pub const lineBlockRange = linops_ops.lineBlockRange;
+
+    // NOTE: the ~60 operation methods live in editor/{undo,multicursor,linops,
+    // motion,edit}.zig with `self: anytype` (keeping src/editor/ a strict DAG
+    // with zero cycle back to editor.zig) and are exposed here via thin typed
+    // wrappers so value/pointer callers keep exact `*Editor` method semantics.
     // --- undo ---
-    pub const beginUndoGroup = @import("editor/undo.zig").beginUndoGroup;
-    pub const endUndoGroup = @import("editor/undo.zig").endUndoGroup;
-    pub const pushUndo = @import("editor/undo.zig").pushUndo;
-    pub const reserveUndo = @import("editor/undo.zig").reserveUndo;
-    pub const checkForeignDrift = @import("editor/undo.zig").checkForeignDrift;
-    pub const clearRedo = @import("editor/undo.zig").clearRedo;
-    pub const clearLedgersOnly = @import("editor/undo.zig").clearLedgersOnly;
-    pub const clearUndoRedo = @import("editor/undo.zig").clearUndoRedo;
-    pub const stampUndoAfter = @import("editor/undo.zig").stampUndoAfter;
-    pub const undo = @import("editor/undo.zig").undo;
-    pub const redo = @import("editor/undo.zig").redo;
-    pub const applyUndoOne = @import("editor/undo.zig").applyUndoOne;
-    pub const applyRedoOne = @import("editor/undo.zig").applyRedoOne;
-    pub const pushCursorHistory = @import("editor/undo.zig").pushCursorHistory;
-    pub const cursorUndo = @import("editor/undo.zig").cursorUndo;
+    pub fn beginUndoGroup(self: *Editor) void {
+        undo_ops.beginUndoGroup(self);
+    }
+    pub fn endUndoGroup(self: *Editor) void {
+        undo_ops.endUndoGroup(self);
+    }
+    pub fn pushUndo(self: *Editor, edit_in: types.Edit) !void {
+        return undo_ops.pushUndo(self, edit_in);
+    }
+    pub fn reserveUndo(self: *Editor, count: usize) !void {
+        return undo_ops.reserveUndo(self, count);
+    }
+    pub fn checkForeignDrift(self: *Editor) void {
+        undo_ops.checkForeignDrift(self);
+    }
+    pub fn clearRedo(self: *Editor) void {
+        undo_ops.clearRedo(self);
+    }
+    pub fn clearLedgersOnly(self: *Editor) void {
+        undo_ops.clearLedgersOnly(self);
+    }
+    pub fn clearUndoRedo(self: *Editor) void {
+        undo_ops.clearUndoRedo(self);
+    }
+    pub fn stampUndoAfter(self: *Editor) void {
+        undo_ops.stampUndoAfter(self);
+    }
+    pub fn undo(self: *Editor) !void {
+        return undo_ops.undo(self);
+    }
+    pub fn redo(self: *Editor) !void {
+        return undo_ops.redo(self);
+    }
+    pub fn applyUndoOne(self: *Editor, edit_in: types.Edit) !void {
+        return undo_ops.applyUndoOne(self, edit_in);
+    }
+    pub fn applyRedoOne(self: *Editor, edit_in: types.Edit) !void {
+        return undo_ops.applyRedoOne(self, edit_in);
+    }
+    pub fn pushCursorHistory(self: *Editor) void {
+        undo_ops.pushCursorHistory(self);
+    }
+    pub fn cursorUndo(self: *Editor, buf: *const Buffer) !void {
+        return undo_ops.cursorUndo(self, buf);
+    }
     // --- multicursor ---
-    pub const sortDescByCursor = @import("editor/multicursor.zig").sortDescByCursor;
-    // --- linops ---
-    pub const copyRangeBig = @import("editor/linops.zig").copyRangeBig;
+    pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const types.CursorEditPlan) !void {
+        return multicursor_ops.applyEditAcrossCursors(self, buf, plans);
+    }
+    pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
+        return multicursor_ops.insertTextMulti(self, text);
+    }
+    pub fn deleteAtAllCursors(self: *Editor, dir: types.DeleteDir) !void {
+        return multicursor_ops.deleteAtAllCursors(self, dir);
+    }
+    pub fn backspaceMulti(self: *Editor) !void {
+        return multicursor_ops.backspaceMulti(self);
+    }
+    pub fn deleteForwardMulti(self: *Editor) !void {
+        return multicursor_ops.deleteForwardMulti(self);
+    }
+    pub fn deleteWordLeft(self: *Editor, buf: *const Buffer) !void {
+        return multicursor_ops.deleteWordLeft(self, buf);
+    }
+    pub fn deleteWordRight(self: *Editor, buf: *const Buffer) !void {
+        return multicursor_ops.deleteWordRight(self, buf);
+    }
+    pub fn moveAllVertical(self: *Editor, up: bool) void {
+        multicursor_ops.moveAllVertical(self, up);
+    }
+    pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
+        return multicursor_ops.selectWordOrAddCursor(self, buf);
+    }
+    pub fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_pos: usize) ?usize {
+        return multicursor_ops.nextOccurrence(self, buf, text, from_pos);
+    }
+    pub fn addCursorsToLineEnds(self: *Editor, buf: *const Buffer) void {
+        multicursor_ops.addCursorsToLineEnds(self, buf);
+    }
+    pub fn createCursorRelative(self: *Editor, buf: *const Buffer, up: bool) void {
+        multicursor_ops.createCursorRelative(self, buf, up);
+    }
+    pub fn swapSelections(self: *Editor) void {
+        multicursor_ops.swapSelections(self);
+    }
+    pub fn removeLastExtraCursor(self: *Editor) void {
+        multicursor_ops.removeLastExtraCursor(self);
+    }
+    pub fn moveSelectionToNextWord(self: *Editor, buf: *const Buffer) !void {
+        return multicursor_ops.moveSelectionToNextWord(self, buf);
+    }
+    pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
+        return multicursor_ops.selectAllOccurrences(self, buf);
+    }
+    pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
+        return multicursor_ops.alignCursors(self, buf);
+    }
+    pub fn addCursorsToLineStarts(self: *Editor, buf: *const Buffer) void {
+        multicursor_ops.addCursorsToLineStarts(self, buf);
+    }
     // --- edit ---
-    pub const CursorEditPlan = @import("editor/multicursor.zig").CursorEditPlan;
-    pub const applyEditAcrossCursors = @import("editor/multicursor.zig").applyEditAcrossCursors;
-    pub const insertText = @import("editor/edit.zig").insertText;
-    pub const insertNewlineAutoIndent = @import("editor/edit.zig").insertNewlineAutoIndent;
-    pub const insertTextMulti = @import("editor/multicursor.zig").insertTextMulti;
-    pub const deleteAtAllCursors = @import("editor/multicursor.zig").deleteAtAllCursors;
-    pub const backspaceMulti = @import("editor/multicursor.zig").backspaceMulti;
-    pub const deleteForwardMulti = @import("editor/multicursor.zig").deleteForwardMulti;
-    pub const deleteWordLeft = @import("editor/multicursor.zig").deleteWordLeft;
-    pub const deleteWordRight = @import("editor/multicursor.zig").deleteWordRight;
-    pub const moveAllVertical = @import("editor/multicursor.zig").moveAllVertical;
-    pub const selectWordOrAddCursor = @import("editor/multicursor.zig").selectWordOrAddCursor;
-    pub const nextOccurrence = @import("editor/multicursor.zig").nextOccurrence;
-    pub const addCursorsToLineEnds = @import("editor/multicursor.zig").addCursorsToLineEnds;
-    pub const createCursorRelative = @import("editor/multicursor.zig").createCursorRelative;
-    pub const currentLineRange = @import("editor/linops.zig").currentLineRange;
-    pub const deleteRangePublic = @import("editor/edit.zig").deleteRangePublic;
-    pub const selectionLineSpan = @import("editor/linops.zig").selectionLineSpan;
-    pub const lineBlockRange = @import("editor/linops.zig").lineBlockRange;
-    pub const insertAt = @import("editor/linops.zig").insertAt;
-    pub const LineSpan = @import("editor/linops.zig").LineSpan;
-    pub const collectMergedLineSpans = @import("editor/linops.zig").collectMergedLineSpans;
-    pub const duplicateLinesBelow = @import("editor/linops.zig").duplicateLinesBelow;
-    pub const moveLines = @import("editor/linops.zig").moveLines;
-    pub const joinLines = @import("editor/linops.zig").joinLines;
-    pub const indentLines = @import("editor/linops.zig").indentLines;
-    pub const indentLinesWithWidth = @import("editor/linops.zig").indentLinesWithWidth;
-    pub const indentOrNextTabstop = @import("editor/linops.zig").indentOrNextTabstop;
-    pub const unindentLines = @import("editor/linops.zig").unindentLines;
-    pub const unindentLinesWithWidth = @import("editor/linops.zig").unindentLinesWithWidth;
-    pub const toggleComment = @import("editor/linops.zig").toggleComment;
-    pub const toggleBlockComment = @import("editor/linops.zig").toggleBlockComment;
-    pub const selectLine = @import("editor/linops.zig").selectLine;
-    pub const deleteToLineEnd = @import("editor/linops.zig").deleteToLineEnd;
-    pub const deleteToLineStart = @import("editor/linops.zig").deleteToLineStart;
-    pub const changeCaseCycle = @import("editor/linops.zig").changeCaseCycle;
-    pub const newLineBelow = @import("editor/linops.zig").newLineBelow;
-    pub const deleteRangeRecorded = @import("editor/edit.zig").deleteRangeRecorded;
-    pub const deleteSelection = @import("editor/edit.zig").deleteSelection;
-    pub const backspace = @import("editor/edit.zig").backspace;
-    pub const deleteForward = @import("editor/edit.zig").deleteForward;
+    pub fn insertText(self: *Editor, text: []const u8) !void {
+        return edit_ops.insertText(self, text);
+    }
+    pub fn insertNewlineAutoIndent(self: *Editor, buf: *const Buffer) !void {
+        return edit_ops.insertNewlineAutoIndent(self, buf);
+    }
+    pub fn deleteRangePublic(self: *Editor, start: usize, end: usize) !void {
+        return edit_ops.deleteRangePublic(self, start, end);
+    }
+    pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
+        return edit_ops.deleteRangeRecorded(self, start, end);
+    }
+    pub fn deleteSelection(self: *Editor) !void {
+        return edit_ops.deleteSelection(self);
+    }
+    pub fn backspace(self: *Editor) !void {
+        return edit_ops.backspace(self);
+    }
+    pub fn deleteForward(self: *Editor) !void {
+        return edit_ops.deleteForward(self);
+    }
+    // --- linops ---
+    pub fn copyRangeBig(self: *Editor, buf: *const Buffer, start: usize, end: usize, stack: []u8, heap: *?[]u8) []const u8 {
+        return linops_ops.copyRangeBig(self, buf, start, end, stack, heap);
+    }
+    pub fn currentLineRange(self: *Editor, buf: *const Buffer) struct { start: usize, end: usize } {
+        return linops_ops.currentLineRange(self, buf);
+    }
+    pub fn selectionLineSpan(self: *Editor, buf: *const Buffer) struct { l1: usize, l2: usize } {
+        return linops_ops.selectionLineSpan(self, buf);
+    }
+    pub fn insertAt(self: *Editor, pos: usize, text: []const u8) !void {
+        return linops_ops.insertAt(self, pos, text);
+    }
+    pub fn collectMergedLineSpans(self: *const Editor, buf: *const Buffer, alloc: Allocator) ![]LineSpan {
+        return linops_ops.collectMergedLineSpans(self, buf, alloc);
+    }
+    pub fn duplicateLinesBelow(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.duplicateLinesBelow(self, buf);
+    }
+    pub fn moveLines(self: *Editor, buf: *const Buffer, up: bool) !void {
+        return linops_ops.moveLines(self, buf, up);
+    }
+    pub fn joinLines(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.joinLines(self, buf);
+    }
+    pub fn indentLines(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.indentLines(self, buf);
+    }
+    pub fn indentLinesWithWidth(self: *Editor, buf: *const Buffer, raw_width: usize) !void {
+        return linops_ops.indentLinesWithWidth(self, buf, raw_width);
+    }
+    pub fn indentOrNextTabstop(self: *Editor, buf: *const Buffer, raw_tab_size: usize) !void {
+        return linops_ops.indentOrNextTabstop(self, buf, raw_tab_size);
+    }
+    pub fn unindentLines(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.unindentLines(self, buf);
+    }
+    pub fn unindentLinesWithWidth(self: *Editor, buf: *const Buffer, raw_width: usize) !void {
+        return linops_ops.unindentLinesWithWidth(self, buf, raw_width);
+    }
+    pub fn toggleComment(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.toggleComment(self, buf);
+    }
+    pub fn toggleBlockComment(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.toggleBlockComment(self, buf);
+    }
+    pub fn selectLine(self: *Editor, buf: *const Buffer) void {
+        linops_ops.selectLine(self, buf);
+    }
+    pub fn deleteToLineEnd(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.deleteToLineEnd(self, buf);
+    }
+    pub fn deleteToLineStart(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.deleteToLineStart(self, buf);
+    }
+    pub fn changeCaseCycle(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.changeCaseCycle(self, buf);
+    }
+    pub fn newLineBelow(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.newLineBelow(self, buf);
+    }
+    pub fn sortLines(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.sortLines(self, buf);
+    }
+    pub fn deleteLine(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.deleteLine(self, buf);
+    }
+    pub fn deleteLineAndGoUp(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.deleteLineAndGoUp(self, buf);
+    }
+    pub fn newLineAbove(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.newLineAbove(self, buf);
+    }
+    pub fn joinLinesTight(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.joinLinesTight(self, buf);
+    }
+    pub fn changeCase(self: *Editor, buf: *const Buffer, mode: CaseMode) !void {
+        return linops_ops.changeCase(self, buf, mode);
+    }
+    pub fn stripTrailingWhitespace(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.stripTrailingWhitespace(self, buf);
+    }
+    pub fn autoindentRegion(self: *Editor, buf: *const Buffer) !void {
+        return linops_ops.autoindentRegion(self, buf);
+    }
     // --- motion ---
-    pub const moveTo = @import("editor/motion.zig").moveTo;
-    pub const moveLeft = @import("editor/motion.zig").moveLeft;
-    pub const moveRight = @import("editor/motion.zig").moveRight;
-    pub const moveUp = @import("editor/motion.zig").moveUp;
-    pub const moveDown = @import("editor/motion.zig").moveDown;
-    pub const moveVerticalSteps = @import("editor/motion.zig").moveVerticalSteps;
-    pub const moveHome = @import("editor/motion.zig").moveHome;
-    pub const moveEnd = @import("editor/motion.zig").moveEnd;
-    pub const moveByWord = @import("editor/motion.zig").moveByWord;
-    pub const moveToFileEdge = @import("editor/motion.zig").moveToFileEdge;
-    pub const selectAll = @import("editor/motion.zig").selectAll;
-    pub const swapSelections = @import("editor/multicursor.zig").swapSelections;
-    pub const removeLastExtraCursor = @import("editor/multicursor.zig").removeLastExtraCursor;
-    pub const moveSelectionToNextWord = @import("editor/multicursor.zig").moveSelectionToNextWord;
-    pub const selectAllOccurrences = @import("editor/multicursor.zig").selectAllOccurrences;
-    pub const jumpToMatchingBracket = @import("editor/motion.zig").jumpToMatchingBracket;
-    pub const alignCursors = @import("editor/multicursor.zig").alignCursors;
-    pub const sortLines = @import("editor/linops.zig").sortLines;
-    pub const deleteLine = @import("editor/linops.zig").deleteLine;
-    pub const deleteLineAndGoUp = @import("editor/linops.zig").deleteLineAndGoUp;
-    pub const newLineAbove = @import("editor/linops.zig").newLineAbove;
-    pub const joinLinesTight = @import("editor/linops.zig").joinLinesTight;
-    pub const moveToEmptyLine = @import("editor/motion.zig").moveToEmptyLine;
-    pub const changeCase = @import("editor/linops.zig").changeCase;
-    pub const addCursorsToLineStarts = @import("editor/multicursor.zig").addCursorsToLineStarts;
-    pub const stripTrailingWhitespace = @import("editor/linops.zig").stripTrailingWhitespace;
-    pub const autoindentRegion = @import("editor/linops.zig").autoindentRegion;
-    viewport: EditorViewport = .{},
+    pub fn moveTo(self: *Editor, pos: usize, shift: bool) void {
+        motion_ops.moveTo(self, pos, shift);
+    }
+    pub fn moveLeft(self: *Editor, shift: bool) void {
+        motion_ops.moveLeft(self, shift);
+    }
+    pub fn moveRight(self: *Editor, shift: bool) void {
+        motion_ops.moveRight(self, shift);
+    }
+    pub fn moveUp(self: *Editor, shift: bool) void {
+        motion_ops.moveUp(self, shift);
+    }
+    pub fn moveDown(self: *Editor, shift: bool) void {
+        motion_ops.moveDown(self, shift);
+    }
+    pub fn moveVerticalSteps(self: *Editor, steps: usize, up: bool, shift: bool) void {
+        motion_ops.moveVerticalSteps(self, steps, up, shift);
+    }
+    pub fn moveHome(self: *Editor, shift: bool) void {
+        motion_ops.moveHome(self, shift);
+    }
+    pub fn moveEnd(self: *Editor, shift: bool) void {
+        motion_ops.moveEnd(self, shift);
+    }
+    pub fn moveByWord(self: *Editor, buf: *const Buffer, dir_right: bool, through_word: bool, shift: bool) void {
+        motion_ops.moveByWord(self, buf, dir_right, through_word, shift);
+    }
+    pub fn moveToFileEdge(self: *Editor, end: bool, shift: bool) void {
+        motion_ops.moveToFileEdge(self, end, shift);
+    }
+    pub fn selectAll(self: *Editor) void {
+        motion_ops.selectAll(self);
+    }
+    pub fn jumpToMatchingBracket(self: *Editor, buf: *const Buffer) void {
+        motion_ops.jumpToMatchingBracket(self, buf);
+    }
+    pub fn moveToEmptyLine(self: *Editor, buf: *const Buffer, up: bool, shift: bool) void {
+        motion_ops.moveToEmptyLine(self, buf, up, shift);
+    }
+    viewport: types.EditorViewport = .{},
     allocator: Allocator,
     buffer: *Buffer,
-    inline_primary: [1]CursorPos = .{.{}},
-    cursors_buf: std.ArrayList(CursorPos) = .empty,
+    inline_primary: [1]types.CursorPos = .{.{}},
+    cursors_buf: std.ArrayList(types.CursorPos) = .empty,
     primary_index: usize = 0,
     focus_index: usize = 0,
     next_cursor_seq: u64 = 1,
     cursor_limit_hit: bool = false,
-    col_sel: ?ColumnBoxState = null,
+    col_sel: ?types.ColumnBoxState = null,
     word_match_whole: ?bool = null,
-    cursor_history: std.ArrayList(CursorSnapshot) = .empty,
-    undo_stack: std.ArrayList(Edit) = .empty,
-    redo_stack: std.ArrayList(Edit) = .empty,
+    cursor_history: std.ArrayList(types.CursorSnapshot) = .empty,
+    undo_stack: std.ArrayList(types.Edit) = .empty,
+    redo_stack: std.ArrayList(types.Edit) = .empty,
     dirty: bool = false,
     // Undo grouping : 0 = no group open (each push is its own step);
     // between begin/endUndoGroup every push shares one id and undo/redo
@@ -210,7 +324,7 @@ pub const Editor = struct {
 
     /// The buffer's edit_serial as of our last recorded/observed interaction.
     last_seen_serial: u64 = 0,
-    pending_before_snapshot: ?CursorSnapshot = null,
+    pending_before_snapshot: ?types.CursorSnapshot = null,
     history_dropped: bool = false,
 
     pub fn init(allocator: Allocator, buffer: *Buffer) Editor {
@@ -220,19 +334,17 @@ pub const Editor = struct {
     pub fn deinit(self: *Editor) void {
         for (self.undo_stack.items) |*e| e.deinit(self.allocator);
         for (self.redo_stack.items) |*e| e.deinit(self.allocator);
-        for (self.cursor_history.items) |*s| deinitSnapshot(s, self.allocator);
-        if (self.pending_before_snapshot) |*pbs| deinitSnapshot(pbs, self.allocator);
+        for (self.cursor_history.items) |*s| types.deinitSnapshot(s, self.allocator);
+        if (self.pending_before_snapshot) |*pbs| types.deinitSnapshot(pbs, self.allocator);
         self.undo_stack.deinit(self.allocator);
         self.redo_stack.deinit(self.allocator);
         self.cursor_history.deinit(self.allocator);
         self.cursors_buf.deinit(self.allocator);
     }
 
-    pub const max_undo_entries = 4096; // bound undo memory on long sessions
-
     // ---- unified cursor state ----
 
-    pub fn allCursors(self: *const Editor) []const CursorPos {
+    pub fn allCursors(self: *const Editor) []const types.CursorPos {
         if (self.cursors_buf.items.len > 0) return self.cursors_buf.items;
         return &self.inline_primary;
     }
@@ -245,12 +357,12 @@ pub const Editor = struct {
         return self.allCursors().len > 1;
     }
 
-    pub fn primary(self: *const Editor) CursorPos {
+    pub fn primary(self: *const Editor) types.CursorPos {
         const all = self.allCursors();
         return all[@min(self.primary_index, all.len - 1)];
     }
 
-    pub fn focusCursor(self: *const Editor) CursorPos {
+    pub fn focusCursor(self: *const Editor) types.CursorPos {
         const all = self.allCursors();
         return all[@min(self.focus_index, all.len - 1)];
     }
@@ -306,7 +418,7 @@ pub const Editor = struct {
         }
     }
 
-    pub fn allCursorsMut(self: *Editor) []CursorPos {
+    pub fn allCursorsMut(self: *Editor) []types.CursorPos {
         if (self.cursors_buf.items.len > 0) return self.cursors_buf.items;
         return self.inline_primary[0..1];
     }
@@ -332,7 +444,7 @@ pub const Editor = struct {
         }
     }
 
-    fn ensureUniqueSeqs(self: *Editor, items: []CursorPos) void {
+    fn ensureUniqueSeqs(self: *Editor, items: []types.CursorPos) void {
         if (items.len == 0) return;
         for (items) |cp| {
             if (cp.seq != 0) self.bumpNextSeqPast(cp.seq);
@@ -364,7 +476,7 @@ pub const Editor = struct {
         };
         for (idx_buf, 0..) |*slot, i| slot.* = i;
         const SortCtx = struct {
-            items: []const CursorPos,
+            items: []const types.CursorPos,
             fn lt(ctx: @This(), a: usize, b: usize) bool {
                 const sa = ctx.items[a].seq;
                 const sb = ctx.items[b].seq;
@@ -383,7 +495,7 @@ pub const Editor = struct {
         }
     }
 
-    pub fn setCursors(self: *Editor, list: []const CursorPos, primary_idx: usize, focus_idx: usize) !void {
+    pub fn setCursors(self: *Editor, list: []const types.CursorPos, primary_idx: usize, focus_idx: usize) !void {
         if (list.len == 0) {
             self.setSingle(0, 0, 0);
             return;
@@ -412,7 +524,7 @@ pub const Editor = struct {
         self.normalizeCursors();
     }
 
-    pub fn addCursor(self: *Editor, cp: CursorPos, make_focus: bool) !void {
+    pub fn addCursor(self: *Editor, cp: types.CursorPos, make_focus: bool) !void {
         const cur_len = self.cursorCount();
         if (cur_len >= max_cursors) {
             self.cursor_limit_hit = true;
@@ -464,8 +576,8 @@ pub const Editor = struct {
         const prim_seq = items[p_idx].seq;
         const foc_seq = items[f_idx].seq;
 
-        std.mem.sort(CursorPos, items, {}, struct {
-            fn lt(_: void, a: CursorPos, b: CursorPos) bool {
+        std.mem.sort(types.CursorPos, items, {}, struct {
+            fn lt(_: void, a: types.CursorPos, b: types.CursorPos) bool {
                 const as = a.start();
                 const bs = b.start();
                 if (as != bs) return as < bs;
@@ -526,18 +638,7 @@ pub const Editor = struct {
         }
     }
 
-    pub fn clampPosToBuffer(buf: *const Buffer, raw: usize) usize {
-        var pos = @min(raw, buf.len);
-        if (pos < buf.len) {
-            while (pos > 0 and (buf.at(pos) & 0xC0) == 0x80) pos -= 1;
-        }
-        if (pos > 0 and pos < buf.len and buf.at(pos - 1) == '\r' and buf.at(pos) == '\n') {
-            pos -= 1;
-        }
-        return pos;
-    }
-
-    pub fn captureSnapshot(self: *const Editor, alloc: Allocator) !CursorSnapshot {
+    pub fn captureSnapshot(self: *const Editor, alloc: Allocator) !types.CursorSnapshot {
         const all = self.allCursors();
         if (all.len <= 1) {
             return .{
@@ -547,7 +648,7 @@ pub const Editor = struct {
                 .many = &.{},
             };
         }
-        const dup = try alloc.dupe(CursorPos, all);
+        const dup = try alloc.dupe(types.CursorPos, all);
         return .{
             .primary_index = @min(self.primary_index, dup.len - 1),
             .focus_index = @min(self.focus_index, dup.len - 1),
@@ -556,11 +657,11 @@ pub const Editor = struct {
         };
     }
 
-    pub fn applySnapshot(self: *Editor, snap: *const CursorSnapshot, buf: *const Buffer) !void {
+    pub fn applySnapshot(self: *Editor, snap: *const types.CursorSnapshot, buf: *const Buffer) !void {
         if (snap.many.len == 0) {
             self.setSingle(
-                clampPosToBuffer(buf, snap.one.cursor),
-                clampPosToBuffer(buf, snap.one.anchor),
+                types.clampPosToBuffer(buf, snap.one.cursor),
+                types.clampPosToBuffer(buf, snap.one.anchor),
                 snap.one.desired_col,
             );
             return;
@@ -569,21 +670,14 @@ pub const Editor = struct {
         self.cursors_buf.clearRetainingCapacity();
         for (snap.many) |cp| {
             var clamped = cp;
-            clamped.cursor = clampPosToBuffer(buf, cp.cursor);
-            clamped.anchor = clampPosToBuffer(buf, cp.anchor);
+            clamped.cursor = types.clampPosToBuffer(buf, cp.cursor);
+            clamped.anchor = types.clampPosToBuffer(buf, cp.anchor);
             self.cursors_buf.appendAssumeCapacity(clamped);
         }
         self.ensureUniqueSeqs(self.cursors_buf.items);
         self.primary_index = @min(snap.primary_index, self.cursors_buf.items.len - 1);
         self.focus_index = @min(snap.focus_index, self.cursors_buf.items.len - 1);
         self.normalizeCursors();
-    }
-
-    pub fn deinitSnapshot(snap: *CursorSnapshot, alloc: Allocator) void {
-        if (snap.many.len > 0) {
-            alloc.free(snap.many);
-            snap.many = &.{};
-        }
     }
 
     // ---- selection ----
@@ -609,22 +703,6 @@ pub const Editor = struct {
         self.setPrimaryAt(p.cursor, p.cursor, p.desired_col);
     }
 
-    // ---- multi-cursor ----
-
-    // CursorPos now lives at file scope (Edit.cursor_before needs it).
-
-    // ---- edits ----
-
-    /// Backspace at every cursor (bottom-up).
-    /// Delete direction shared by backspace/delete-forward (B5).
-    pub const DeleteDir = enum { left, right };
-
-    // ---- line operations (focus's editing commands) ----
-
-    pub const indent_unit = "    "; // 4 spaces (focus tab_size)
-
-    // ---- cursor movement ----
-
     // ---- focus command primitives (actions.jai equivalents) ----
 
     /// toggle_expand: collapse the selection to its end (focus re-expands on
@@ -633,29 +711,6 @@ pub const Editor = struct {
         const p = self.primary();
         self.setPrimaryAt(p.cursor, p.cursor, p.desired_col);
     }
-
-    /// delete/cut to line start or end (clipboard copy + delete).
-    pub fn cutToLineStart(self: *Editor, buf: *const Buffer, clipboard: []u8) ![]const u8 {
-        const cur = self.primary().cursor;
-        const lc = buf.byteToLineCol(cur);
-        const start = buf.lineColToByte(lc.line, 0);
-        if (start >= cur) return clipboard[0..0];
-        const copied = buf.copyRange(start, cur, clipboard);
-        try self.deleteRangeRecorded(start, cur);
-        return copied;
-    }
-
-    pub fn cutToLineEnd(self: *Editor, buf: *const Buffer, clipboard: []u8) ![]const u8 {
-        const cur = self.primary().cursor;
-        const lc = buf.byteToLineCol(cur);
-        const end = buf.lineColToByte(lc.line, std.math.maxInt(usize));
-        if (end <= cur) return clipboard[0..0];
-        const copied = buf.copyRange(cur, end, clipboard);
-        try self.deleteRangeRecorded(cur, end);
-        return copied;
-    }
-
-    // ---- undo/redo ----
 };
 
 /// Whole-buffer snapshot for tests (exact copy).
@@ -663,181 +718,6 @@ fn bufferText(alloc: std.mem.Allocator, buf: *const Buffer) ![]u8 {
     const out = try alloc.alloc(u8, buf.len);
     _ = buf.copyRange(0, buf.len, out);
     return out;
-}
-
-// ---- word selection (focus editors.jai select_word) ----
-
-/// focus's char classes (src/utils/utils.jai get_char_type_raw) as bit flags,
-/// so a run scan can narrow as it walks (`skippable &= get_char_type(ch)`).
-pub const CharClass = struct {
-    pub const word: u8 = 1;
-    pub const number: u8 = 2; // digits AND '.', so "3.14" is one run
-    pub const space: u8 = 4;
-    pub const non_word: u8 = 8;
-    pub const other: u8 = 16; // '\n' while a selection runs: runs stop at lines
-};
-
-/// focus src/utils/unicode.jai is_unicode_space (line breaks join them, focus
-/// counts them as whitespace too).
-fn isUnicodeSpace(cp: u21) bool {
-    return switch (cp) {
-        0x09, 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000 => true,
-        0x0B, 0x0C, 0x85, 0x2028, 0x2029 => true, // is_unicode_linebreak
-        else => false,
-    };
-}
-
-/// focus src/utils/utils.jai is_separator_char: the punctuation that forms
-/// non-word runs. '_' is NOT here - it stays a word char.
-fn isSeparatorChar(cp: u21) bool {
-    return switch (cp) {
-        '`', '~', '!', '@', '#', '%', '^', '&', '*', '(', ')', '-', '=', '+', '[', '{', ']', '}', '$', '|', ';', ':', '\'', '?', ',', '<', '>', '/', '"' => true,
-        else => false,
-    };
-}
-
-pub fn charClass(cp: u21) u8 {
-    if (cp >= '0' and cp <= '9') return CharClass.word | CharClass.number;
-    if (cp == '.') return CharClass.non_word | CharClass.number;
-    if (cp == '\n') return CharClass.other;
-    if (isUnicodeSpace(cp)) return CharClass.space;
-    if (!isSeparatorChar(cp)) return CharClass.word; // letters, '_', ALL of CJK
-    return CharClass.non_word;
-}
-
-/// Step left by one grapheme/newline cluster (treats CRLF `\r\n` as a single step).
-pub fn prevCluster(buf: *const Buffer, pos: usize) usize {
-    const p = buf.prevChar(pos);
-    if (p > 0 and p < buf.len and buf.atByte(p) == '\n' and buf.atByte(p - 1) == '\r') {
-        return p - 1;
-    }
-    return p;
-}
-
-/// Step right by one grapheme/newline cluster (treats CRLF `\r\n` as a single step).
-pub fn nextCluster(buf: *const Buffer, pos: usize) usize {
-    if (pos + 1 < buf.len and buf.atByte(pos) == '\r' and buf.atByte(pos + 1) == '\n') {
-        return pos + 2;
-    }
-    return buf.nextChar(pos);
-}
-
-fn consumeSameClassLeft(buf: *const Buffer, start: usize, initial_cp: u21) usize {
-    var p = start;
-    var acc = charClass(initial_cp);
-    while (p > 0) {
-        const p2 = prevCluster(buf, p);
-        if (buf.atByte(p2) == '\n' or buf.atByte(p2) == '\r') break;
-        const c2 = buf.codepointAt(p2) orelse break;
-        const merged = acc & charClass(c2);
-        if (merged == 0) break;
-        acc = merged;
-        p = p2;
-    }
-    return p;
-}
-
-fn consumeSameClassRight(buf: *const Buffer, after_first: usize, initial_cp: u21) usize {
-    var e = after_first;
-    var acc = charClass(initial_cp);
-    while (e < buf.len) {
-        if (buf.atByte(e) == '\r' or buf.atByte(e) == '\n') break;
-        const c2 = buf.codepointAt(e) orelse break;
-        const merged = acc & charClass(c2);
-        if (merged == 0) break;
-        acc = merged;
-        e = buf.nextChar(e);
-    }
-    return e;
-}
-
-/// VS Code / CharClass word boundary moving left from `pos`.
-pub fn wordBoundaryLeft(buf: *const Buffer, pos: usize) usize {
-    if (pos == 0) return 0;
-    const p0 = prevCluster(buf, pos);
-    if (buf.atByte(p0) == '\n' or buf.atByte(p0) == '\r') return p0;
-    var p = p0;
-    const cp0 = buf.codepointAt(p) orelse return p;
-    if ((charClass(cp0) & CharClass.space) != 0) {
-        while (p > 0) {
-            const p2 = prevCluster(buf, p);
-            if (buf.atByte(p2) == '\n' or buf.atByte(p2) == '\r') break;
-            const c2 = buf.codepointAt(p2) orelse break;
-            if ((charClass(c2) & CharClass.space) == 0) break;
-            p = p2;
-        }
-        if (p == 0) return 0;
-        const left_start = prevCluster(buf, p);
-        if (buf.atByte(left_start) == '\n' or buf.atByte(left_start) == '\r') return p;
-        const left_cp = buf.codepointAt(left_start) orelse return p;
-        return consumeSameClassLeft(buf, left_start, left_cp);
-    }
-    return consumeSameClassLeft(buf, p, cp0);
-}
-
-/// VS Code / CharClass word boundary moving right from `pos`.
-pub fn wordBoundaryRight(buf: *const Buffer, pos: usize) usize {
-    if (pos >= buf.len) return buf.len;
-    if (buf.atByte(pos) == '\r' or buf.atByte(pos) == '\n') return nextCluster(buf, pos);
-    var e = buf.nextChar(pos);
-    const cp0 = buf.codepointAt(pos) orelse return e;
-    if ((charClass(cp0) & CharClass.space) != 0) {
-        while (e < buf.len) {
-            if (buf.atByte(e) == '\r' or buf.atByte(e) == '\n') break;
-            const c2 = buf.codepointAt(e) orelse break;
-            if ((charClass(c2) & CharClass.space) == 0) break;
-            e = buf.nextChar(e);
-        }
-        if (e >= buf.len or buf.atByte(e) == '\r' or buf.atByte(e) == '\n') return e;
-        const next_cp = buf.codepointAt(e) orelse return e;
-        return consumeSameClassRight(buf, buf.nextChar(e), next_cp);
-    }
-    return consumeSameClassRight(buf, e, cp0);
-}
-
-/// focus editors.jai select_word, the run selection behind double-click and
-/// Ctrl+D. The class of the clicked character decides the run: a word (any
-/// non-separator codepoint - CJK included - plus digits and '_'), a
-/// punctuation run, a whitespace run; a newline (or an unknown char) selects
-/// nothing. Clicking just past a word favors that word. Returns [start, end).
-pub fn selectWordAt(buf: *const Buffer, pos: usize) ?struct { start: usize, end: usize } {
-    var p = pos;
-    var ch = buf.codepointAt(p);
-    const ch_left = if (p > 0) buf.codepointAt(buf.prevChar(p)) else null;
-    const isWord = struct {
-        fn f(cp: u21) bool {
-            return charClass(cp) & CharClass.word != 0;
-        }
-    }.f;
-    if ((ch == null or !isWord(ch.?)) and ch_left != null and isWord(ch_left.?)) {
-        p = buf.prevChar(p); // favor the word to the left
-        ch = ch_left;
-    }
-    const cp = ch orelse return null;
-    if (cp == '\n') return null;
-    const t = charClass(cp);
-    if (t == CharClass.other) return null;
-    var acc = t;
-    var e = buf.nextChar(p);
-    while (e < buf.len) {
-        const c2 = buf.codepointAt(e) orelse break;
-        if (c2 == '\n') break;
-        acc &= charClass(c2);
-        if (acc == 0) break;
-        e = buf.nextChar(e);
-    }
-    var s = p;
-    acc = t;
-    while (s > 0) {
-        const sp = buf.prevChar(s);
-        const c2 = buf.codepointAt(sp) orelse break;
-        if (c2 == '\n') break;
-        acc &= charClass(c2);
-        if (acc == 0) break;
-        s = sp;
-    }
-    if (e <= s) return null;
-    return .{ .start = s, .end = e };
 }
 
 // ---- regression tests for the adversarial-review fixes ----
@@ -1190,9 +1070,978 @@ test "clearLedgersOnly preserves multi-cursors and programmatic cursor APIs clea
     try testing.expect(ed.col_sel == null);
 }
 
+fn expectText(want: []const u8, b: *const Buffer) !void {
+    var tmp: [128]u8 = undefined;
+    const got = b.copyRange(0, @min(b.len, tmp.len), &tmp);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+// ---- tests migrated from editor/undo.zig (keeps src/editor/ a strict DAG) ----
+
+test "delete then undo restores text (r5 P0 repro)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "hello");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    e.setSinglePos(5);
+    try e.insertText(" world");
+    try expectText("hello world", &buf);
+    try e.deleteRangeRecorded(5, 11);
+    try expectText("hello", &buf);
+    try e.undo();
+    try expectText("hello world", &buf);
+    try e.undo();
+    try expectText("hello", &buf);
+}
+
+test "interleaved sibling edit does not replay stale offsets (r5 P1-2)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "abcd");
+    defer buf.deinit();
+    var a = Editor.init(alloc, &buf);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buf);
+    defer b.deinit();
+    a.setSinglePos(4);
+    try a.insertText("X");
+    b.setSinglePos(0);
+    try b.insertText("Y");
+    a.setSinglePos(6);
+    try a.insertText("Z");
+    try a.undo();
+    try expectText("YabcdX", &buf);
+    try a.undo();
+    try expectText("YabcdX", &buf);
+}
+
+test "redo guard drops ledger on drift (r5 P2-10)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "one");
+    defer buf.deinit();
+    var a = Editor.init(alloc, &buf);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buf);
+    defer b.deinit();
+    a.setSinglePos(3);
+    try a.insertText("!");
+    try a.undo();
+    try expectText("one", &buf);
+    try std.testing.expect(a.redo_stack.items.len > 0);
+    b.setSinglePos(0);
+    try b.insertText(">>");
+    try a.redo();
+    try expectText(">>one", &buf);
+    try std.testing.expectEqual(@as(usize, 0), a.redo_stack.items.len);
+}
+
+test "4097th standalone keystroke keeps a rolling window (r5 P1-3)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    var i: usize = 0;
+    const cap = Editor.max_undo_entries;
+    while (i < cap + 1) : (i += 1) {
+        try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "k") });
+    }
+    try std.testing.expectEqual(cap, e.undo_stack.items.len);
+    e.setSinglePos(1);
+    try e.undo();
+    try std.testing.expectEqual(cap - 1, e.undo_stack.items.len);
+}
+
+test "closed huge group then keystroke: evicted as a WHOLE group, never cut mid-group (r6 P2-5)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    const cap = Editor.max_undo_entries;
+    e.beginUndoGroup();
+    var i: usize = 0;
+    while (i < cap + 500) : (i += 1) {
+        try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "g") });
+    }
+    e.endUndoGroup();
+    try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "s") });
+    try std.testing.expectEqual(@as(usize, 1), e.undo_stack.items.len);
+    e.setSinglePos(1);
+    try e.undo();
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
+}
+
+test "redo after undo of a mid-line insert restores it (r6 P0-1)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "hello");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    e.setSinglePos(2);
+    try e.insertText("X");
+    try e.undo();
+    try e.redo();
+    try expectText("heXllo", &buf);
+}
+
+test "redo after undo of a delete re-deletes, not duplicates (r6 P0-1)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "hello");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    try e.deleteRangeRecorded(2, 3);
+    try e.undo();
+    try e.redo();
+    try expectText("helo", &buf);
+}
+
+test "drift burn keeps OUR open group whole (r6 P2-6)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "a\nb\n");
+    defer buf.deinit();
+    var a = Editor.init(alloc, &buf);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buf);
+    defer b.deinit();
+    b.setSinglePos(0);
+    try b.insertText(">");
+    a.setSingleSelection(0, buf.len);
+    try a.indentLines(&buf);
+    try expectText("    >a\n    b\n", &buf);
+    try a.undo();
+    try expectText(">a\nb\n", &buf);
+}
+
+test "empty ledger does not raise history_dropped on drift (r6 P3)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "x");
+    defer buf.deinit();
+    var a = Editor.init(alloc, &buf);
+    defer a.deinit();
+    var b = Editor.init(alloc, &buf);
+    defer b.deinit();
+    b.setSinglePos(1);
+    try b.insertText("y");
+    a.undo() catch {};
+    try std.testing.expect(!a.history_dropped);
+}
+
+test "undo+redo of a >cap group transfers it whole, both sides (r6 P2-8 self-review)" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+    const cap = Editor.max_undo_entries;
+    e.beginUndoGroup();
+    var i: usize = 0;
+    while (i < cap + 500) : (i += 1) {
+        try e.pushUndo(.{ .kind = .insert, .pos = 0, .text = try alloc.dupe(u8, "g") });
+    }
+    e.endUndoGroup();
+    try e.undo();
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
+    try std.testing.expectEqual(cap + 500, e.redo_stack.items.len);
+    try e.redo();
+    try std.testing.expectEqual(cap + 500, e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
+}
+
+test "multi-cursor grouped edit undo/redo restores all cursors and selections" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "foo bar baz");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+
+    const pre = [_]CursorPos{
+        .{ .cursor = 0, .anchor = 3, .desired_col = 0, .seq = 1 },
+        .{ .cursor = 7, .anchor = 4, .desired_col = 7, .seq = 2 },
+        .{ .cursor = 11, .anchor = 8, .desired_col = 11, .seq = 3 },
+    };
+    try e.setCursors(&pre, 1, 2);
+
+    e.beginUndoGroup();
+    try e.deleteRangeRecorded(8, 11);
+    try e.insertAt(8, "Z");
+    try e.deleteRangeRecorded(4, 7);
+    try e.insertAt(4, "Y");
+    try e.deleteRangeRecorded(0, 3);
+    try e.insertAt(0, "X");
+    const post = [_]CursorPos{
+        .{ .cursor = 1, .anchor = 1, .desired_col = 1, .seq = 1 },
+        .{ .cursor = 3, .anchor = 3, .desired_col = 3, .seq = 2 },
+        .{ .cursor = 5, .anchor = 5, .desired_col = 5, .seq = 3 },
+    };
+    try e.setCursors(&post, 0, 1);
+    e.endUndoGroup();
+    try expectText("X Y Z", &buf);
+
+    e.setSinglePos(0);
+    try e.undo();
+    try expectText("foo bar baz", &buf);
+    const restored = e.allCursors();
+    try std.testing.expectEqual(@as(usize, 3), restored.len);
+    try std.testing.expectEqual(@as(usize, 0), restored[0].cursor);
+    try std.testing.expectEqual(@as(usize, 3), restored[0].anchor);
+    try std.testing.expectEqual(@as(usize, 7), restored[1].cursor);
+    try std.testing.expectEqual(@as(usize, 4), restored[1].anchor);
+    try std.testing.expectEqual(@as(usize, 11), restored[2].cursor);
+    try std.testing.expectEqual(@as(usize, 8), restored[2].anchor);
+    try std.testing.expectEqual(@as(usize, 1), e.primary_index);
+    try std.testing.expectEqual(@as(usize, 2), e.focus_index);
+
+    e.setSinglePos(0);
+    try e.redo();
+    try expectText("X Y Z", &buf);
+    const redone = e.allCursors();
+    try std.testing.expectEqual(@as(usize, 3), redone.len);
+    try std.testing.expectEqual(@as(usize, 1), redone[0].cursor);
+    try std.testing.expectEqual(@as(usize, 3), redone[1].cursor);
+    try std.testing.expectEqual(@as(usize, 5), redone[2].cursor);
+    try std.testing.expectEqual(@as(usize, 0), e.primary_index);
+    try std.testing.expectEqual(@as(usize, 1), e.focus_index);
+}
+
+test "cursorUndo restores cursor history without mutating buffer" {
+    const alloc = std.testing.allocator;
+    var buf = try Buffer.init(alloc, "one two three");
+    defer buf.deinit();
+    var e = Editor.init(alloc, &buf);
+    defer e.deinit();
+
+    e.setSinglePos(2);
+    e.pushCursorHistory();
+    e.pushCursorHistory();
+    try std.testing.expectEqual(@as(usize, 1), e.cursor_history.items.len);
+
+    try e.addCursor(.{ .cursor = 6, .anchor = 4 }, true);
+    e.pushCursorHistory();
+
+    e.setSingleSelection(8, 13);
+    try e.cursorUndo(&buf);
+    try std.testing.expectEqual(@as(usize, 2), e.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), e.allCursors()[0].cursor);
+    try std.testing.expectEqual(@as(usize, 6), e.allCursors()[1].cursor);
+    try std.testing.expectEqual(@as(usize, 4), e.allCursors()[1].anchor);
+
+    try e.cursorUndo(&buf);
+    try std.testing.expectEqual(@as(usize, 1), e.cursorCount());
+    try std.testing.expectEqual(@as(usize, 2), e.primary().cursor);
+    try expectText("one two three", &buf);
+
+    var i: usize = 0;
+    while (i < 270) : (i += 1) {
+        try e.setCursors(&.{
+            .{ .cursor = i % 5, .anchor = i % 5, .seq = 1 },
+            .{ .cursor = 6 + (i % 4), .anchor = 6 + (i % 4), .seq = 2 },
+        }, 0, 1);
+        e.pushCursorHistory();
+    }
+    try std.testing.expect(e.cursor_history.items.len <= 256);
+}
+
+test "undo and redo transfer edit.text ownership without extra allocation and stay atomic on OOM" {
+    const alloc = std.testing.allocator;
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "hello world");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+
+        try e.redo_stack.ensureTotalCapacity(fa, 4);
+        try buf.notifications.ensureTotalCapacity(fa, 8);
+        e.beginUndoGroup();
+        try e.insertAt(0, ">>> ");
+        try e.deleteRangeRecorded(4, 9);
+        e.endUndoGroup();
+        try expectText(">>>  world", &buf);
+
+        failing.fail_index = failing.alloc_index;
+        try e.undo();
+        try expectText("hello world", &buf);
+        try e.redo();
+        try expectText(">>>  world", &buf);
+    }
+
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "abcd");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+
+        e.beginUndoGroup();
+        try e.insertAt(0, "X");
+        try e.insertAt(5, "Y");
+        e.endUndoGroup();
+        try expectText("XabcdY", &buf);
+
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, e.undo());
+        try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+        try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
+        try expectText("XabcdY", &buf);
+
+        failing.fail_index = 10_000;
+        try e.undo();
+        try expectText("abcd", &buf);
+    }
+
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "abcd");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+
+        try e.redo_stack.append(fa, .{
+            .kind = .insert,
+            .pos = 4,
+            .text = try fa.dupe(u8, "!"),
+            .group = 7,
+        });
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, e.redo());
+        try std.testing.expectEqual(@as(usize, 1), e.redo_stack.items.len);
+        try expectText("abcd", &buf);
+    }
+}
+
+test "undo and redo pre-reserve buffer notifications so OOM keeps group atomic" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+    const fa = failing.allocator();
+    var buf = try Buffer.init(fa, "abcdef");
+    defer buf.deinit();
+    var e = Editor.init(fa, &buf);
+    defer e.deinit();
+
+    try e.redo_stack.ensureTotalCapacity(fa, 4);
+    e.beginUndoGroup();
+    try e.deleteRangeRecorded(0, 2);
+    try e.insertAt(0, "XY");
+    e.endUndoGroup();
+    try expectText("XYcdef", &buf);
+    try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+
+    buf.notifications.deinit(fa);
+    buf.notifications = .empty;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, e.undo());
+    try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
+    try expectText("XYcdef", &buf);
+
+    failing.fail_index = 10_000;
+    try e.undo();
+    try expectText("abcdef", &buf);
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 2), e.redo_stack.items.len);
+
+    buf.notifications.deinit(fa);
+    buf.notifications = .empty;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, e.redo());
+    try std.testing.expectEqual(@as(usize, 0), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 2), e.redo_stack.items.len);
+    try expectText("abcdef", &buf);
+
+    failing.fail_index = 10_000;
+    try e.redo();
+    try expectText("XYcdef", &buf);
+    try std.testing.expectEqual(@as(usize, 2), e.undo_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 0), e.redo_stack.items.len);
+}
+
+// ---- tests migrated from editor/multicursor.zig ----
+
+test "applyEditAcrossCursors preserves multi-cursors on pre-reserve and mid-loop OOM" {
+    const alloc = std.testing.allocator;
+    const orig_cs = [_]CursorPos{
+        .{ .cursor = 3, .anchor = 0, .seq = 1 },
+        .{ .cursor = 7, .anchor = 4, .seq = 2 },
+        .{ .cursor = 11, .anchor = 8, .seq = 3 },
+    };
+
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "aaa bbb ccc");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+        try e.setCursors(&orig_cs, 0, 2);
+        try e.reserveUndo(orig_cs.len * 2);
+
+        buf.notifications.deinit(fa);
+        buf.notifications = .empty;
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, e.insertTextMulti("XX"));
+        failing.fail_index = 10_000;
+
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("aaa bbb ccc", buf.copyRange(0, buf.len, &out));
+        try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+        try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+        try std.testing.expectEqual(@as(usize, 3), e.allCursors()[0].cursor);
+        try std.testing.expectEqual(@as(usize, 7), e.allCursors()[1].cursor);
+        try std.testing.expectEqual(@as(usize, 11), e.allCursors()[2].cursor);
+    }
+
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "aaa bbb ccc");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+        try e.setCursors(&orig_cs, 0, 2);
+        try e.reserveUndo(orig_cs.len * 2);
+        try buf.notifications.ensureUnusedCapacity(fa, orig_cs.len * 2);
+
+        const big = try alloc.alloc(u8, buf.gap_len + 16);
+        defer alloc.free(big);
+        @memset(big, 'Z');
+
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, e.insertTextMulti(big));
+        failing.fail_index = 10_000;
+
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("aaa bbb ccc", buf.copyRange(0, buf.len, &out));
+        try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+        try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+    }
+
+    var fail_off: usize = 0;
+    while (fail_off < 16) : (fail_off += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
+        const fa = failing.allocator();
+        var buf = try Buffer.init(fa, "aaa bbb ccc");
+        defer buf.deinit();
+        var e = Editor.init(fa, &buf);
+        defer e.deinit();
+        try e.setCursors(&orig_cs, 0, 2);
+
+        failing.fail_index = failing.alloc_index + fail_off;
+        if (e.insertTextMulti("XX")) |_| {
+            failing.fail_index = 10_000;
+            var out: [32]u8 = undefined;
+            try std.testing.expectEqualStrings("XX XX XX", buf.copyRange(0, buf.len, &out));
+            try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+            try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+            break;
+        } else |err| {
+            failing.fail_index = 10_000;
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
+            try std.testing.expectEqual(@as(u32, 0), e.undo_group);
+        }
+    }
+    try std.testing.expect(fail_off < 16);
+}
+
+// ---- tests migrated from editor/linops.zig ----
+
+test "copyRangeInto and copyRangeBig free previous heap buffer across multi-cursor loop" {
+    const alloc = std.testing.allocator;
+    const SmallBuf = @import("small_buf.zig").SmallBuf;
+    const big1 = try alloc.alloc(u8, 17_000);
+    defer alloc.free(big1);
+    @memset(big1, 'a');
+    const big2 = try alloc.alloc(u8, 18_000);
+    defer alloc.free(big2);
+    @memset(big2, 'b');
+
+    const initial = try std.fmt.allocPrint(alloc, "{s} {s}", .{ big1, big2 });
+    defer alloc.free(initial);
+    var buf = try Buffer.init(alloc, initial);
+    defer buf.deinit();
+    var editor = Editor.init(alloc, &buf);
+    defer editor.deinit();
+
+    {
+        var sb: SmallBuf(u8, 16384) = .{};
+        defer sb.deinit();
+        const s1 = try linops_ops.copyRangeInto(&editor, &buf, 0, big1.len, &sb);
+        try std.testing.expectEqual(big1.len, s1.len);
+        const s2 = try linops_ops.copyRangeInto(&editor, &buf, big1.len + 1, initial.len, &sb);
+        try std.testing.expectEqual(big2.len, s2.len);
+    }
+
+    {
+        var stack: [16384]u8 = undefined;
+        var heap: ?[]u8 = null;
+        defer if (heap) |h| editor.allocator.free(h);
+        const s1 = editor.copyRangeBig(&buf, 0, big1.len, &stack, &heap);
+        try std.testing.expectEqual(big1.len, s1.len);
+        const s2 = editor.copyRangeBig(&buf, big1.len + 1, initial.len, &stack, &heap);
+        try std.testing.expectEqual(big2.len, s2.len);
+    }
+
+    const cs = [_]CursorPos{
+        .{ .cursor = big1.len, .anchor = 0, .seq = 1 },
+        .{ .cursor = initial.len, .anchor = big1.len + 1, .seq = 2 },
+    };
+    try editor.setCursors(&cs, 0, 1);
+    try editor.toggleBlockComment(&buf);
+    try editor.changeCase(&buf, .upper);
+
+    var probe: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("/*AAAAAA", buf.copyRange(0, 8, &probe));
+}
+
+test "toggleComment respects buf.lang line_comment and skips empty line_comment" {
+    const alloc = std.testing.allocator;
+    const langs_data = @import("langs_data.zig");
+
+    {
+        var buf = try Buffer.init(alloc, "  x = 1\n  y = 2");
+        defer buf.deinit();
+        buf.lang = langs_data.detect("main.py");
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, buf.len);
+        try editor.toggleComment(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("  # x = 1\n  # y = 2", buf.copyRange(0, buf.len, &out));
+        try editor.toggleComment(&buf);
+        try std.testing.expectEqualStrings("  x = 1\n  y = 2", buf.copyRange(0, buf.len, &out));
+    }
+    {
+        var buf = try Buffer.init(alloc, "local x = 1");
+        defer buf.deinit();
+        buf.lang = langs_data.detect("init.lua");
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        try editor.toggleComment(&buf);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("-- local x = 1", buf.copyRange(0, buf.len, &out));
+        try editor.toggleComment(&buf);
+        try std.testing.expectEqualStrings("local x = 1", buf.copyRange(0, buf.len, &out));
+    }
+    {
+        const no_lc_lang = langs_data.Lang{
+            .name = "css",
+            .exts = &[_][]const u8{".css"},
+            .line_comment = "",
+            .keywords = &[_][]const u8{},
+        };
+        var buf = try Buffer.init(alloc, "body { color: red; }");
+        defer buf.deinit();
+        buf.lang = &no_lc_lang;
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        const serial0 = buf.edit_serial;
+        try editor.toggleComment(&buf);
+        try std.testing.expectEqual(serial0, buf.edit_serial);
+        try std.testing.expect(!editor.dirty);
+        try std.testing.expectEqual(@as(usize, 0), editor.undo_stack.items.len);
+    }
+}
+
+test "stripTrailingWhitespace preserves mid-line spaces past 8KB" {
+    const alloc = std.testing.allocator;
+    const prefix = try alloc.alloc(u8, 8190);
+    defer alloc.free(prefix);
+    @memset(prefix, 'x');
+    const suffix = try alloc.alloc(u8, 500);
+    defer alloc.free(suffix);
+    @memset(suffix, 'y');
+
+    const text = try std.fmt.allocPrint(alloc, "{s}  {s}   \nend  ", .{ prefix, suffix });
+    defer alloc.free(text);
+    var buf = try Buffer.init(alloc, text);
+    defer buf.deinit();
+    var editor = Editor.init(alloc, &buf);
+    defer editor.deinit();
+
+    try editor.stripTrailingWhitespace(&buf);
+    const want = try std.fmt.allocPrint(alloc, "{s}  {s}\nend", .{ prefix, suffix });
+    defer alloc.free(want);
+    const got = try alloc.alloc(u8, buf.len);
+    defer alloc.free(got);
+    _ = buf.copyRange(0, buf.len, got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "autoindentRegion compares byte columns against indent_level * 4" {
+    const alloc = std.testing.allocator;
+    {
+        const clean = "fn main() {\n    x();\n}\n";
+        var buf = try Buffer.init(alloc, clean);
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, buf.len);
+        try editor.autoindentRegion(&buf);
+        try std.testing.expectEqual(@as(usize, 0), editor.undo_stack.items.len);
+        var out: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(clean, buf.copyRange(0, buf.len, &out));
+    }
+    {
+        var buf = try Buffer.init(alloc, "fn main() {\n a();\n\tb();\n        c();\n    }\n");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, buf.len);
+        try editor.autoindentRegion(&buf);
+        var out: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("fn main() {\n    a();\n    b();\n    c();\n}\n", buf.copyRange(0, buf.len, &out));
+    }
+}
+
+test "sortLines clamps restored cursors and anchors to valid UTF-8 codepoint boundaries" {
+    const alloc = std.testing.allocator;
+    {
+        var buf = try Buffer.init(alloc, "中\nzzzz");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(0, 6);
+        try editor.sortLines(&buf);
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("zzzz\n中", buf.copyRange(0, buf.len, &out));
+        const p = editor.primary();
+        try std.testing.expectEqual(@as(usize, 5), p.cursor);
+        try std.testing.expect((buf.at(p.cursor) & 0xC0) != 0x80);
+        try std.testing.expectEqual(@as(u8, 0xE4), buf.at(p.cursor));
+        editor.setSinglePos(p.cursor);
+        try editor.insertText("x");
+        const after = buf.copyRange(0, buf.len, &out);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(after));
+        try std.testing.expectEqualStrings("zzzz\nx中", after);
+    }
+    {
+        var buf = try Buffer.init(alloc, "中\nzzzz");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        editor.setSingleSelection(6, 0);
+        try editor.sortLines(&buf);
+        try std.testing.expectEqual(@as(usize, 5), editor.primary().anchor);
+        try std.testing.expectEqual(@as(usize, 0), editor.primary().cursor);
+    }
+    {
+        var buf = try Buffer.init(alloc, "中\nzzzz");
+        defer buf.deinit();
+        var editor = Editor.init(alloc, &buf);
+        defer editor.deinit();
+        const cs = [_]CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 },
+            .{ .cursor = 6, .anchor = 6, .seq = 2 },
+        };
+        try editor.setCursors(&cs, 1, 1);
+        try editor.sortLines(&buf);
+        try std.testing.expectEqual(@as(usize, 2), editor.cursorCount());
+        try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].cursor);
+        try std.testing.expectEqual(@as(usize, 5), editor.allCursors()[1].anchor);
+    }
+}
+
+test "copyRangeInto returns OutOfMemory instead of panicking and handles inverted range" {
+    const alloc = std.testing.allocator;
+    const SmallBuf = @import("small_buf.zig").SmallBuf;
+    const big = try alloc.alloc(u8, 17_000);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    var buf = try Buffer.init(alloc, big);
+    defer buf.deinit();
+    var editor = Editor.init(std.testing.failing_allocator, &buf);
+    defer editor.deinit();
+
+    var sb: SmallBuf(u8, 16384) = .{};
+    defer sb.deinit();
+    try std.testing.expectError(error.OutOfMemory, linops_ops.copyRangeInto(&editor, &buf, 0, big.len, &sb));
+    const empty = try linops_ops.copyRangeInto(&editor, &buf, 100, 10, &sb);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+// ---- P2-34 regression tests ----
+
+test "P2-34: selectAllOccurrences scans incrementally across many lines, whole-word, reversed, and multiline patterns" {
+    const alloc = testing.allocator;
+
+    // 1. Many lines with multiple occurrences per line + partial word rejection (whole-word from empty caret).
+    {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        const line_str = "foo foobar foo barfoo foo\n";
+        const n_lines: usize = 400;
+        try doc.ensureTotalCapacity(alloc, line_str.len * n_lines);
+        for (0..n_lines) |_| doc.appendSliceAssumeCapacity(line_str);
+
+        var buf = try Buffer.init(alloc, doc.items);
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        // Caret inside the 2nd whole-word "foo" on line 1 (offset = line_str.len + 11).
+        const start_off = line_str.len + 12;
+        ed.setSinglePos(start_off);
+        try ed.selectAllOccurrences(&buf);
+
+        try testing.expectEqual(n_lines * 3, ed.cursorCount());
+        // Primary should stay on line 1's 2nd whole-word "foo" (index 4).
+        try testing.expectEqual(@as(usize, 4), ed.primary_index);
+        const cs = ed.allCursors();
+        try testing.expectEqual(@as(usize, 0), cs[0].anchor);
+        try testing.expectEqual(@as(usize, 3), cs[0].cursor);
+        try testing.expectEqual(@as(usize, 3), cs[0].desired_col);
+        try testing.expectEqual(@as(usize, 11), cs[1].anchor);
+        try testing.expectEqual(@as(usize, 14), cs[1].cursor);
+        try testing.expectEqual(@as(usize, 14), cs[1].desired_col);
+        try testing.expectEqual(@as(usize, 22), cs[2].anchor);
+        try testing.expectEqual(@as(usize, 25), cs[2].cursor);
+        try testing.expectEqual(@as(usize, 25), cs[2].desired_col);
+    }
+
+    // 2. Reversed explicit selection preserves reversed orientation and desired_col.
+    {
+        var buf = try Buffer.init(alloc, "ab cd ab\nab");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+        ed.setSingleSelection(8, 6); // reversed "ab" at col 6..8
+        try ed.selectAllOccurrences(&buf);
+        try testing.expectEqual(@as(usize, 3), ed.cursorCount());
+        try testing.expectEqual(@as(usize, 1), ed.primary_index);
+        for (ed.allCursors()) |c| {
+            try testing.expect(c.isReversed());
+            try testing.expectEqual(buf.byteToLineCol(c.cursor).col, c.desired_col);
+        }
+    }
+
+    // 3. Multi-line pattern matches incrementally with accurate desired_col for both forward and reversed.
+    {
+        var buf = try Buffer.init(alloc, "xx\naa\nbb\nzz\naa\nbb\n");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+        // Forward selection of "aa\nbb" (bytes 3..8).
+        ed.setSingleSelection(3, 8);
+        try ed.selectAllOccurrences(&buf);
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        const fwd = ed.allCursors();
+        try testing.expectEqual(@as(usize, 3), fwd[0].anchor);
+        try testing.expectEqual(@as(usize, 8), fwd[0].cursor);
+        try testing.expectEqual(@as(usize, 2), fwd[0].desired_col);
+        try testing.expectEqual(@as(usize, 12), fwd[1].anchor);
+        try testing.expectEqual(@as(usize, 17), fwd[1].cursor);
+        try testing.expectEqual(@as(usize, 2), fwd[1].desired_col);
+
+        // Reversed selection of "aa\nbb" (anchor 17, cursor 12).
+        ed.setSingleSelection(17, 12);
+        try ed.selectAllOccurrences(&buf);
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        const rev = ed.allCursors();
+        try testing.expectEqual(@as(usize, 3), rev[0].cursor);
+        try testing.expectEqual(@as(usize, 0), rev[0].desired_col);
+        try testing.expectEqual(@as(usize, 12), rev[1].cursor);
+        try testing.expectEqual(@as(usize, 0), rev[1].desired_col);
+    }
+}
+
+test "P2-34: createCursorRelative preserves focus_index and seq when all candidates merge into existing cursors" {
+    const alloc = testing.allocator;
+
+    // 1. Primary & focus on bottom line: pressing Down produces only a merging candidate -> focus stays on index 1.
+    {
+        var buf = try Buffer.init(alloc, "abcd\nefgh");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        const cs = [_]CursorPos{
+            .{ .cursor = 2, .anchor = 2, .desired_col = 2, .seq = 10 },
+            .{ .cursor = 7, .anchor = 7, .desired_col = 2, .seq = 20 },
+        };
+        try ed.setCursors(&cs, 1, 1);
+        const foc_seq_before = ed.focusCursor().seq;
+
+        ed.createCursorRelative(&buf, false);
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try testing.expectEqual(@as(usize, 1), ed.primary_index);
+        try testing.expectEqual(@as(usize, 1), ed.focus_index);
+        try testing.expectEqual(foc_seq_before, ed.focusCursor().seq);
+    }
+
+    // 2. 3-line buffer with focus in middle (index 1) and primary at bottom (index 2): pressing Down merges all -> focus stays at index 1.
+    {
+        var buf = try Buffer.init(alloc, "aaaa\nbbbb\ncccc");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        const cs = [_]CursorPos{
+            .{ .cursor = 2, .anchor = 2, .desired_col = 2, .seq = 1 },
+            .{ .cursor = 7, .anchor = 7, .desired_col = 2, .seq = 2 },
+            .{ .cursor = 12, .anchor = 12, .desired_col = 2, .seq = 3 },
+        };
+        try ed.setCursors(&cs, 2, 1);
+        const foc_seq_before = ed.focusCursor().seq;
+
+        ed.createCursorRelative(&buf, false);
+        try testing.expectEqual(@as(usize, 3), ed.cursorCount());
+        try testing.expectEqual(@as(usize, 2), ed.primary_index);
+        try testing.expectEqual(@as(usize, 1), ed.focus_index);
+        try testing.expectEqual(foc_seq_before, ed.focusCursor().seq);
+    }
+
+    // 3. Pressing Up when all candidates merge into existing cursor 0 preserves focus_index = 1.
+    {
+        var buf = try Buffer.init(alloc, "abcd\nefgh");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        const cs = [_]CursorPos{
+            .{ .cursor = 2, .anchor = 2, .desired_col = 2, .seq = 10 },
+            .{ .cursor = 7, .anchor = 7, .desired_col = 2, .seq = 20 },
+        };
+        try ed.setCursors(&cs, 0, 1);
+        const foc_seq_before = ed.focusCursor().seq;
+
+        ed.createCursorRelative(&buf, true);
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try testing.expectEqual(@as(usize, 0), ed.primary_index);
+        try testing.expectEqual(@as(usize, 1), ed.focus_index);
+        try testing.expectEqual(foc_seq_before, ed.focusCursor().seq);
+    }
+
+    // 4. Two new candidates merging with EACH OTHER on a blank line still focus the new cursor (not 0).
+    {
+        var buf = try Buffer.init(alloc, "0123456789\n");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        const cs = [_]CursorPos{
+            .{ .cursor = 2, .anchor = 2, .desired_col = 2, .seq = 1 },
+            .{ .cursor = 7, .anchor = 7, .desired_col = 7, .seq = 2 },
+        };
+        try ed.setCursors(&cs, 0, 1);
+        ed.createCursorRelative(&buf, false);
+        try testing.expectEqual(@as(usize, 3), ed.cursorCount());
+        try testing.expectEqual(@as(usize, 0), ed.primary_index);
+        try testing.expectEqual(@as(usize, 2), ed.focus_index);
+        try testing.expectEqual(@as(usize, 11), ed.focusCursor().cursor);
+    }
+}
+
+test "P2-34: autoindentRegion preserves selection, multi-cursors, and undo/redo cursor snapshots" {
+    const alloc = testing.allocator;
+
+    // 1. Single selection covering whole block stays aligned to the full re-indented block.
+    {
+        var buf = try Buffer.init(alloc, "fn main() {\n a();\n    }\n");
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        ed.setSingleSelection(0, buf.len);
+        try ed.autoindentRegion(&buf);
+        const got = try bufferText(alloc, &buf);
+        defer alloc.free(got);
+        try testing.expectEqualStrings("fn main() {\n    a();\n}\n", got);
+        try testing.expectEqual(@as(usize, 0), ed.primary().anchor);
+        try testing.expectEqual(buf.len, ed.primary().cursor);
+    }
+
+    // 2. Multi-cursor spanning two independent blocks autoindents both, preserves both selections,
+    //    and round-trips cleanly through single-step undo/redo.
+    {
+        const initial = "fn a() {\n x();\n}\n\nfn b() {\n        y();\n}\n";
+        var buf = try Buffer.init(alloc, initial);
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        const b1_end = std.mem.indexOf(u8, initial, "\n\n").? + 1;
+        const b2_start = b1_end + 1;
+        const pre = [_]CursorPos{
+            .{ .cursor = b1_end, .anchor = 0, .seq = 1 },
+            .{ .cursor = initial.len, .anchor = b2_start, .seq = 2 },
+        };
+        try ed.setCursors(&pre, 0, 1);
+
+        try ed.autoindentRegion(&buf);
+        const want = "fn a() {\n    x();\n}\n\nfn b() {\n    y();\n}\n";
+        {
+            const got = try bufferText(alloc, &buf);
+            defer alloc.free(got);
+            try testing.expectEqualStrings(want, got);
+        }
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        const post = ed.allCursors();
+        const want_b1_end = std.mem.indexOf(u8, want, "\n\n").? + 1;
+        const want_b2_start = want_b1_end + 1;
+        try testing.expectEqual(@as(usize, 0), post[0].anchor);
+        try testing.expectEqual(want_b1_end, post[0].cursor);
+        try testing.expectEqual(want_b2_start, post[1].anchor);
+        try testing.expectEqual(want.len, post[1].cursor);
+        try testing.expectEqual(@as(usize, 0), ed.primary_index);
+        try testing.expectEqual(@as(usize, 1), ed.focus_index);
+
+        // Single undo reverts both blocks AND restores both original selections.
+        try ed.undo();
+        {
+            const got = try bufferText(alloc, &buf);
+            defer alloc.free(got);
+            try testing.expectEqualStrings(initial, got);
+        }
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try testing.expectEqual(@as(usize, 0), ed.allCursors()[0].anchor);
+        try testing.expectEqual(b1_end, ed.allCursors()[0].cursor);
+        try testing.expectEqual(b2_start, ed.allCursors()[1].anchor);
+        try testing.expectEqual(initial.len, ed.allCursors()[1].cursor);
+
+        // Redo re-applies both blocks AND restores both migrated selections.
+        try ed.redo();
+        {
+            const got = try bufferText(alloc, &buf);
+            defer alloc.free(got);
+            try testing.expectEqualStrings(want, got);
+        }
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        try testing.expectEqual(want.len, ed.allCursors()[1].cursor);
+    }
+
+    // 3. Selection starting AFTER leading whitespace keeps exact code selection (doesn't swallow indent).
+    {
+        const initial = "fn a() {\n  x();\n}\n";
+        var buf = try Buffer.init(alloc, initial);
+        defer buf.deinit();
+        var ed = Editor.init(alloc, &buf);
+        defer ed.deinit();
+
+        const x_pos = std.mem.indexOf(u8, initial, "x();").?;
+        const cs = [_]CursorPos{
+            .{ .cursor = 0, .anchor = 0, .seq = 1 },
+            .{ .cursor = x_pos + 4, .anchor = x_pos, .seq = 2 },
+        };
+        try ed.setCursors(&cs, 0, 1);
+        try ed.autoindentRegion(&buf);
+        try testing.expectEqual(@as(usize, 2), ed.cursorCount());
+        const sel = ed.allCursors()[1];
+        var out: [16]u8 = undefined;
+        try testing.expectEqualStrings("x();", buf.copyRange(sel.start(), sel.end(), &out));
+    }
+}
+
 test {
-    // pull the undo-group, linops, and multicursor tests into zig build test (r5 §七-8)
+    // pull pure sub-module declarations into zig build test
+    _ = @import("editor/types.zig");
     _ = @import("editor/undo.zig");
+    _ = @import("editor/edit.zig");
+    _ = @import("editor/motion.zig");
     _ = @import("editor/linops.zig");
     _ = @import("editor/multicursor.zig");
 }

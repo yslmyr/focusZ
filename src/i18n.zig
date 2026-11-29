@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const platform = @import("platform/mod.zig");
+const wchar = @import("wchar.zig");
 
 pub const Lang = enum { en, zh };
 
@@ -183,9 +184,55 @@ const table = [_]Entry{
     .{ .en = "Indexing files...", .zh = "正在索引文件..." },
 };
 
+const FmtKind = enum(u8) { s, d };
+
+const FmtSig = struct {
+    items: [16]FmtKind = undefined,
+    len: usize = 0,
+
+    fn eql(a: FmtSig, b: FmtSig) bool {
+        if (a.len != b.len) return false;
+        for (a.items[0..a.len], b.items[0..b.len]) |x, y| {
+            if (x != y) return false;
+        }
+        return true;
+    }
+};
+
+fn parseFmtSig(s: []const u8) error{InvalidPlaceholder}!FmtSig {
+    var sig: FmtSig = .{};
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '{') {
+            if (i + 2 >= s.len or s[i + 2] != '}') return error.InvalidPlaceholder;
+            const kind: FmtKind = switch (s[i + 1]) {
+                's' => .s,
+                'd' => .d,
+                else => return error.InvalidPlaceholder,
+            };
+            if (sig.len >= sig.items.len) return error.InvalidPlaceholder;
+            sig.items[sig.len] = kind;
+            sig.len += 1;
+            i += 3;
+        } else if (s[i] == '}') {
+            return error.InvalidPlaceholder;
+        } else {
+            i += 1;
+        }
+    }
+    return sig;
+}
+
 comptime {
+    @setEvalBranchQuota(20_000);
     if (table.len != @typeInfo(Key).@"enum".field_names.len)
         @compileError("i18n table out of sync with Key enum");
+    for (table) |e| {
+        const en_sig = parseFmtSig(e.en) catch @compileError("i18n invalid placeholder in en template");
+        const zh_sig = parseFmtSig(e.zh) catch @compileError("i18n invalid placeholder in zh template");
+        if (!en_sig.eql(zh_sig))
+            @compileError("i18n placeholder sequence mismatch between en and zh");
+    }
 }
 
 /// Localized text for `key` in a specific language (comptime-callable).
@@ -218,9 +265,11 @@ pub fn fmtT(buf: []u8, tmpl: []const u8, args: anytype) []const u8 {
         if (tmpl[i] == '{' and i + 2 < tmpl.len and
             (tmpl[i + 1] == 's' or tmpl[i + 1] == 'd') and tmpl[i + 2] == '}')
         {
+            var fit = true;
             inline for (args, 0..) |arg, k| {
-                if (k == ai) appendArg(buf, &w, arg);
+                if (k == ai) fit = appendArg(buf, &w, arg);
             }
+            if (!fit) break;
             ai += 1;
             i += 3;
         } else {
@@ -235,17 +284,42 @@ pub fn fmtT(buf: []u8, tmpl: []const u8, args: anytype) []const u8 {
     return buf[0..w];
 }
 
-fn appendArg(buf: []u8, w: *usize, arg: anytype) void {
-    const T = @TypeOf(arg);
-    const piece = switch (@typeInfo(T)) {
-        .pointer => |p| if (p.child == u8)
-            (std.fmt.bufPrint(buf[w.*..], "{s}", .{arg}) catch return)
-        else
-            (std.fmt.bufPrint(buf[w.*..], "{}", .{arg}) catch return),
-        .int => std.fmt.bufPrint(buf[w.*..], "{d}", .{arg}) catch return,
-        else => std.fmt.bufPrint(buf[w.*..], "{}", .{arg}) catch return,
+fn isUtf8String(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .slice => p.child == u8,
+            .one => switch (@typeInfo(p.child)) {
+                .array => |a| a.child == u8,
+                else => false,
+            },
+            else => false,
+        },
+        else => false,
     };
-    w.* += piece.len;
+}
+
+fn appendArg(buf: []u8, w: *usize, arg: anytype) bool {
+    const T = @TypeOf(arg);
+    const rem = buf[w.*..];
+    if (comptime isUtf8String(T)) {
+        const s: []const u8 = if (comptime @typeInfo(T).pointer.size == .slice) arg else arg[0..];
+        if (s.len <= rem.len) {
+            @memcpy(rem[0..s.len], s);
+            w.* += s.len;
+            return true;
+        }
+        const n = wchar.truncateUtf8(s, rem.len);
+        @memcpy(rem[0..n], s[0..n]);
+        w.* += n;
+        return false;
+    } else {
+        const piece = switch (@typeInfo(T)) {
+            .int, .comptime_int => std.fmt.bufPrint(rem, "{d}", .{arg}) catch return false,
+            else => std.fmt.bufPrint(rem, "{}", .{arg}) catch return false,
+        };
+        w.* += piece.len;
+        return true;
+    }
 }
 
 /// The picker entry shown for a setting ("System" localizes; the concrete
@@ -312,20 +386,21 @@ test "table covers every key in both languages" {
 }
 
 test "placeholder parity between languages" {
-    // Same {d}/{s} multiset per key, or one bufPrint serves both languages.
+    // Exact {s}/{d} sequence (count AND order) must match per key.
     for (0..table.len) |i| {
-        try std.testing.expectEqual(countFmt(table[i].en), countFmt(table[i].zh));
+        const en_sig = try parseFmtSig(table[i].en);
+        const zh_sig = try parseFmtSig(table[i].zh);
+        try std.testing.expect(en_sig.eql(zh_sig));
     }
-}
-
-fn countFmt(s: []const u8) usize {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (std.mem.indexOfPos(u8, s, i, "{")) |j| {
-        n += 1;
-        i = j + 1;
-    }
-    return n;
+    // Verify signature check rejects swapped order, mismatched counts, and malformed placeholders.
+    const sd = try parseFmtSig("{s}: {d}");
+    const ds = try parseFmtSig("{d}: {s}");
+    try std.testing.expect(!sd.eql(ds));
+    const s_only = try parseFmtSig("{s}");
+    try std.testing.expect(!sd.eql(s_only));
+    try std.testing.expectError(error.InvalidPlaceholder, parseFmtSig("{x}"));
+    try std.testing.expectError(error.InvalidPlaceholder, parseFmtSig("unclosed {s"));
+    try std.testing.expectError(error.InvalidPlaceholder, parseFmtSig("stray }"));
 }
 
 test "parseSetting round trip" {
@@ -341,5 +416,44 @@ test "fmtT truncating Chinese template mid-character keeps valid UTF-8" {
         var storage: [32]u8 = undefined;
         const res = fmtT(storage[0..cap], tmpl, .{42});
         try std.testing.expect(std.unicode.utf8ValidateSlice(res));
+    }
+}
+
+test "P2-33: fmtT truncates overlong string args safely and stops without trailing template text" {
+    // 1. ASCII string arg truncated into remaining capacity; trailing " OK" must NOT be appended.
+    {
+        var storage: [12]u8 = undefined;
+        const name: []const u8 = "very_long_filename.zig";
+        const res = fmtT(&storage, "Saved {s} OK", .{name});
+        try std.testing.expectEqualStrings("Saved very_l", res);
+    }
+    // 2. Multi-byte UTF-8 string literal truncated mid-codepoint stays valid UTF-8 and stops cleanly.
+    {
+        var storage: [11]u8 = undefined;
+        const res = fmtT(&storage, "Saved {s} OK", .{"中文文件名.zig"});
+        try std.testing.expect(std.unicode.utf8ValidateSlice(res));
+        try std.testing.expectEqualStrings("Saved 中", res);
+    }
+    // 3. Integer arg hitting NoSpaceLeft stops cleanly without appending trailing template text.
+    {
+        var storage: [6]u8 = undefined;
+        const res = fmtT(&storage, "exit {d} done", .{@as(u32, 12345)});
+        try std.testing.expectEqualStrings("exit ", res);
+    }
+    // 4. Exhaustive capacity sweep across multi-arg UTF-8 template always yields exact UTF-8 prefix.
+    {
+        const tmpl = tFor(.zh, .n_saved_conv);
+        const path: []const u8 = "目录/中文文件.zig";
+        const enc: []const u8 = "GBK";
+        var full_buf: [128]u8 = undefined;
+        const full = fmtT(&full_buf, tmpl, .{ path, enc });
+        try std.testing.expect(std.unicode.utf8ValidateSlice(full));
+        for (0..full.len + 2) |cap| {
+            var storage: [128]u8 = undefined;
+            const res = fmtT(storage[0..cap], tmpl, .{ path, enc });
+            try std.testing.expect(std.unicode.utf8ValidateSlice(res));
+            try std.testing.expect(res.len <= cap);
+            try std.testing.expectEqualStrings(full[0..wchar.truncateUtf8(full, cap)], res);
+        }
     }
 }

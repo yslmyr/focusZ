@@ -1,5 +1,7 @@
 // Generated from focus's src/langs/*.jai (KEYWORDS extraction).
 // Extensions + line-comment styles mapped by hand.
+const std = @import("std");
+
 pub const Lang = struct {
     name: []const u8,
     exts: []const []const u8,
@@ -52,5 +54,3 @@ pub fn detect(path: []const u8) ?*const Lang {
     }
     return null;
 }
-
-const std = @import("std");

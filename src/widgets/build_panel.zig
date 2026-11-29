@@ -12,7 +12,7 @@ const viewport = @import("../viewport.zig");
 
 const App = app_mod.App;
 
-pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
+pub const Rect = viewport.Rect;
 
 /// Is the panel on screen? Everything else in this file is gated on it.
 pub fn visible(a: *const App) bool {
@@ -22,15 +22,7 @@ pub fn visible(a: *const App) bool {
 /// Client-space rect the panel occupies: the bottom strip above the status
 /// bar (paint.paintBuildPanel draws into exactly this region).
 pub fn rect(a: *App) Rect {
-    const h = viewport.buildPanelHeight(a);
-    const status_h = viewport.statusBarHeight(a);
-    const client_h: f32 = @floatFromInt(a.window.client_h);
-    return .{
-        .x = 0,
-        .y = client_h - status_h - h,
-        .w = @floatFromInt(a.window.client_w),
-        .h = h,
-    };
+    return viewport.buildPanelRect(a);
 }
 
 pub fn hit(a: *App, x: i32, y: i32) bool {

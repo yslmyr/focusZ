@@ -94,7 +94,7 @@ pub const Notify = struct {
         self.repaint();
         // Opt-in diagnostics (FOCUSZ_TRACE): the controlled driver asserts the
         // push -> show -> fade chain on these lines.
-        render.trace("notify push count={d} text=\"{s}\"", .{ self.count, self.texts[i][0..self.lens[i]] });
+        platform.trace("notify push count={d} text=\"{s}\"", .{ self.count, self.texts[i][0..self.lens[i]] });
     }
 
     fn armTimer(self: *Notify) void {
@@ -143,7 +143,7 @@ pub const Notify = struct {
             } else i += 1;
         }
         if (self.count == 0) {
-            render.trace("notify hide", .{});
+            platform.trace("notify hide", .{});
             platform.showWindowRaw(self.hwnd, w.SW_HIDE);
             if (self.tracking_timer) {
                 platform.killTimer(.{ .handle = self.hwnd }, .notify_fade);
@@ -208,7 +208,7 @@ pub const Notify = struct {
         // Premultiplied ARGB + the fade's constant alpha (same pass as the
         // palette); the surface helper owns UpdateLayeredWindow.
         const alpha = self.alphaNow();
-        render.trace("notify paint count={d} alpha={d} size={d}x{d}", .{ self.count, alpha, wpx, hpx });
+        platform.trace("notify paint count={d} alpha={d} size={d}x{d}", .{ self.count, alpha, wpx, hpx });
         surf.present(alpha);
     }
 

@@ -4,29 +4,27 @@
 //! Palette struct as decl aliases by palette.zig.
 
 const std = @import("std");
-const pal = @import("../palette.zig");
-const Palette = pal.Palette;
+const types = @import("types.zig");
 const commands = @import("../commands.zig");
 const field = @import("../field.zig");
 const file_io = @import("../file_io.zig");
-const render = @import("../render.zig");
 const platform = @import("../platform/mod.zig");
-const commands_mod = @import("../commands.zig");
-const max_results = pal.max_results;
-const list_cap = Palette.list_cap;
+const i18n = @import("../i18n.zig");
+const max_results = types.max_results;
+const list_cap = types.list_cap;
 const draw = @import("draw.zig");
 const pathTail = draw.pathTail;
-const Mode = pal.Mode;
+const Mode = types.Mode;
 
 /// Apply the highlighted theme immediately (live preview). No-op when the
 /// list is empty or the host did not install a preview callback.
-pub fn previewSelected(self: *Palette) void {
+pub fn previewSelected(self: anytype) void {
     if (self.mode != .themes) return;
     const cb = self.on_theme_preview orelse return;
     if (self.nthTheme(self.select_idx)) |t| cb(self.host, t);
 }
 
-pub fn fileDisplay(self: *const Palette, full_in: []const u8) []const u8 {
+pub fn fileDisplay(self: anytype, full_in: []const u8) []const u8 {
     var full = full_in;
     if (!std.mem.startsWith(u8, full, "\\\\?\\UNC\\") and std.mem.startsWith(u8, full, "\\\\?\\")) {
         full = full[4..];
@@ -47,7 +45,7 @@ fn fnv1aBytes(s: []const u8) u64 {
     return h;
 }
 
-pub fn invalidateFilterCache(self: *Palette) void {
+pub fn invalidateFilterCache(self: anytype) void {
     self.filter_cache_valid = false;
 }
 
@@ -58,13 +56,12 @@ fn canonicalCacheMode(mode: Mode) Mode {
 /// Rebuild the cached ranked index list only when mode, query, UI language,
 /// or backing slice identity changes (P1-6). Keeps WM_PAINT / WM_MOUSEMOVE /
 /// wheelScroll O(1) even on 25,000-file workspaces.
-fn ensureFilterCacheFor(self: *Palette, raw_mode: Mode) void {
+fn ensureFilterCacheFor(self: anytype, raw_mode: Mode) void {
     const mode = canonicalCacheMode(raw_mode);
     if (mode == .search) return;
 
     const qlen = @min(self.text_len, self.text_buf.len);
     const pattern = self.text_buf[0..qlen];
-    const i18n = @import("../i18n.zig");
     const qhash = fnv1aBytes(pattern);
     const file_ptr: usize = if (self.file_list.len > 0) @intFromPtr(self.file_list.ptr) else 0;
     const root_ptr: usize = if (self.file_list_root.len > 0) @intFromPtr(self.file_list_root.ptr) else 0;
@@ -178,20 +175,20 @@ fn ensureFilterCacheFor(self: *Palette, raw_mode: Mode) void {
 
 /// Selectable entries in the current self.mode (capped at max_results like the
 /// lists themselves — focus's dialog also windows its self.results).
-pub fn matchCount(self: *Palette) usize {
+pub fn matchCount(self: anytype) usize {
     if (self.mode == .search) return @min(self.result_count, max_results);
     ensureFilterCacheFor(self, self.mode);
     return self.filter_cache_count;
 }
 
 /// Total item count for sizing (NOT capped — counts every match).
-pub fn itemCount(self: *Palette) usize {
+pub fn itemCount(self: anytype) usize {
     if (self.mode == .search) return self.result_count;
     ensureFilterCacheFor(self, self.mode);
     return self.filter_cache_total;
 }
 
-pub fn nthCommand(self: *Palette, idx: usize) ?commands.Command {
+pub fn nthCommand(self: anytype, idx: usize) ?commands.Command {
     ensureFilterCacheFor(self, .commands);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -199,7 +196,7 @@ pub fn nthCommand(self: *Palette, idx: usize) ?commands.Command {
     return null;
 }
 
-pub fn nthFile(self: *Palette, idx: usize) ?[]const u8 {
+pub fn nthFile(self: anytype, idx: usize) ?[]const u8 {
     ensureFilterCacheFor(self, .files);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -207,7 +204,7 @@ pub fn nthFile(self: *Palette, idx: usize) ?[]const u8 {
     return null;
 }
 
-pub fn nthProject(self: *Palette, idx: usize) ?pal.ProjectItem {
+pub fn nthProject(self: anytype, idx: usize) ?types.ProjectItem {
     ensureFilterCacheFor(self, .projects);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -215,7 +212,7 @@ pub fn nthProject(self: *Palette, idx: usize) ?pal.ProjectItem {
     return null;
 }
 
-pub fn nthTheme(self: *Palette, idx: usize) ?[]const u8 {
+pub fn nthTheme(self: anytype, idx: usize) ?[]const u8 {
     ensureFilterCacheFor(self, .themes);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -225,11 +222,10 @@ pub fn nthTheme(self: *Palette, idx: usize) ?[]const u8 {
 
 /// Interface-language picker entries (label form, for drawing/filtering).
 fn uiLangLabels() [3][]const u8 {
-    const i18n = @import("../i18n.zig");
     return .{ i18n.settingLabel(.system), i18n.settingLabel(.en), i18n.settingLabel(.zh) };
 }
 
-pub fn nthUiLang(self: *Palette, idx: usize) ?[]const u8 {
+pub fn nthUiLang(self: anytype, idx: usize) ?[]const u8 {
     ensureFilterCacheFor(self, .ui_langs);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -239,8 +235,7 @@ pub fn nthUiLang(self: *Palette, idx: usize) ?[]const u8 {
 }
 
 /// Same ranking over the SETTINGS themselves (for the commit callback).
-pub fn nthUiLangSetting(self: *Palette, idx: usize) ?@import("../i18n.zig").Setting {
-    const i18n = @import("../i18n.zig");
+pub fn nthUiLangSetting(self: anytype, idx: usize) ?i18n.Setting {
     ensureFilterCacheFor(self, .ui_langs);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -249,7 +244,7 @@ pub fn nthUiLangSetting(self: *Palette, idx: usize) ?@import("../i18n.zig").Sett
     return null;
 }
 
-pub fn nthLanguage(self: *Palette, idx: usize) ?[]const u8 {
+pub fn nthLanguage(self: anytype, idx: usize) ?[]const u8 {
     ensureFilterCacheFor(self, .languages);
     if (idx >= self.filter_cache_count) return null;
     const src_idx: usize = self.filter_cache_indices[idx];
@@ -287,7 +282,7 @@ pub fn rankInsert(comptime T: type, items: []T, scores: []i32, n: *usize, item: 
 /// palette bug).
 fn commandScore(pattern: []const u8, cmd: commands.Command) i32 {
     var score = commands.fuzzyScore(pattern, cmd.name);
-    if (@import("../i18n.zig").lang == .zh) {
+    if (i18n.lang == .zh) {
         const zh = commands.fuzzyScore(pattern, commands.nameZh(cmd.id));
         if (zh > score) score = zh;
     }
@@ -295,7 +290,7 @@ fn commandScore(pattern: []const u8, cmd: commands.Command) i32 {
 }
 
 /// Collect matching commands ranked by focus's fuzzy score (cached O(1)).
-pub fn filteredCommands(self: *Palette, out: []commands.Command) usize {
+pub fn filteredCommands(self: anytype, out: []commands.Command) usize {
     ensureFilterCacheFor(self, .commands);
     const take = @min(out.len, self.filter_cache_count);
     for (0..take) |i| {
@@ -304,7 +299,7 @@ pub fn filteredCommands(self: *Palette, out: []commands.Command) usize {
     return take;
 }
 
-pub fn filteredFiles(self: *Palette, out: [][]const u8) usize {
+pub fn filteredFiles(self: anytype, out: [][]const u8) usize {
     ensureFilterCacheFor(self, .files);
     const take = @min(out.len, self.filter_cache_count);
     for (0..take) |i| {
@@ -313,7 +308,7 @@ pub fn filteredFiles(self: *Palette, out: [][]const u8) usize {
     return take;
 }
 
-fn projectScore(pattern: []const u8, item: pal.ProjectItem) i32 {
+fn projectScore(pattern: []const u8, item: types.ProjectItem) i32 {
     if (pattern.len == 0) return 1;
     const ns = commands.fuzzyScore(pattern, item.name);
     const ps = commands.fuzzyScore(pattern, item.path);
@@ -321,7 +316,7 @@ fn projectScore(pattern: []const u8, item: pal.ProjectItem) i32 {
     return ps;
 }
 
-pub fn filteredProjects(self: *Palette, out: []pal.ProjectItem) usize {
+pub fn filteredProjects(self: anytype, out: []types.ProjectItem) usize {
     ensureFilterCacheFor(self, .projects);
     const take = @min(out.len, self.filter_cache_count);
     for (0..take) |i| {
@@ -331,7 +326,7 @@ pub fn filteredProjects(self: *Palette, out: []pal.ProjectItem) usize {
 }
 
 /// focus: smart case — sensitive iff the needle contains uppercase ASCII.
-pub fn effectiveCaseSensitive(self: *Palette) bool {
+pub fn effectiveCaseSensitive(self: anytype) bool {
     if (self.case_override) |c| return c;
     for (self.text_buf[0..self.text_len]) |ch| {
         if (ch >= 'A' and ch <= 'Z') return true;
@@ -340,20 +335,14 @@ pub fn effectiveCaseSensitive(self: *Palette) bool {
 }
 
 /// Live search (focus restarts the search on every input event).
-pub fn rerunSearch(self: *Palette) void {
+pub fn rerunSearch(self: anytype) void {
     self.select_idx = 0;
     self.scroll = 0;
     self.total_matches = 0;
     // Disk changed since the cache was built (watcher flagged, report
     // step #7): rebuild before scanning — focus finder.jai's
     // need_to_refresh_results semantics.
-    {
-        const a: *@import("../app.zig").App = @ptrCast(@alignCast(self.host));
-        if (a.search.cache_stale) {
-            a.search.cache_stale = false;
-            @import("../search.zig").buildSearchCache(a);
-        }
-    }
+    if (self.refresh_search_cache) |cb| cb(self.host);
     self.result_count = if (self.run_search) |cb|
         cb(self.host, self.text_buf[0..self.text_len], self.effectiveCaseSensitive(), self.whole_word, self.regex_search, &self.results, &self.total_matches)
     else
@@ -361,7 +350,7 @@ pub fn rerunSearch(self: *Palette) void {
     if (self.hwnd != null) platform.invalidateRect(self.hwnd);
 }
 
-pub fn commit(self: *Palette) void {
+pub fn commit(self: anytype) void {
     switch (self.mode) {
         .commands => {
             const n = self.matchCount();
@@ -449,40 +438,42 @@ pub fn commit(self: *Palette) void {
     }
 }
 
-pub fn backspace(self: *Palette) void {
-    field.backspace(&self.text_buf, &self.text_len);
+/// Shared post-edit refresh for every input mutation (`WM_CHAR`, `backspace`,
+/// `paste`): resets selection/scroll, invalidates the ranked filter cache,
+/// re-runs live search or repaints + previews the newly highlighted theme,
+/// and keeps the IME anchor aligned with the updated text width.
+pub fn onInputChanged(self: anytype) void {
     self.invalidateFilterCache();
     self.select_idx = 0;
     self.scroll = 0;
     if (self.mode == .search) {
-        self.rerunSearch(); // live
-    } else if (self.mode == .themes) {
-        self.previewSelected(); // filter changed -> the highlighted theme changed
+        self.rerunSearch(); // live (also invalidates hwnd)
+    } else {
+        self.invalidate();
+        if (self.mode == .themes) self.previewSelected();
     }
+    self.syncIme();
+}
+
+pub fn backspace(self: anytype) void {
+    field.backspace(&self.text_buf, &self.text_len);
+    self.onInputChanged();
 }
 
 /// Paste the clipboard into the input line, then refresh exactly like
 /// the typed-input path (live search / list repaint + theme preview).
 /// Single-line field: CR/LF become spaces so a multi-line copy doesn't
 /// wedge the pattern. pub for the field-level paste test.
-pub fn paste(self: *Palette) void {
+pub fn paste(self: anytype) void {
     std.debug.assert(self.created); // paste allocates through `allocator` (re-review §6 guard)
     const text = file_io.clipboardReadText(self.hwnd, self.allocator) orelse return;
     defer self.allocator.free(text);
     field.pasteBytes(&self.text_buf, &self.text_len, text);
-    self.invalidateFilterCache();
-    self.select_idx = 0;
-    self.scroll = 0;
-    if (self.mode == .search) {
-        self.rerunSearch(); // live
-    } else {
-        if (self.hwnd != null) platform.invalidateRect(self.hwnd);
-        if (self.mode == .themes) self.previewSelected();
-    }
+    self.onInputChanged();
 }
 
 /// Keep the selection inside the self.visible window (focus-style scrolling list).
-pub fn clampScroll(self: *Palette) void {
+pub fn clampScroll(self: anytype) void {
     if (self.select_idx < self.scroll) self.scroll = self.select_idx;
     if (self.select_idx >= self.scroll + list_cap) self.scroll = self.select_idx + 1 - list_cap;
     const count = self.matchCount();
@@ -492,14 +483,11 @@ pub fn clampScroll(self: *Palette) void {
 
 /// Palette meaning of a mapped action (the table is the SCOPE default
 /// table: Esc/Enter/Backspace/Up/Down/PgUp/PgDn/Tab + Alt-C/W/R).
-pub fn applyAction(self: *Palette, action: commands_mod.CommandId) bool {
+pub fn applyAction(self: anytype, action: commands.CommandId) bool {
     switch (action) {
         .escape => self.close(true),
         .open_entry => self.commit(),
-        .delete_left_char => {
-            self.backspace();
-            if (self.mode != .search) self.invalidate();
-        },
+        .delete_left_char => self.backspace(),
         .move_up => self.moveSelect(-1, true),
         .move_down => self.moveSelect(1, true),
         .move_up_one_page => self.moveSelect(-@as(i32, list_cap), false),
@@ -510,19 +498,19 @@ pub fn applyAction(self: *Palette, action: commands_mod.CommandId) bool {
             self.case_override = !self.effectiveCaseSensitive();
             // Opt-in diagnostics (FOCUSZ_TRACE): the controlled driver
             // asserts the option state, not just a repaint.
-            @import("../render.zig").trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
+            platform.trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
             self.rerunSearch();
         },
         .toggle_whole_word => {
             if (self.mode != .search) return false;
             self.whole_word = !self.whole_word;
-            @import("../render.zig").trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
+            platform.trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
             self.rerunSearch();
         },
         .toggle_regex_search => {
             if (self.mode != .search) return false;
             self.regex_search = !self.regex_search;
-            @import("../render.zig").trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
+            platform.trace("palette option case={} word={} regex={}", .{ self.effectiveCaseSensitive(), self.whole_word, self.regex_search });
             self.rerunSearch();
         },
         // Tab has no palette meaning today (focus keeps it for the dialog
@@ -532,7 +520,7 @@ pub fn applyAction(self: *Palette, action: commands_mod.CommandId) bool {
     return true;
 }
 
-pub fn moveSelect(self: *Palette, delta: i32, wrap: bool) void {
+pub fn moveSelect(self: anytype, delta: i32, wrap: bool) void {
     const count: i32 = @intCast(self.matchCount());
     if (count == 0) return;
     var idx: i32 = @intCast(self.select_idx);
@@ -547,128 +535,4 @@ pub fn moveSelect(self: *Palette, delta: i32, wrap: bool) void {
     self.clampScroll();
     if (self.hwnd != null) platform.invalidateRect(self.hwnd);
     if (self.mode == .themes) self.previewSelected(); // live theme preview
-}
-
-test "palette .files strips root/prefix, supports O(1) empty filter, and caps matchCount" {
-    const t = std.testing;
-    const alloc = t.allocator;
-
-    var pal_local: Palette = .{};
-    pal_local.mode = .files;
-    pal_local.file_list_root = "G:\\JingQi\\Code\\Tools\\";
-
-    try t.expectEqualStrings("src\\main.zig", pal_local.fileDisplay("\\\\?\\g:\\jingqi\\code\\tools\\src\\main.zig"));
-    try t.expectEqualStrings("D:\\other\\a.txt", pal_local.fileDisplay("D:\\other\\a.txt"));
-
-    var files: [max_results + 20][]const u8 = undefined;
-    var owned: [max_results + 20][]u8 = undefined;
-    for (0..files.len) |i| {
-        owned[i] = try std.fmt.allocPrint(alloc, "G:\\JingQi\\Code\\Tools\\src\\f_{d}.zig", .{i});
-        files[i] = owned[i];
-    }
-    defer for (owned) |o| alloc.free(o);
-
-    pal_local.file_list = &files;
-    pal_local.text_len = 0;
-
-    try t.expectEqual(@as(usize, max_results), pal_local.matchCount());
-    try t.expectEqual(@as(usize, files.len), pal_local.itemCount());
-
-    var out: [64][]const u8 = undefined;
-    try t.expectEqual(@as(usize, 64), pal_local.filteredFiles(&out));
-    try t.expectEqualStrings(files[0], out[0]);
-    try t.expectEqualStrings(files[63], out[63]);
-}
-
-test "palette filter cache avoids redundant rebuilds across paint/hover/wheel queries and invalidates on edits" {
-    const t = std.testing;
-    const alloc = t.allocator;
-
-    var files: [400][]const u8 = undefined;
-    var owned: [400][]u8 = undefined;
-    for (0..files.len) |i| {
-        owned[i] = try std.fmt.allocPrint(alloc, "C:\\repo\\src\\mod_{d}.zig", .{i});
-        files[i] = owned[i];
-    }
-    defer for (owned) |o| alloc.free(o);
-
-    var pal_local: Palette = .{};
-    pal_local.mode = .files;
-    pal_local.file_list_root = "C:\\repo\\";
-    pal_local.file_list = &files;
-    @memcpy(pal_local.text_buf[0..5], "mod_4");
-    pal_local.text_len = 5;
-
-    // First query builds the cache once.
-    const c1 = pal_local.matchCount();
-    try t.expect(c1 > 0);
-    const rebuilds_after_first = pal_local.filter_cache_rebuilds;
-    try t.expectEqual(@as(usize, 1), rebuilds_after_first);
-
-    // Repeated matchCount / itemCount / filteredFiles / nthFile read from cache in O(1).
-    try t.expectEqual(c1, pal_local.matchCount());
-    try t.expect(pal_local.itemCount() >= c1);
-    var out: [32][]const u8 = undefined;
-    const n = pal_local.filteredFiles(&out);
-    try t.expectEqual(@min(c1, out.len), n);
-    try t.expectEqualStrings(out[0], pal_local.nthFile(0).?);
-    try t.expectEqual(rebuilds_after_first, pal_local.filter_cache_rebuilds);
-
-    // Query edit triggers a single rebuild.
-    @memcpy(pal_local.text_buf[0..6], "mod_42");
-    pal_local.text_len = 6;
-    const c2 = pal_local.matchCount();
-    try t.expect(c2 > 0 and c2 < c1);
-    try t.expectEqual(rebuilds_after_first + 1, pal_local.filter_cache_rebuilds);
-
-    // Theme mode caches across repeated nthTheme lookups (WM_PAINT row loop).
-    const themes = [_][]const u8{ "C:\\t\\dark.focus-theme", "C:\\t\\light.focus-theme", "C:\\t\\solar.focus-theme" };
-    pal_local.mode = .themes;
-    pal_local.theme_list = &themes;
-    pal_local.text_len = 0;
-    try t.expectEqualStrings(themes[0], pal_local.nthTheme(0).?);
-    const theme_rebuilds = pal_local.filter_cache_rebuilds;
-    try t.expectEqualStrings(themes[1], pal_local.nthTheme(1).?);
-    try t.expectEqualStrings(themes[2], pal_local.nthTheme(2).?);
-    try t.expectEqual(@as(usize, 3), pal_local.matchCount());
-    try t.expectEqual(theme_rebuilds, pal_local.filter_cache_rebuilds);
-}
-
-test "palette .search commit skips duplicate close when on_search_pick already closed via focus loss (P2-19)" {
-    const t = std.testing;
-    const Ctx = struct {
-        pal: *Palette = undefined,
-        close_calls: usize = 0,
-        pick_closes: bool = true,
-        fn onPick(h: *anyopaque, _: pal.SearchResult) void {
-            const self: *@This() = @ptrCast(@alignCast(h));
-            if (self.pick_closes) self.pal.close(false);
-        }
-        fn onClose(h: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(h));
-            self.close_calls += 1;
-        }
-    };
-
-    var p: Palette = .{};
-    var ctx: Ctx = .{ .pal = &p };
-    p.host = &ctx;
-    p.mode = .search;
-    p.visible = true;
-    p.results[0] = .{ .file = "a.zig", .line = 1, .text = "hi" };
-    p.result_count = 1;
-    p.on_search_pick = Ctx.onPick;
-    p.on_close = Ctx.onClose;
-
-    p.commit();
-    try t.expect(!p.visible);
-    try t.expectEqual(@as(usize, 1), ctx.close_calls);
-
-    // If on_search_pick did NOT close the palette, commit still closes it once.
-    ctx.close_calls = 0;
-    ctx.pick_closes = false;
-    p.visible = true;
-    p.commit();
-    try t.expect(!p.visible);
-    try t.expectEqual(@as(usize, 1), ctx.close_calls);
 }

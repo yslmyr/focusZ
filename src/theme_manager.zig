@@ -1,20 +1,16 @@
 // theme list, live preview, persistence.
 const std = @import("std");
 
-const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const wchar = @import("wchar.zig");
 const i18n = @import("i18n.zig");
-const palette = @import("palette.zig");
 const app_mod = @import("app.zig");
+const editor_manager = @import("editor_manager.zig");
 
 const theme = @import("theme.zig");
 const App = app_mod.App;
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
-
-const viewport = @import("viewport.zig");
-const PaneRect = viewport.PaneRect;
 
 const invalidate = @import("app.zig").invalidate; // the painter bookkeeping lives on the state root (A5)
 /// Re-apply the current theme and rebuild font/brush resources after a
@@ -133,25 +129,74 @@ pub fn applyThemeFile(a: *App, path: []const u8) void {
 }
 
 // ---- theme preference (survives restarts) ----
-// Committed theme paths are written to focused.theme next to focused.session
-// (same exe/CWD-relative convention) and re-applied on startup.
+// Committed theme paths are written to `<exe_dir>\focused.theme` next to
+// `focused.session` (P2-8) and re-applied on startup (falling back to CWD
+// `focused.theme` on read for smooth migration).
 pub fn saveThemePref(path: []const u8) void {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], "focused.theme") catch return;
+    var path_buf: [1024 * 3]u8 = undefined;
+    const pref_path = editor_manager.exeRelativePathBuf(&path_buf, "focused.theme");
+    var wname: [1024:0]u16 = @splat(0);
+    _ = wchar.toUtf16Z(wname[0..], pref_path) catch return;
     _ = platform.writeSmallFile(@ptrCast(&wname), path);
+}
+
+/// Read the trimmed path stored in `focused.theme` (`<exe_dir>\focused.theme`,
+/// falling back to CWD `focused.theme`). Caller owns the returned slice.
+pub fn loadSavedThemePath(allocator: std.mem.Allocator) ?[]u8 {
+    const content = editor_manager.loadExeRelativeFile(allocator, "focused.theme") orelse return null;
+    defer allocator.free(content);
+    const path = std.mem.trim(u8, content, " \t\r\n");
+    if (path.len == 0) return null;
+    return allocator.dupe(u8, path) catch null;
 }
 
 /// Startup: set app.theme from focused.theme. Parse-only by design — the
 /// caller's makeResources pass builds the brushes, and no window exists yet
 /// for the caption color. A missing/stale path silently keeps the default.
 pub fn loadSavedTheme(a: *App, allocator: std.mem.Allocator) void {
-    var wname: [64:0]u16 = @splat(0);
-    _ = wchar.toUtf16Z(wname[0..], "focused.theme") catch return;
-    const content = file_io.loadFile(allocator, @ptrCast(&wname)) catch return;
-    defer allocator.free(content);
-    const path = std.mem.trim(u8, content, " \t\r\n");
-    if (path.len == 0) return;
+    const path = loadSavedThemePath(allocator) orelse return;
+    defer allocator.free(path);
     if (loadThemeFile(allocator, path)) |t| a.theme = t;
+}
+
+fn resolveThemePathWithSaved(a: *App, alloc: std.mem.Allocator, saved_opt: ?[]const u8) ?[]u8 {
+    if (saved_opt) |saved| {
+        if (saved.len > 0) {
+            var wbuf: [1024:0]u16 = @splat(0);
+            if (wchar.toUtf16Z(wbuf[0..], saved)) |_| {
+                if (platform.fileExists(@ptrCast(&wbuf))) {
+                    return alloc.dupe(u8, saved) catch null;
+                }
+            } else |_| {}
+            if (a.themes.list.len == 0) refreshThemeList(a);
+            const saved_base = std.fs.path.basename(saved);
+            for (a.themes.list) |cand| {
+                if (std.ascii.eqlIgnoreCase(std.fs.path.basename(cand), saved_base)) {
+                    return alloc.dupe(u8, cand) catch null;
+                }
+            }
+        }
+    }
+    if (a.themes.list.len == 0) refreshThemeList(a);
+    for (a.themes.list) |cand| {
+        if (loadThemeFile(alloc, cand)) |parsed| {
+            if (std.meta.eql(parsed, a.theme)) {
+                return alloc.dupe(u8, cand) catch null;
+            }
+        }
+    }
+    if (a.themes.list.len > 0) return alloc.dupe(u8, a.themes.list[0]) catch null;
+    return null;
+}
+
+/// Resolve the active theme file path for `edit_current_theme` (P3-5):
+/// prefers the persisted `focused.theme` path (or its basename match in
+/// `a.themes.list`), then matches `a.theme` colors against `a.themes.list`,
+/// falling back to `a.themes.list[0]` only when nothing matches.
+pub fn resolveCurrentThemePath(a: *App, alloc: std.mem.Allocator) ?[]u8 {
+    const saved = loadSavedThemePath(alloc);
+    defer if (saved) |s| alloc.free(s);
+    return resolveThemePathWithSaved(a, alloc, saved);
 }
 
 pub fn previewThemeFile(a: *App, path: []const u8) void {
@@ -184,4 +229,71 @@ pub fn commitThemeFile(a: *App, path: []const u8) void {
     const note = i18n.bufFmt(&msg, .n_theme, .{base});
     a.notify.push(note);
     if (a.window.hwnd != null) invalidate(a, a.window.hwnd.?);
+}
+
+test "P3-5: resolveThemePathWithSaved prefers saved or active theme over list[0]" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var tmp_w: [1024]u16 = @splat(0);
+    var tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TEMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.getCurrentDirectory(tmp_w.len, &tmp_w);
+    try t.expect(tmp_n > 0 and tmp_n < tmp_w.len);
+    const tmp_u8 = try wchar.utf16LeToUtf8AllocExact(alloc, tmp_w[0..tmp_n]);
+    defer alloc.free(tmp_u8);
+    const tmp_dir = std.mem.trimEnd(u8, tmp_u8, "\\/");
+
+    const pid = platform.currentProcessId();
+    const p0 = try std.fmt.allocPrint(alloc, "{s}\\focusz_theme_a_{d}.focus-theme", .{ tmp_dir, pid });
+    defer alloc.free(p0);
+    const p1 = try std.fmt.allocPrint(alloc, "{s}\\focusz_theme_b_{d}.focus-theme", .{ tmp_dir, pid });
+    defer alloc.free(p1);
+
+    var w0: [1024:0]u16 = @splat(0);
+    var w1: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(w0[0..], p0);
+    _ = try wchar.toUtf16Z(w1[0..], p1);
+    try t.expect(platform.writeSmallFile(@ptrCast(&w0), "[colors]\nbackground0: 112233FF\n"));
+    defer _ = platform.deleteFile(@ptrCast(&w0));
+    try t.expect(platform.writeSmallFile(@ptrCast(&w1), "[colors]\nbackground0: 445566FF\n"));
+    defer _ = platform.deleteFile(@ptrCast(&w1));
+
+    var list_items = [_][]u8{ p0, p1 };
+    var app_local: App = .{};
+    app_local.allocator = alloc;
+    app_local.themes.list = &list_items;
+    const a: *App = &app_local;
+
+    // 1. Saved path exists on disk -> returns saved path directly (not list[0]).
+    {
+        const got = resolveThemePathWithSaved(a, alloc, p1) orelse return error.TestUnexpectedResult;
+        defer alloc.free(got);
+        try t.expectEqualStrings(p1, got);
+    }
+
+    // 2. Saved path moved directories -> matches basename in a.themes.list.
+    {
+        const moved = try std.fmt.allocPrint(alloc, "Z:\\nonexistent_dir\\focusz_theme_b_{d}.focus-theme", .{pid});
+        defer alloc.free(moved);
+        const got = resolveThemePathWithSaved(a, alloc, moved) orelse return error.TestUnexpectedResult;
+        defer alloc.free(got);
+        try t.expectEqualStrings(p1, got);
+    }
+
+    // 3. No saved path, a.theme matches p1 -> resolves p1 (not list[0]).
+    {
+        a.theme = loadThemeFile(alloc, p1) orelse return error.TestUnexpectedResult;
+        const got = resolveThemePathWithSaved(a, alloc, null) orelse return error.TestUnexpectedResult;
+        defer alloc.free(got);
+        try t.expectEqualStrings(p1, got);
+    }
+
+    // 4. No saved path and no matching theme -> falls back to list[0].
+    {
+        a.theme = theme.Theme.default();
+        const got = resolveThemePathWithSaved(a, alloc, null) orelse return error.TestUnexpectedResult;
+        defer alloc.free(got);
+        try t.expectEqualStrings(p0, got);
+    }
 }

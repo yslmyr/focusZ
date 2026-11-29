@@ -16,13 +16,15 @@ const palette_mod = @import("palette.zig");
 const notify_mod = @import("notify.zig");
 const input_mod = @import("input/input.zig");
 const keymap_mod = @import("input/keymap.zig");
-const confirm_mod = @import("widgets/confirm.zig");
+const confirm_mod = @import("confirm_dialog.zig");
+const lsp_types = @import("lsp/types.zig");
+const project_types = @import("project_types.zig");
 
 const w = @import("c.zig").w;
 const platform = @import("platform/mod.zig");
 
 /// Bumped on every delivery so the title bar always answers "which build?".
-pub const build_stamp = "r26-11-29-p1-fix";
+pub const build_stamp = "r26-11-30-dag-w2";
 
 /// Posted by the async file loader when its content is ready.
 pub const WM_APP_LOAD_DONE = platform.wm_app_load_done;
@@ -74,9 +76,21 @@ pub fn displayPath(a: *App, full_in: []const u8) []const u8 {
 /// Search-cache entry kind (report step #4): file = a real workspace file
 /// (path is the open/jump target); build = the build panel's output as a
 /// pseudo-file (a pick shows the panel; the content is a private dupe —
-/// the live a.build.out reallocs under a running build). Named at file
-/// scope so palette.SearchResult can carry it across the close/free.
-pub const SearchFileKind = enum { file, build };
+/// the live a.build.out reallocs under a running build). Re-exported from
+/// `palette/types.zig` so `palette.zig` never imports `app.zig`.
+pub const SearchFileKind = @import("palette/types.zig").SearchFileKind;
+
+pub const DeferredKind = enum {
+    quit_gate,
+    quit_save_all,
+};
+
+pub const DeferredAction = struct {
+    id: u64,
+    kind: DeferredKind,
+    slot: usize = 0,
+    saved_active: usize = 0,
+};
 
 pub const SearchFile = struct {
     path: []const u8,
@@ -255,6 +269,11 @@ pub const WindowChrome = struct {
     redraw_requested: bool = false,
     in_main_pump: bool = false,
     in_size_move: bool = false,
+    in_modal_dialog: bool = false,
+    pending_modal_load_done: bool = false,
+    pending_modal_build_done: bool = false,
+    pending_modal_watch: bool = false,
+    pending_modal_lsp: bool = false,
     launched_with_file_arg: bool = false,
     dpi: u32 = 96,
     frame_time_qpc: u64 = 0,
@@ -442,7 +461,7 @@ pub fn invalidate(a: *App, hwnd: w.HWND) void {
 pub fn invalidateNow(a: *App, hwnd: w.HWND) void {
     invalidate(a, hwnd);
     platform.updateWindow(.{ .handle = hwnd });
-    render.trace("invalidateNow: done", .{});
+    platform.trace("invalidateNow: done", .{});
 }
 
 /// Only the scroll position changed — allow the incremental scroll path.
@@ -555,10 +574,10 @@ pub const App = struct {
     /// bounded small — distinct dirs of open files usually 1-3.
     dir_watchers: std.ArrayList(*platform.DirWatcher) = .empty,
     /// LSP (lsp/manager.zig): server pool, one per (language, root).
-    lsp_servers: std.ArrayList(@import("lsp/manager.zig").Server) = .empty,
+    lsp_servers: std.ArrayList(lsp_types.Server) = .empty,
     /// Config-declared [lsp.*] definitions (loadConfig owns the strings and
     /// rewrites this fixed table; pointers into it stay stable between loads).
-    lsp_cfg_defs: [8]@import("lsp/manager.zig").Definition = undefined,
+    lsp_cfg_defs: [8]lsp_types.Definition = undefined,
     lsp_cfg_count: usize = 0,
     /// Per-def ext slices live HERE (a loop-local stack array made the
     /// table's exts dangle — multi-language review P0) and the owned ext
@@ -571,7 +590,7 @@ pub const App = struct {
     lsp_pending_path_len: usize = 0,
     lsp_pending_at: u64 = 0,
     /// Latest diagnostics per file (drained from the client by manager.tick).
-    lsp_diag_paths: [4][521]u8 = @splat(@splat(0)),
+    lsp_diag_paths: [4][2048]u8 = @splat(@splat(0)),
     lsp_diag_diags: [4]@import("lsp/client.zig").DocDiags = undefined,
     lsp_diag_count: usize = 0,
     /// Hover request serial in flight (stale answers dropped at drain).
@@ -602,7 +621,7 @@ pub const App = struct {
     /// review 2026-11-04 P2, removed).
     lsp_def_req: u64 = 0,
     palette: palette_mod.Palette = .{},
-    projects: @import("projects.zig").ProjectRegistry = .{},
+    projects: project_types.ProjectRegistry = .{},
     notify: notify_mod.Notify = .{},
 
     /// Key tables + chord state (P2b-2). Owns the user [[keymap]] bindings from
@@ -631,7 +650,7 @@ pub const App = struct {
     /// Deferred action queue (focus deferred_actions.jai, report step #1):
     /// re-run from the front each frame at the tail of drainInputFrame; a
     /// modal dialog parks the front action via the ticket below.
-    deferred: std.ArrayList(@import("deferred.zig").Action) = .empty,
+    deferred: std.ArrayList(DeferredAction) = .empty,
     deferred_next_id: u64 = 1,
     /// Crash safety net throttle (report step #8): qpcNow() stamp of the
     /// last periodic session save; 0 = never (save immediately when a

@@ -1,19 +1,18 @@
 //! Editor edit operations (A6 split of editor.zig; architecture review
-//! 2026-09-23 A6): plain functions on Editor, wired into the Editor struct
-//! as decl aliases by editor.zig. Cross-group calls go through
-//! self.method() and keep working regardless of home file.
+//! 2026-09-23 A6): plain functions on Editor (passed as `anytype` to keep
+//! src/editor/ a strict DAG with zero cycle back to editor.zig).
 
 const std = @import("std");
-const ed = @import("../editor.zig");
-const Editor = ed.Editor;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorEditPlan = ed.CursorEditPlan;
-pub fn insertText(self: *Editor, text: []const u8) !void {
+const types = @import("types.zig");
+const CursorEditPlan = types.CursorEditPlan;
+
+pub fn insertText(self: anytype, text: []const u8) !void {
     return self.insertTextMulti(text);
 }
 
 /// Insert a newline, inheriting each cursor line's leading whitespace.
-pub fn insertNewlineAutoIndent(self: *Editor, buf: *const Buffer) !void {
+pub fn insertNewlineAutoIndent(self: anytype, buf: *const Buffer) !void {
     const src = self.allCursors();
     const n = src.len;
     const Span = struct { off: usize, len: usize };
@@ -67,11 +66,11 @@ pub fn insertNewlineAutoIndent(self: *Editor, buf: *const Buffer) !void {
 }
 
 /// Delete [start, end) with undo recording (public, used by cut).
-pub fn deleteRangePublic(self: *Editor, start: usize, end: usize) !void {
+pub fn deleteRangePublic(self: anytype, start: usize, end: usize) !void {
     try self.deleteRangeRecorded(start, end);
 }
 
-pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
+pub fn deleteRangeRecorded(self: anytype, start: usize, end: usize) !void {
     const s = @min(start, self.buffer.len);
     const e = @min(end, self.buffer.len);
     if (s >= e) return;
@@ -96,16 +95,16 @@ pub fn deleteRangeRecorded(self: *Editor, start: usize, end: usize) !void {
     self.stampUndoAfter();
 }
 
-pub fn deleteSelection(self: *Editor) !void {
+pub fn deleteSelection(self: anytype) !void {
     if (!self.hasSelection()) return;
     const sel = self.selection();
     try self.deleteRangeRecorded(sel.start, sel.end);
 }
 
-pub fn backspace(self: *Editor) !void {
+pub fn backspace(self: anytype) !void {
     return self.deleteAtAllCursors(.left);
 }
 
-pub fn deleteForward(self: *Editor) !void {
+pub fn deleteForward(self: anytype) !void {
     return self.deleteAtAllCursors(.right);
 }

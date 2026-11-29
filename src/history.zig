@@ -14,9 +14,7 @@
 const std = @import("std");
 
 const app_mod = @import("app.zig");
-const editor_manager = @import("editor_manager.zig");
 const platform = @import("platform/mod.zig");
-const viewport = @import("viewport.zig");
 
 const App = app_mod.App;
 
@@ -28,24 +26,6 @@ const min_line_threshold: usize = 10;
 fn currentAnchor(a: *App) app_mod.HistoryEntry {
     const lc = a.workspace.buffer.byteToLineCol(a.workspace.editor.focusCursor().cursor);
     return .{ .slot = a.workspace.active, .line = lc.line };
-}
-
-/// Jump the active editor to an entry (slot switch when needed, then line
-/// start + centered view). Uses the ANCHOR-FREE jump: landing on a history
-/// entry must not push into / truncate the ring being traversed.
-/// Jump the active editor to an entry (slot switch when needed, then line
-/// start + centered view). Uses the ANCHOR-FREE jump: landing on a history
-/// entry must not push into / truncate the ring being traversed. Returns
-/// false for a dead entry (its slot was closed since) — callers keep
-/// walking instead of swallowing the keypress (step-#5 review P2-2).
-fn gotoEntry(a: *App, e: app_mod.HistoryEntry, hwnd: @import("c.zig").w.HWND) bool {
-    if (e.slot >= a.workspace.slots.items.len) return false; // closed since: entry is dead
-    if (e.slot != a.workspace.active) editor_manager.activateBuffer(a, e.slot);
-    a.workspace.editor.clearExtraCursors();
-    viewport.jumpToLineNoAnchor(a, e.line);
-    editor_manager.updateTitle(a, hwnd);
-    @import("app.zig").invalidate(a, hwnd);
-    return true;
 }
 
 fn push(a: *App, entry: app_mod.HistoryEntry) void {
@@ -101,28 +81,33 @@ pub fn update(a: *App) void {
     push(a, cur);
 }
 
-pub fn goBack(a: *App, hwnd: @import("c.zig").w.HWND) void {
+/// Step backward through the navigation ring to the nearest live entry that
+/// differs from the caret's current anchor, skipping entries equal to here or
+/// targeting closed (out-of-range) slots. Pure ring traversal — callers
+/// (`editor_manager.goBack`) perform the buffer switch and viewport jump.
+pub fn stepBack(a: *App) ?app_mod.HistoryEntry {
+    const cur = currentAnchor(a);
     while (a.workspace.cursor_hist_pos > a.workspace.cursor_hist_head) {
         a.workspace.cursor_hist_pos -= 1;
         const e = a.workspace.cursor_hist[a.workspace.cursor_hist_pos % a.workspace.cursor_hist.len];
-        const cur = currentAnchor(a);
-        if (e.slot != cur.slot or e.line != cur.line) {
-            if (gotoEntry(a, e, hwnd)) return; // dead slot: keep walking (P2-2)
-        }
+        if (e.slot >= a.workspace.slots.items.len) continue; // dead slot: keep walking (P2-2)
+        if (e.slot != cur.slot or e.line != cur.line) return e;
     }
+    return null;
 }
 
-pub fn goForward(a: *App, hwnd: @import("c.zig").w.HWND) void {
-    // Forward lives in [pos, head + len); skip entries equal to here.
+/// Step forward through the navigation ring ([pos, head + len)) to the nearest
+/// live entry that differs from the caret's current anchor.
+pub fn stepForward(a: *App) ?app_mod.HistoryEntry {
+    const cur = currentAnchor(a);
     const end = a.workspace.cursor_hist_head + a.workspace.cursor_hist_len;
     while (a.workspace.cursor_hist_pos < end) {
         const e = a.workspace.cursor_hist[a.workspace.cursor_hist_pos % a.workspace.cursor_hist.len];
         a.workspace.cursor_hist_pos += 1;
-        const cur = currentAnchor(a);
-        if (e.slot != cur.slot or e.line != cur.line) {
-            if (gotoEntry(a, e, hwnd)) return; // dead slot: keep walking
-        }
+        if (e.slot >= a.workspace.slots.items.len) continue; // dead slot: keep walking
+        if (e.slot != cur.slot or e.line != cur.line) return e;
     }
+    return null;
 }
 
 /// Compact history ring on closing a tab, dropping dead entries for

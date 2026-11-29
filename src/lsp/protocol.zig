@@ -101,9 +101,10 @@ pub const FrameSplitter = struct {
     }
 };
 
-// ---- file URI codec (standard form: file:///D:/dir/file.ts) ----
+// ---- file URI codec (local: file:///D:/dir/file.ts; UNC: file://host/share/file.ts) ----
 
-/// `D:\dir\a b.ts` -> `file:///D:/dir/a%20b.ts` (into `out`, NUL-free).
+/// `D:\dir\a b.ts` -> `file:///D:/dir/a%20b.ts`,
+/// `\\host\share\a b.ts` -> `file://host/share/a%20b.ts` (into `out`, NUL-free).
 pub fn pathToUri(path: []const u8, out: []u8) ?[]const u8 {
     var n: usize = 0;
     const put = struct {
@@ -114,8 +115,34 @@ pub fn pathToUri(path: []const u8, out: []u8) ?[]const u8 {
             return true;
         }
     }.f;
-    if (!put(out, &n, "file:///")) return null;
-    for (path) |c| {
+
+    var rest = path;
+    var is_unc = false;
+    if (rest.len >= 4 and (rest[0] == '\\' or rest[0] == '/') and (rest[1] == '\\' or rest[1] == '/') and rest[2] == '?' and (rest[3] == '\\' or rest[3] == '/')) {
+        const after_ext = rest[4..];
+        if (after_ext.len >= 4 and std.ascii.eqlIgnoreCase(after_ext[0..3], "UNC") and (after_ext[3] == '\\' or after_ext[3] == '/')) {
+            is_unc = true;
+            rest = after_ext[4..];
+        } else {
+            rest = after_ext;
+        }
+    } else if (rest.len >= 2 and (rest[0] == '\\' or rest[0] == '/') and (rest[1] == '\\' or rest[1] == '/')) {
+        is_unc = true;
+        rest = rest[2..];
+    }
+
+    if (is_unc) {
+        var skip: usize = 0;
+        while (skip < rest.len and (rest[skip] == '\\' or rest[skip] == '/')) : (skip += 1) {}
+        rest = rest[skip..];
+        if (rest.len == 0) return null;
+        if (!put(out, &n, "file://")) return null;
+    } else {
+        if (!put(out, &n, "file:///")) return null;
+    }
+
+    const hex_digits = "0123456789ABCDEF";
+    for (rest) |c| {
         // Unreserved chars go through; everything else percent-encodes
         // (upper hex, UTF-8 bytes pass individually — they are all >0x7F
         // and encode to %XX each, which is exactly RFC 3986 for UTF-8).
@@ -131,22 +158,50 @@ pub fn pathToUri(path: []const u8, out: []u8) ?[]const u8 {
         if (unreserved) {
             if (!put(out, &n, &[_]u8{c})) return null;
         } else {
-            var hex: [3]u8 = .{ '%', 0, 0 };
-            _ = std.fmt.bufPrint(hex[1..], "{X:0>2}", .{c}) catch unreachable;
+            const hex = [3]u8{ '%', hex_digits[c >> 4], hex_digits[c & 0x0F] };
             if (!put(out, &n, &hex)) return null;
         }
     }
     return out[0..n];
 }
 
-/// `file:///D:/dir/a%20b.ts` -> `D:\dir\a b.ts` (into `out`).
+/// `file:///D:/dir/a%20b.ts` -> `D:\dir\a b.ts`,
+/// `file://host/share/a%20b.ts` -> `\\host\share\a b.ts` (into `out`).
 pub fn uriToPath(uri: []const u8, out: []u8) ?[]const u8 {
-    const prefix = "file:///";
-    if (!std.mem.startsWith(u8, uri, prefix)) return null;
+    const scheme = "file://";
+    if (!std.mem.startsWith(u8, uri, scheme)) return null;
+    const after_scheme = uri[scheme.len..];
+    if (after_scheme.len == 0) return null;
+
+    var is_unc = false;
+    var body: []const u8 = after_scheme;
+    if (after_scheme[0] == '/') {
+        if (after_scheme.len >= 2 and after_scheme[1] == '/') {
+            // RFC 8089 4-slash (or 5-slash) UNC URI form: file:////host/share/path
+            var skip: usize = 2;
+            while (skip < after_scheme.len and after_scheme[skip] == '/') : (skip += 1) {}
+            if (skip >= after_scheme.len) return null;
+            is_unc = true;
+            body = after_scheme[skip..];
+        } else {
+            body = after_scheme[1..];
+        }
+    } else if (after_scheme.len >= "localhost/".len and std.ascii.eqlIgnoreCase(after_scheme[0.."localhost/".len], "localhost/")) {
+        body = after_scheme["localhost/".len..];
+    } else {
+        // RFC 8089 non-local authority: file://host/share/path -> \\host\share\path
+        is_unc = true;
+        body = after_scheme;
+    }
+
     var n: usize = 0;
-    var i: usize = prefix.len;
-    const body = uri[i..];
-    i = 0;
+    if (is_unc) {
+        if (out.len < 2) return null;
+        out[0] = '\\';
+        out[1] = '\\';
+        n = 2;
+    }
+    var i: usize = 0;
     while (i < body.len) {
         const c = body[i];
         if (n >= out.len) return null;
@@ -250,6 +305,37 @@ test "uri codec round-trips windows paths with spaces and CJK" {
     const uri = pathToUri(path, &ubuf).?;
     try t.expectEqualStrings("file:///D:/proj/a%20b/%E4%B8%AD%E6%96%87/x.ts", uri);
     try t.expectEqualStrings(path, uriToPath(uri, &pbuf).?);
+}
+
+test "P2-17: uri codec round-trips UNC and extended-length Windows paths" {
+    const t = std.testing;
+    var ubuf: [512]u8 = undefined;
+    var pbuf: [512]u8 = undefined;
+
+    // Standard UNC path: \\host\share\path -> file://host/share/path (NOT file://///)
+    const unc = "\\\\host\\share\\dir\\a b\\中文\\x.ts";
+    const unc_uri = pathToUri(unc, &ubuf).?;
+    try t.expectEqualStrings("file://host/share/dir/a%20b/%E4%B8%AD%E6%96%87/x.ts", unc_uri);
+    try t.expectEqualStrings(unc, uriToPath(unc_uri, &pbuf).?);
+
+    // Extended-length UNC prefix: \\?\UNC\host\share\path -> file://host/share/path
+    const ext_unc_uri = pathToUri("\\\\?\\UNC\\server\\vol\\src\\app.ts", &ubuf).?;
+    try t.expectEqualStrings("file://server/vol/src/app.ts", ext_unc_uri);
+    try t.expectEqualStrings("\\\\server\\vol\\src\\app.ts", uriToPath(ext_unc_uri, &pbuf).?);
+
+    // Extended-length local path: \\?\D:\dir\x.ts -> file:///D:/dir/x.ts
+    const ext_local_uri = pathToUri("\\\\?\\D:\\dir\\x.ts", &ubuf).?;
+    try t.expectEqualStrings("file:///D:/dir/x.ts", ext_local_uri);
+    try t.expectEqualStrings("D:\\dir\\x.ts", uriToPath(ext_local_uri, &pbuf).?);
+
+    // RFC 8089 4-slash UNC URI and localhost authority also decode cleanly.
+    try t.expectEqualStrings("\\\\host\\share\\x.ts", uriToPath("file:////host/share/x.ts", &pbuf).?);
+    try t.expectEqualStrings("D:\\proj\\x.ts", uriToPath("file://localhost/D:/proj/x.ts", &pbuf).?);
+
+    // Degenerate / non-file URIs rejected.
+    try t.expectEqual(@as(?[]const u8, null), pathToUri("\\\\", &ubuf));
+    try t.expectEqual(@as(?[]const u8, null), uriToPath("file://", &pbuf));
+    try t.expectEqual(@as(?[]const u8, null), uriToPath("http://host/share/x.ts", &pbuf));
 }
 
 test "utf16 position math: ascii, CJK, emoji, clamping" {

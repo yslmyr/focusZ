@@ -96,11 +96,11 @@ Check 'A5b keymap maps Ctrl+B to toggle_build_panel' ($keymap -match 'toggle_bui
 
 # ---- A6: build stamp tracks the delivered batch (FINDINGS #5 closed) -----
 # FINDINGS #5 is CLOSED (this checker sync): the stamp tracks the current
-# delivery batch (r26-11-29-p1-fix) and the finding stays closed.
+# delivery batch (r26-11-30-dag-w2) and the finding stays closed.
 $app = ReadText (Join-Path $SrcDir 'app.zig')
 $findings = ReadText (Join-Path $root 'tools\baseline\FINDINGS.md')
-$a6ok = ($app -match 'build_stamp = "r26-11-29-p1-fix"') -and ($findings -match '(?m)^## 5\. build stamp.*CLOSED')
-Check 'A6a build stamp current + FINDINGS #5 closed' $a6ok 'app.zig build_stamp = r26-11-29-p1-fix and FINDINGS #5 closed'
+$a6ok = ($app -match 'build_stamp = "r26-11-30-dag-w2"') -and ($findings -match '(?m)^## 5\. build stamp.*CLOSED')
+Check 'A6a build stamp current + FINDINGS #5 closed' $a6ok 'app.zig build_stamp = r26-11-30-dag-w2 and FINDINGS #5 closed'
 
 # ---- A7: A6/A9 tool scripts stay parseable by Windows PowerShell 5.1 -----
 # FINDINGS #8: BOM-less non-ASCII breaks 5.1 parsing. Parse (do not run) each

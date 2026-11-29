@@ -21,35 +21,16 @@ const std = @import("std");
 
 const app_mod = @import("app.zig");
 const editor_manager = @import("editor_manager.zig");
-const confirm_mod = @import("widgets/confirm.zig");
+const confirm_mod = @import("confirm_dialog.zig");
 const platform = @import("platform/mod.zig");
 
 const App = app_mod.App;
 
 pub const Result = enum { done, retry, wait, cancel };
 
-/// The pipeline focusZ runs. More flows migrate here as they need modal
-/// confirmation chains; report step #1 deliberately scopes to the quit
-/// flow, the one that already had a hand-rolled re-entrant gate.
-pub const Kind = enum {
-    /// The quit confirm itself: any dirty buffer -> the dialog; Save grows
-    /// this action into quit_save_all and appends a trailing quit action;
-    /// Don't Save quits discarding; Cancel withdraws. All clean -> quit now.
-    quit_gate,
-    /// Save every dirty buffer in slot order (parking on each save-conflict
-    /// dialog), then restore the originally active buffer.
-    quit_save_all,
-};
-
-pub const Action = struct {
-    id: u64,
-    kind: Kind,
-    /// quit_save_all: next slot index to examine.
-    slot: usize = 0,
-    /// quit_save_all: the buffer that was active when the flow started;
-    /// restored when the save pass completes.
-    saved_active: usize = 0,
-};
+/// Re-exported from `app.zig` (Wave 2 DAG decoupling).
+pub const Kind = app_mod.DeferredKind;
+pub const Action = app_mod.DeferredAction;
 
 /// The one quit entry point (adversarial review r2, P0-6 kept): every quit
 /// request becomes the quit_gate action; a Save answer grows the pipeline

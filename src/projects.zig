@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 
 const app_mod = @import("app.zig");
 const App = app_mod.App;
+const project_types = @import("project_types.zig");
 const platform = @import("platform/mod.zig");
 const wchar = @import("wchar.zig");
 const file_io = @import("file_io.zig");
@@ -20,31 +21,8 @@ const palette = @import("palette.zig");
 
 pub const registry_filename = "focused.projects";
 
-pub const ProjectEntry = struct {
-    name: []u8,
-    root: []u8,
-    open_files: std.ArrayList([]u8) = .empty,
-    active_file: usize = 0,
-
-    pub fn deinit(self: *ProjectEntry, alloc: Allocator) void {
-        if (self.name.len > 0) alloc.free(self.name);
-        if (self.root.len > 0) alloc.free(self.root);
-        for (self.open_files.items) |f| alloc.free(f);
-        self.open_files.deinit(alloc);
-        self.* = .{ .name = &.{}, .root = &.{} };
-    }
-};
-
-pub const ProjectRegistry = struct {
-    items: std.ArrayList(ProjectEntry) = .empty,
-    active_idx: ?usize = null,
-
-    pub fn deinit(self: *ProjectRegistry, alloc: Allocator) void {
-        for (self.items.items) |*it| it.deinit(alloc);
-        self.items.deinit(alloc);
-        self.* = .{};
-    }
-};
+pub const ProjectEntry = project_types.ProjectEntry;
+pub const ProjectRegistry = project_types.ProjectRegistry;
 
 fn isDriveRoot(p: []const u8) bool {
     return p.len == 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and p[2] == '\\';
@@ -655,6 +633,7 @@ fn switchToProjectInner(a: *App, raw_root: []const u8, auto_open_finder: bool, c
 
     const had_placeholder = (a.workspace.slots.items.len == 1 and isEmptyPlaceholder(a.workspace.slots.items[0]));
     var opened_count: usize = 0;
+    var async_pending = false;
     const saved_active_file = a.projects.items.items[0].active_file;
     var target_active_path: ?[]const u8 = null;
     if (saved_active_file < a.projects.items.items[0].open_files.items.len) {
@@ -662,11 +641,28 @@ fn switchToProjectInner(a: *App, raw_root: []const u8, auto_open_finder: bool, c
     }
 
     for (a.projects.items.items[0].open_files.items) |fp| {
+        const prev_slots = a.workspace.slots.items.len;
+        const had_loader = a.loader.thread != null;
         editor_manager.openFile(a, fp) catch |err| {
             platform.trace("switchToProject openFile '{s}' failed: {}", .{ fp, err });
             continue;
         };
-        opened_count += 1;
+        if (a.workspace.slots.items.len > prev_slots) {
+            opened_count += 1;
+        } else if (!had_loader and a.loader.thread != null) {
+            // P2-4: large file started async load; do not count as synchronously
+            // opened or prematurely delete the empty placeholder slot.
+            async_pending = true;
+        } else {
+            for (a.workspace.slots.items) |slot| {
+                if (slot.path) |sp| {
+                    if (pathsEqualIgnoreCase(sp, fp)) {
+                        opened_count += 1;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     if (opened_count > 0 and had_placeholder and a.workspace.slots.items.len > 1 and isEmptyPlaceholder(a.workspace.slots.items[0])) {
@@ -701,7 +697,7 @@ fn switchToProjectInner(a: *App, raw_root: []const u8, auto_open_finder: bool, c
         a.notify.push(i18n.bufFmt(&msg, .n_project_switched, .{a.projects.items.items[0].name}));
     }
 
-    if (auto_open_finder and opened_count == 0 and a.window.hwnd != null) {
+    if (auto_open_finder and opened_count == 0 and !async_pending and a.window.hwnd != null) {
         a.palette.file_list = a.search.file_list;
         a.palette.file_list_root = a.search.file_list_root;
         a.palette.files_loading = a.search.indexing;
@@ -734,7 +730,13 @@ pub fn addProjectByPath(a: *App, raw_root: []const u8, auto_open_finder: bool) v
 }
 
 pub fn addProjectInteractive(a: *App) void {
-    const picked = platform.pickFolderDialog(a.allocator, a.window.hwnd, i18n.t(.dlg_pick_project_dir)) orelse return;
+    const picked = blk: {
+        // P2-12: defer async slot-mutating Win32 messages while the nested
+        // modal folder-picker message loop is running.
+        a.window.in_modal_dialog = true;
+        defer a.window.in_modal_dialog = false;
+        break :blk platform.pickFolderDialog(a.allocator, a.window.hwnd, i18n.t(.dlg_pick_project_dir));
+    } orelse return;
     defer a.allocator.free(picked);
     addProjectByPath(a, picked, true);
 }
@@ -881,6 +883,7 @@ pub fn syncStartupProject(a: *App) void {
 }
 
 fn teardownProjectTestApp(a: *App, alloc: Allocator) void {
+    editor_manager.joinAsyncLoad(a);
     for (a.workspace.slots.items, 0..) |slot, i| {
         var seen = false;
         for (a.workspace.slots.items[0..i]) |prev| {
@@ -1017,10 +1020,14 @@ test "project add, switch, session restore, dirty preservation, close, and delet
     const Buffer = @import("buffer.zig").Buffer;
     const Editor = @import("editor.zig").Editor;
 
-    // Preserve any existing focused.session in CWD and focused.projects in exe_dir.
-    var sess_w: [64:0]u16 = @splat(0);
-    _ = try wchar.toUtf16Z(sess_w[0..], "focused.session");
-    const saved_sess = file_io.loadFile(alloc, @ptrCast(&sess_w)) catch null;
+    // Preserve any existing focused.session and focused.projects in exe_dir.
+    const sess_path_opt = editor_manager.sessionFilePath(alloc) catch null;
+    defer if (sess_path_opt) |sp| alloc.free(sp);
+    const saved_sess: ?[]u8 = if (sess_path_opt) |sp| blk: {
+        var sw: [1024:0]u16 = @splat(0);
+        _ = wchar.toUtf16Z(sw[0..], sp) catch break :blk null;
+        break :blk file_io.loadFile(alloc, @ptrCast(&sw)) catch null;
+    } else null;
     const reg_path_opt = registryFilePath(alloc) catch null;
     defer if (reg_path_opt) |rp| alloc.free(rp);
     const saved_reg: ?[]u8 = if (reg_path_opt) |rp| blk: {
@@ -1029,12 +1036,17 @@ test "project add, switch, session restore, dirty preservation, close, and delet
         break :blk file_io.loadFile(alloc, @ptrCast(&rw)) catch null;
     } else null;
     defer {
-        if (saved_sess) |s| {
-            _ = platform.writeSmallFile(&sess_w, s);
-            alloc.free(s);
-        } else {
-            _ = platform.deleteFile(&sess_w);
+        if (sess_path_opt) |sp| {
+            var sw: [1024:0]u16 = @splat(0);
+            if (wchar.toUtf16Z(sw[0..], sp)) |_| {
+                if (saved_sess) |s| {
+                    _ = platform.writeSmallFile(&sw, s);
+                } else {
+                    _ = platform.deleteFile(&sw);
+                }
+            } else |_| {}
         }
+        if (saved_sess) |s| alloc.free(s);
         if (reg_path_opt) |rp| {
             var rw: [1024:0]u16 = @splat(0);
             if (wchar.toUtf16Z(rw[0..], rp)) |_| {
@@ -1309,4 +1321,116 @@ test "P2-15: copyProjectNameTruncated preserves UTF-8 codepoint boundaries for >
     try t.expect(trunc.len <= 128);
     try t.expectEqual(@as(usize, 126), trunc.len); // 42 * 3 bytes
     try t.expect(std.unicode.utf8ValidateSlice(trunc));
+}
+
+test "P2-4: switchToProject tracks async large-file load without miscounting or dropping placeholder" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const Buffer = @import("buffer.zig").Buffer;
+    const Editor = @import("editor.zig").Editor;
+
+    // Backup/restore exe_dir session & registry files.
+    const sess_path_opt = editor_manager.sessionFilePath(alloc) catch null;
+    defer if (sess_path_opt) |sp| alloc.free(sp);
+    const saved_sess: ?[]u8 = if (sess_path_opt) |sp| blk: {
+        var sw: [1024:0]u16 = @splat(0);
+        _ = wchar.toUtf16Z(sw[0..], sp) catch break :blk null;
+        break :blk file_io.loadFile(alloc, @ptrCast(&sw)) catch null;
+    } else null;
+    const reg_path_opt = registryFilePath(alloc) catch null;
+    defer if (reg_path_opt) |rp| alloc.free(rp);
+    const saved_reg: ?[]u8 = if (reg_path_opt) |rp| blk: {
+        var rw: [1024:0]u16 = @splat(0);
+        _ = wchar.toUtf16Z(rw[0..], rp) catch break :blk null;
+        break :blk file_io.loadFile(alloc, @ptrCast(&rw)) catch null;
+    } else null;
+    defer {
+        if (sess_path_opt) |sp| {
+            var sw: [1024:0]u16 = @splat(0);
+            if (wchar.toUtf16Z(sw[0..], sp)) |_| {
+                if (saved_sess) |s| {
+                    _ = platform.writeSmallFile(&sw, s);
+                } else {
+                    _ = platform.deleteFile(&sw);
+                }
+            } else |_| {}
+        }
+        if (saved_sess) |s| alloc.free(s);
+        if (reg_path_opt) |rp| {
+            var rw: [1024:0]u16 = @splat(0);
+            if (wchar.toUtf16Z(rw[0..], rp)) |_| {
+                if (saved_reg) |sr| {
+                    _ = platform.writeSmallFile(&rw, sr);
+                } else {
+                    _ = platform.deleteFile(&rw);
+                }
+            } else |_| {}
+        }
+        if (saved_reg) |sr| alloc.free(sr);
+    }
+
+    var tmp_w: [1024]u16 = @splat(0);
+    var tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TEMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("TMP"), &tmp_w);
+    if (tmp_n == 0) tmp_n = platform.getCurrentDirectory(tmp_w.len, &tmp_w);
+    try t.expect(tmp_n > 0 and tmp_n < tmp_w.len);
+    const tmp_u8 = try wchar.utf16LeToUtf8AllocExact(alloc, tmp_w[0..tmp_n]);
+    defer alloc.free(tmp_u8);
+    var tmp_base = tmp_u8;
+    while (tmp_base.len > 3 and (tmp_base[tmp_base.len - 1] == '\\' or tmp_base[tmp_base.len - 1] == '/')) {
+        tmp_base = tmp_base[0 .. tmp_base.len - 1];
+    }
+
+    const base_real = try std.fmt.allocPrint(alloc, "{s}\\focusz_p24_async_{d}", .{ tmp_base, platform.currentProcessId() });
+    defer alloc.free(base_real);
+    const dir_big = try std.fs.path.join(alloc, &.{ base_real, "projBig" });
+    defer alloc.free(dir_big);
+    const big_file = try std.fs.path.join(alloc, &.{ dir_big, "large.txt" });
+    defer alloc.free(big_file);
+
+    var w0: [1024:0]u16 = @splat(0);
+    var wd: [1024:0]u16 = @splat(0);
+    var wf: [1024:0]u16 = @splat(0);
+    _ = try wchar.toUtf16Z(w0[0..], base_real);
+    _ = try wchar.toUtf16Z(wd[0..], dir_big);
+    _ = try wchar.toUtf16Z(wf[0..], big_file);
+    _ = platform.createDirectory(@ptrCast(&w0));
+    _ = platform.createDirectory(@ptrCast(&wd));
+    defer {
+        _ = platform.deleteFile(@ptrCast(&wf));
+        _ = platform.removeDirectory(@ptrCast(&wd));
+        _ = platform.removeDirectory(@ptrCast(&w0));
+    }
+
+    // Create a file strictly larger than async_load_threshold (512KB) so openFile starts async load.
+    const big_bytes = try alloc.alloc(u8, 600 * 1024);
+    defer alloc.free(big_bytes);
+    @memset(big_bytes, 'x');
+    try t.expect(platform.writeSmallFile(@ptrCast(&wf), big_bytes));
+
+    var a: App = .{};
+    a.allocator = alloc;
+    defer teardownProjectTestApp(&a, alloc);
+
+    const b0 = try alloc.create(Buffer);
+    b0.* = try Buffer.init(alloc, "");
+    const e0 = try alloc.create(Editor);
+    e0.* = Editor.init(alloc, b0);
+    _ = try editor_manager.appendSlot(&a, b0, e0, null, .{});
+    try a.layout.panes.append(alloc, .{ .editor_idx = 0 });
+    a.workspace.active = 0;
+    a.workspace.buffer = b0;
+    a.workspace.editor = e0;
+
+    // Pre-register projBig with large.txt as its remembered open file.
+    const reg_res = try registerOrTouch(alloc, &a.projects, dir_big);
+    const big_dup = try alloc.dupe(u8, big_file);
+    try a.projects.items.items[reg_res.idx].open_files.append(alloc, big_dup);
+    a.projects.items.items[reg_res.idx].active_file = 0;
+
+    switchToProject(&a, dir_big, false);
+    // Async load was initiated for large.txt, while placeholder slot remains intact until load completes.
+    try t.expect(a.loader.thread != null);
+    try t.expectEqual(@as(usize, 1), a.workspace.slots.items.len);
+    try t.expect(isEmptyPlaceholder(a.workspace.slots.items[0]));
 }

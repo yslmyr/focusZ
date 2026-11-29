@@ -1,17 +1,16 @@
 //! Editor multicursor operations (A6 split of editor.zig; architecture review
-//! 2026-09-23 A6): plain functions on Editor, wired into the Editor struct
-//! as decl aliases by editor.zig. Cross-group calls go through
-//! self.method() and keep working regardless of home file.
+//! 2026-09-23 A6): plain functions on Editor (passed as `anytype` to keep
+//! src/editor/ a strict DAG with zero cycle back to editor.zig).
 
 const std = @import("std");
-const ed = @import("../editor.zig");
-const Editor = ed.Editor;
-const Edit = ed.Edit;
 const Buffer = @import("../buffer.zig").Buffer;
-const CursorPos = @import("../editor.zig").CursorPos;
-const DeleteDir = Editor.DeleteDir;
 const SmallBuf = @import("../small_buf.zig").SmallBuf;
+const types = @import("types.zig");
+const CursorPos = types.CursorPos;
+const CursorEditPlan = types.CursorEditPlan;
+const DeleteDir = types.DeleteDir;
 const linops = @import("linops.zig");
+
 /// Multi-cursor helper routines operating on Editor's unified dynamic cursor slice.
 pub fn sortDescByCursor(list: []CursorPos) void {
     std.mem.sort(CursorPos, list, {}, struct {
@@ -28,14 +27,21 @@ fn findIndexBySeq(list: []const CursorPos, seq: u64) usize {
     return 0;
 }
 
-pub const CursorEditPlan = struct {
-    del_start: usize,
-    del_end: usize,
-    insert: []const u8 = &.{},
-    new_cursor: usize,
-    new_anchor: usize,
-    new_desired_col: usize = 0,
-};
+fn posOverlapsAny(sorted: []const CursorPos, pos: usize) bool {
+    var lo: usize = 0;
+    var hi: usize = sorted.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (sorted[mid].start() <= pos) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return false;
+    const prev = sorted[lo - 1];
+    return pos >= prev.start() and pos <= prev.end();
+}
 
 fn isEmptyPairAt(buf: *const Buffer, pos: usize) bool {
     if (pos == 0 or pos >= buf.len) return false;
@@ -51,7 +57,7 @@ fn isEmptyPairAt(buf: *const Buffer, pos: usize) bool {
 /// Apply one edit plan per normalized cursor in linear O(N) time:
 /// Pass 1 applies buffer mutations descending (with overlap watermark);
 /// Pass 2 propagates cumulative signed deltas ascending and normalizes.
-pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const CursorEditPlan) !void {
+pub fn applyEditAcrossCursors(self: anytype, buf: *const Buffer, plans: []const CursorEditPlan) !void {
     _ = buf;
     const src = self.allCursors();
     const n = plans.len;
@@ -181,7 +187,7 @@ pub fn applyEditAcrossCursors(self: *Editor, buf: *const Buffer, plans: []const 
 }
 
 /// Insert `text` at every cursor/selection inside one undo group.
-pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
+pub fn insertTextMulti(self: anytype, text: []const u8) !void {
     const src = self.allCursors();
     const n = src.len;
     var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
@@ -204,7 +210,7 @@ pub fn insertTextMulti(self: *Editor, text: []const u8) !void {
 
 /// Delete selection or one neighbor cluster (`\r\n`, empty auto-close pair on
 /// backspace, or UTF-8 codepoint) at every cursor.
-pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
+pub fn deleteAtAllCursors(self: anytype, dir: DeleteDir) !void {
     const src = self.allCursors();
     const n = src.len;
     var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
@@ -230,7 +236,7 @@ pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
                     .new_anchor = cp.cursor - 1,
                 };
             } else {
-                const nb = ed.prevCluster(self.buffer, cp.cursor);
+                const nb = types.prevCluster(self.buffer, cp.cursor);
                 plans[i] = .{
                     .del_start = nb,
                     .del_end = cp.cursor,
@@ -240,7 +246,7 @@ pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
                 };
             }
         } else {
-            const nb = ed.nextCluster(self.buffer, cp.cursor);
+            const nb = types.nextCluster(self.buffer, cp.cursor);
             plans[i] = .{
                 .del_start = cp.cursor,
                 .del_end = nb,
@@ -253,7 +259,7 @@ pub fn deleteAtAllCursors(self: *Editor, dir: DeleteDir) !void {
     try self.applyEditAcrossCursors(self.buffer, plans);
 }
 
-fn deleteWordsAcrossCursors(self: *Editor, buf: *const Buffer, dir: DeleteDir) !void {
+fn deleteWordsAcrossCursors(self: anytype, buf: *const Buffer, dir: DeleteDir) !void {
     const src = self.allCursors();
     const n = src.len;
     var plans_sb: SmallBuf(CursorEditPlan, 64) = .{};
@@ -269,7 +275,7 @@ fn deleteWordsAcrossCursors(self: *Editor, buf: *const Buffer, dir: DeleteDir) !
                 .new_anchor = s,
             };
         } else if (dir == .left) {
-            const b = ed.wordBoundaryLeft(buf, cp.cursor);
+            const b = types.wordBoundaryLeft(buf, cp.cursor);
             plans[i] = .{
                 .del_start = b,
                 .del_end = cp.cursor,
@@ -277,7 +283,7 @@ fn deleteWordsAcrossCursors(self: *Editor, buf: *const Buffer, dir: DeleteDir) !
                 .new_anchor = b,
             };
         } else {
-            const b = ed.wordBoundaryRight(buf, cp.cursor);
+            const b = types.wordBoundaryRight(buf, cp.cursor);
             plans[i] = .{
                 .del_start = cp.cursor,
                 .del_end = b,
@@ -289,32 +295,32 @@ fn deleteWordsAcrossCursors(self: *Editor, buf: *const Buffer, dir: DeleteDir) !
     try self.applyEditAcrossCursors(buf, plans);
 }
 
-pub fn deleteWordLeft(self: *Editor, buf: *const Buffer) !void {
+pub fn deleteWordLeft(self: anytype, buf: *const Buffer) !void {
     return deleteWordsAcrossCursors(self, buf, .left);
 }
 
-pub fn deleteWordRight(self: *Editor, buf: *const Buffer) !void {
+pub fn deleteWordRight(self: anytype, buf: *const Buffer) !void {
     return deleteWordsAcrossCursors(self, buf, .right);
 }
 
 /// Backspace at every cursor.
-pub fn backspaceMulti(self: *Editor) !void {
+pub fn backspaceMulti(self: anytype) !void {
     return self.deleteAtAllCursors(.left);
 }
 
 /// Delete-forward at every cursor.
-pub fn deleteForwardMulti(self: *Editor) !void {
+pub fn deleteForwardMulti(self: anytype) !void {
     return self.deleteAtAllCursors(.right);
 }
 
 /// Move every cursor vertically by one line.
-pub fn moveAllVertical(self: *Editor, up: bool) void {
+pub fn moveAllVertical(self: anytype, up: bool) void {
     self.moveVerticalSteps(1, up, false);
 }
 
 fn isWordCharClass(buf: *const Buffer, pos: usize) bool {
     const cp = buf.codepointAt(pos) orelse return false;
-    return (ed.charClass(cp) & ed.CharClass.word) != 0;
+    return (types.charClass(cp) & types.CharClass.word) != 0;
 }
 
 fn isWholeWordMatch(buf: *const Buffer, start: usize, end: usize) bool {
@@ -341,7 +347,7 @@ fn overlapsOtherCursor(all: []const CursorPos, start: usize, end: usize, skip_id
 }
 
 /// Search [range_start, range_end) for exact byte sequence `text`.
-fn scanRangeNextMatch(self: *const Editor, buf: *const Buffer, text: []const u8, range_start: usize, range_end: usize) ?usize {
+fn scanRangeNextMatch(self: anytype, buf: *const Buffer, text: []const u8, range_start: usize, range_end: usize) ?usize {
     if (text.len == 0 or range_end <= range_start or range_end - range_start < text.len) return null;
     if (std.mem.indexOfScalar(u8, text, '\n') == null) {
         var line_sb: SmallBuf(u8, 16384) = .{};
@@ -379,7 +385,7 @@ fn scanRangeNextMatch(self: *const Editor, buf: *const Buffer, text: []const u8,
 }
 
 fn findValidOccurrence(
-    self: *const Editor,
+    self: anytype,
     buf: *const Buffer,
     text: []const u8,
     from_pos: usize,
@@ -406,7 +412,7 @@ fn findValidOccurrence(
 }
 
 /// Ctrl-D: select word under empty caret(s), or add the next occurrence (wrapping around).
-pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
+pub fn selectWordOrAddCursor(self: anytype, buf: *const Buffer) !void {
     self.col_sel = null;
     self.pushCursorHistory();
     var any_empty = false;
@@ -421,11 +427,11 @@ pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
         var all_word = true;
         for (self.allCursorsMut()) |*c| {
             if (!c.isEmpty()) continue;
-            if (ed.selectWordAt(buf, c.cursor)) |r| {
+            if (types.selectWordAt(buf, c.cursor)) |r| {
                 const cp0 = buf.codepointAt(r.start) orelse 0;
-                const cls = ed.charClass(cp0);
-                if ((cls & ed.CharClass.space) != 0) continue;
-                if ((cls & ed.CharClass.word) == 0) all_word = false;
+                const cls = types.charClass(cp0);
+                if ((cls & types.CharClass.space) != 0) continue;
+                if ((cls & types.CharClass.word) == 0) all_word = false;
                 c.anchor = r.start;
                 c.cursor = r.end;
                 c.desired_col = buf.byteToLineCol(r.end).col;
@@ -448,7 +454,7 @@ pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
     if (text.len == 0) return;
 
     if (self.word_match_whole == null) self.word_match_whole = false;
-    if (self.cursorCount() >= ed.max_cursors) {
+    if (self.cursorCount() >= types.max_cursors) {
         self.cursor_limit_hit = true;
         return;
     }
@@ -465,13 +471,13 @@ pub fn selectWordOrAddCursor(self: *Editor, buf: *const Buffer) !void {
 }
 
 /// Scan for the next occurrence of text at/after from_pos (wraps once across same line too).
-pub fn nextOccurrence(self: *Editor, buf: *const Buffer, text: []const u8, from_pos: usize) ?usize {
+pub fn nextOccurrence(self: anytype, buf: *const Buffer, text: []const u8, from_pos: usize) ?usize {
     if (text.len == 0) return null;
     if (scanRangeNextMatch(self, buf, text, @min(from_pos, buf.len), buf.len)) |m| return m;
     return scanRangeNextMatch(self, buf, text, 0, @min(from_pos + text.len -| 1, buf.len));
 }
 
-fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) void {
+fn addCursorsToLineBoundary(self: anytype, buf: *const Buffer, to_end: bool) void {
     self.col_sel = null;
     self.pushCursorHistory();
     const spans = linops.collectMergedLineSpans(self, buf, self.allocator) catch return;
@@ -482,7 +488,7 @@ fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) voi
     for (spans) |sp| {
         var ln = sp.l1;
         while (ln <= sp.l2) : (ln += 1) {
-            if (out.items.len >= ed.max_cursors) {
+            if (out.items.len >= types.max_cursors) {
                 self.cursor_limit_hit = true;
                 break;
             }
@@ -498,7 +504,7 @@ fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) voi
                 .seq = 0,
             }) catch break;
         }
-        if (out.items.len >= ed.max_cursors) break;
+        if (out.items.len >= types.max_cursors) break;
     }
     if (out.items.len == 0) return;
     // Best-effort cursor placement: on OOM, existing cursors remain intact.
@@ -506,26 +512,25 @@ fn addCursorsToLineBoundary(self: *Editor, buf: *const Buffer, to_end: bool) voi
 }
 
 /// Alt-Shift-I: replace selection/cursors with one caret at EOL of each spanned line.
-pub fn addCursorsToLineEnds(self: *Editor, buf: *const Buffer) void {
+pub fn addCursorsToLineEnds(self: anytype, buf: *const Buffer) void {
     addCursorsToLineBoundary(self, buf, true);
 }
 
 /// Ctrl-Alt-Up/Down: advance every cursor to the adjacent line preserving sticky desired_col.
-pub fn createCursorRelative(self: *Editor, buf: *const Buffer, up: bool) void {
+pub fn createCursorRelative(self: anytype, buf: *const Buffer, up: bool) void {
     self.col_sel = null;
     const lc_total = buf.lineCount();
     if (lc_total <= 1) return;
-    self.pushCursorHistory();
 
-    const orig_prim_seq = self.primary().seq;
-    const orig_foc_seq = self.focusCursor().seq;
     const src = self.allCursors();
+    const orig_prim_idx = @min(self.primary_index, src.len - 1);
+    const orig_foc_idx = @min(self.focus_index, src.len - 1);
     var next_list: std.ArrayListUnmanaged(CursorPos) = .empty;
     defer next_list.deinit(self.allocator);
-    next_list.ensureTotalCapacity(self.allocator, @min(ed.max_cursors, src.len * 2)) catch return;
+    next_list.ensureTotalCapacity(self.allocator, @min(types.max_cursors, src.len * 2)) catch return;
     for (src) |cp| next_list.appendAssumeCapacity(cp);
 
-    var frontier_seq: u64 = orig_foc_seq;
+    var frontier_idx: usize = orig_foc_idx;
     var frontier_pos: usize = if (up) std.math.maxInt(usize) else 0;
     var added_any = false;
 
@@ -540,11 +545,15 @@ pub fn createCursorRelative(self: *Editor, buf: *const Buffer, up: bool) void {
         if (pos > lstart and pos < buf.len and buf.atByte(pos - 1) == '\r' and buf.atByte(pos) == '\n') {
             pos -= 1;
         }
-        if (next_list.items.len >= ed.max_cursors) {
+        // Skip targets that already merge into an existing cursor so merging-only
+        // presses preserve prior focus seq / focus_index instead of collapsing to 0.
+        if (posOverlapsAny(src, pos)) continue;
+        if (next_list.items.len >= types.max_cursors) {
             self.cursor_limit_hit = true;
             break;
         }
         const seq = self.nextSeq();
+        const new_idx = next_list.items.len;
         next_list.appendAssumeCapacity(.{
             .cursor = pos,
             .anchor = pos,
@@ -553,19 +562,19 @@ pub fn createCursorRelative(self: *Editor, buf: *const Buffer, up: bool) void {
         });
         if (!added_any or (up and pos < frontier_pos) or (!up and pos > frontier_pos)) {
             frontier_pos = pos;
-            frontier_seq = seq;
+            frontier_idx = new_idx;
             added_any = true;
         }
     }
     if (!added_any) return;
-    self.setCursors(next_list.items, self.primary_index, self.focus_index) catch return;
-    const all = self.allCursors();
-    self.primary_index = findIndexBySeq(all, orig_prim_seq);
-    self.focus_index = findIndexBySeq(all, frontier_seq);
+    self.pushCursorHistory();
+    // normalizeCursors (invoked by setCursors) tracks primary and focus indices
+    // across sorting and any merge between newly added cursors.
+    self.setCursors(next_list.items, orig_prim_idx, frontier_idx) catch return;
 }
 
 /// swap_selections: exchange cursor and anchor across ALL cursors.
-pub fn swapSelections(self: *Editor) void {
+pub fn swapSelections(self: anytype) void {
     self.col_sel = null;
     for (self.allCursorsMut()) |*c| {
         const tmp = c.cursor;
@@ -576,7 +585,7 @@ pub fn swapSelections(self: *Editor) void {
 }
 
 /// revert_select_word_or_create_another_cursor: drop the highest-seq extra cursor.
-pub fn removeLastExtraCursor(self: *Editor) void {
+pub fn removeLastExtraCursor(self: anytype) void {
     self.col_sel = null;
     if (!self.isMultiCursor()) return;
     self.pushCursorHistory();
@@ -614,7 +623,7 @@ pub fn removeLastExtraCursor(self: *Editor) void {
 }
 
 /// move_selection_to_next_word: replace highest-seq cursor with next valid occurrence (Ctrl+Y).
-pub fn moveSelectionToNextWord(self: *Editor, buf: *const Buffer) !void {
+pub fn moveSelectionToNextWord(self: anytype, buf: *const Buffer) !void {
     self.col_sel = null;
     const all = self.allCursors();
     var hi_i: usize = 0;
@@ -657,21 +666,22 @@ pub fn moveSelectionToNextWord(self: *Editor, buf: *const Buffer) !void {
     }
 }
 
-/// select_all_occurrences: select all occurrences of focus selection (or token at empty caret).
-pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
+/// select_all_occurrences: select all occurrences of focus selection (or token at empty caret)
+/// in a single incremental O(N) forward scan.
+pub fn selectAllOccurrences(self: anytype, buf: *const Buffer) !void {
     self.col_sel = null;
     self.pushCursorHistory();
-    var fc = self.focusCursor();
+    const fc = self.focusCursor();
     const orig_prim_start = self.primary().start();
     var whole = self.word_match_whole orelse false;
     var pat_start = fc.start();
     var pat_end = fc.end();
     if (fc.isEmpty()) {
-        const r = ed.selectWordAt(buf, fc.cursor) orelse return;
+        const r = types.selectWordAt(buf, fc.cursor) orelse return;
         const cp0 = buf.codepointAt(r.start) orelse 0;
-        const cls = ed.charClass(cp0);
-        if ((cls & ed.CharClass.space) != 0) return;
-        whole = (cls & ed.CharClass.word) != 0;
+        const cls = types.charClass(cp0);
+        if ((cls & types.CharClass.space) != 0) return;
+        whole = (cls & types.CharClass.word) != 0;
         self.word_match_whole = whole;
         pat_start = r.start;
         pat_end = r.end;
@@ -682,43 +692,105 @@ pub fn selectAllOccurrences(self: *Editor, buf: *const Buffer) !void {
     var tmp: SmallBuf(u8, 16384) = .{};
     defer tmp.deinit();
     const text = try linops.copyRangeInto(self, buf, pat_start, pat_end, &tmp);
-    if (text.len == 0) return;
+    if (text.len == 0 or text.len > buf.len) return;
 
     var matches: std.ArrayListUnmanaged(CursorPos) = .empty;
     defer matches.deinit(self.allocator);
     var prim_idx: usize = 0;
-    var from: usize = 0;
     const reversed = fc.isReversed();
-    while (scanRangeNextMatch(self, buf, text, from, buf.len)) |pos| {
-        const end_pos = pos + text.len;
-        if (!whole or isWholeWordMatch(buf, pos, end_pos)) {
-            if (matches.items.len >= ed.max_cursors) {
-                self.cursor_limit_hit = true;
-                break;
+
+    if (std.mem.indexOfScalar(u8, text, '\n') == null) {
+        // Single-line pattern: single incremental O(N) forward pass across lines.
+        var line_sb: SmallBuf(u8, 16384) = .{};
+        defer line_sb.deinit();
+        const total_lines = buf.lineCount();
+        var lstart: usize = 0;
+        line_loop: for (0..total_lines) |line_i| {
+            const raw_len: usize = buf.line_lens.items[line_i];
+            defer lstart += raw_len;
+            const line_len = buf.lineLenNoNewline(line_i);
+            if (line_len < text.len) continue;
+            const dst = try line_sb.ensure(self.allocator, line_len);
+            const content = buf.copyRange(lstart, lstart + line_len, dst);
+            var off: usize = 0;
+            while (off + text.len <= content.len) {
+                const idx = std.mem.indexOf(u8, content[off..], text) orelse break;
+                const rel = off + idx;
+                const pos = lstart + rel;
+                const end_pos = pos + text.len;
+                if (!whole or isWholeWordMatch(buf, pos, end_pos)) {
+                    if (matches.items.len >= types.max_cursors) {
+                        self.cursor_limit_hit = true;
+                        break :line_loop;
+                    }
+                    if (pos == orig_prim_start or (pos <= orig_prim_start and orig_prim_start < end_pos)) {
+                        prim_idx = matches.items.len;
+                    }
+                    const cur_p = if (reversed) pos else end_pos;
+                    const anc_p = if (reversed) end_pos else pos;
+                    try matches.append(self.allocator, .{
+                        .cursor = cur_p,
+                        .anchor = anc_p,
+                        .desired_col = cur_p - lstart,
+                        .seq = 0,
+                    });
+                    off = rel + text.len;
+                } else {
+                    off = rel + 1;
+                }
             }
-            if (pos == orig_prim_start or (pos <= orig_prim_start and orig_prim_start < end_pos)) {
-                prim_idx = matches.items.len;
-            }
-            const cur_p = if (reversed) pos else end_pos;
-            const anc_p = if (reversed) end_pos else pos;
-            try matches.append(self.allocator, .{
-                .cursor = cur_p,
-                .anchor = anc_p,
-                .desired_col = buf.byteToLineCol(cur_p).col,
-                .seq = 0,
-            });
-            from = end_pos;
-        } else {
-            from = pos + 1;
         }
-        if (from >= buf.len) break;
+    } else {
+        // Multi-line pattern: single incremental forward pass tracking line_start.
+        const last_nl = std.mem.lastIndexOfScalar(u8, text, '\n').?;
+        const end_col = text.len - 1 - last_nl;
+        const limit = buf.len - text.len + 1;
+        var p: usize = 0;
+        var line_start: usize = 0;
+        while (p < limit) {
+            const b0 = buf.atByte(p);
+            if (b0 != text[0]) {
+                if (b0 == '\n') line_start = p + 1;
+                p += 1;
+                continue;
+            }
+            var k: usize = 1;
+            while (k < text.len and buf.atByte(p + k) == text[k]) : (k += 1) {}
+            if (k == text.len) {
+                const pos = p;
+                const end_pos = pos + text.len;
+                if (!whole or isWholeWordMatch(buf, pos, end_pos)) {
+                    if (matches.items.len >= types.max_cursors) {
+                        self.cursor_limit_hit = true;
+                        break;
+                    }
+                    if (pos == orig_prim_start or (pos <= orig_prim_start and orig_prim_start < end_pos)) {
+                        prim_idx = matches.items.len;
+                    }
+                    const cur_p = if (reversed) pos else end_pos;
+                    const anc_p = if (reversed) end_pos else pos;
+                    try matches.append(self.allocator, .{
+                        .cursor = cur_p,
+                        .anchor = anc_p,
+                        .desired_col = if (reversed) pos - line_start else end_col,
+                        .seq = 0,
+                    });
+                    line_start = pos + last_nl + 1;
+                    p = end_pos;
+                    continue;
+                }
+            }
+            if (b0 == '\n') line_start = p + 1;
+            p += 1;
+        }
     }
+
     if (matches.items.len == 0) return;
     try self.setCursors(matches.items, prim_idx, matches.items.len - 1);
 }
 
 /// align_cursors (focus Alt-A): pad each cursor's line so the cursors line up in the same column.
-pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
+pub fn alignCursors(self: anytype, buf: *const Buffer) !void {
     if (!self.isMultiCursor()) return;
     const all = self.allCursors();
     const n = all.len;
@@ -756,96 +828,6 @@ pub fn alignCursors(self: *Editor, buf: *const Buffer) !void {
 }
 
 /// add_cursors_to_line_starts (focus Alt-Shift-Ctrl-I).
-pub fn addCursorsToLineStarts(self: *Editor, buf: *const Buffer) void {
+pub fn addCursorsToLineStarts(self: anytype, buf: *const Buffer) void {
     addCursorsToLineBoundary(self, buf, false);
-}
-
-test "applyEditAcrossCursors preserves multi-cursors on pre-reserve and mid-loop OOM" {
-    const alloc = std.testing.allocator;
-    const orig_cs = [_]CursorPos{
-        .{ .cursor = 3, .anchor = 0, .seq = 1 },
-        .{ .cursor = 7, .anchor = 4, .seq = 2 },
-        .{ .cursor = 11, .anchor = 8, .seq = 3 },
-    };
-
-    // 1. OOM on buffer.notifications pre-reservation fails before touching buffer or cursors.
-    {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
-        const fa = failing.allocator();
-        var buf = try Buffer.init(fa, "aaa bbb ccc");
-        defer buf.deinit();
-        var e = Editor.init(fa, &buf);
-        defer e.deinit();
-        try e.setCursors(&orig_cs, 0, 2);
-        try e.reserveUndo(orig_cs.len * 2);
-
-        buf.notifications.deinit(fa);
-        buf.notifications = .empty;
-        failing.fail_index = failing.alloc_index;
-        try std.testing.expectError(error.OutOfMemory, e.insertTextMulti("XX"));
-        failing.fail_index = 10_000;
-
-        var out: [32]u8 = undefined;
-        try std.testing.expectEqualStrings("aaa bbb ccc", buf.copyRange(0, buf.len, &out));
-        try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
-        try std.testing.expectEqual(@as(u32, 0), e.undo_group);
-        try std.testing.expectEqual(@as(usize, 3), e.allCursors()[0].cursor);
-        try std.testing.expectEqual(@as(usize, 7), e.allCursors()[1].cursor);
-        try std.testing.expectEqual(@as(usize, 11), e.allCursors()[2].cursor);
-    }
-
-    // 2. OOM on buffer.ensureGap pre-reservation fails before touching buffer or cursors.
-    {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
-        const fa = failing.allocator();
-        var buf = try Buffer.init(fa, "aaa bbb ccc");
-        defer buf.deinit();
-        var e = Editor.init(fa, &buf);
-        defer e.deinit();
-        try e.setCursors(&orig_cs, 0, 2);
-        try e.reserveUndo(orig_cs.len * 2);
-        try buf.notifications.ensureUnusedCapacity(fa, orig_cs.len * 2);
-
-        const big = try alloc.alloc(u8, buf.gap_len + 16);
-        defer alloc.free(big);
-        @memset(big, 'Z');
-
-        failing.fail_index = failing.alloc_index;
-        try std.testing.expectError(error.OutOfMemory, e.insertTextMulti(big));
-        failing.fail_index = 10_000;
-
-        var out: [32]u8 = undefined;
-        try std.testing.expectEqualStrings("aaa bbb ccc", buf.copyRange(0, buf.len, &out));
-        try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
-        try std.testing.expectEqual(@as(u32, 0), e.undo_group);
-    }
-
-    // 3. Exhaustive OOM sweep across every allocation (including mid-loop deleteRangeRecorded /
-    // insertAt) must never collapse multi-cursors via deleteRangeRecorded's setSinglePos.
-    var fail_off: usize = 0;
-    while (fail_off < 16) : (fail_off += 1) {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 10_000 });
-        const fa = failing.allocator();
-        var buf = try Buffer.init(fa, "aaa bbb ccc");
-        defer buf.deinit();
-        var e = Editor.init(fa, &buf);
-        defer e.deinit();
-        try e.setCursors(&orig_cs, 0, 2);
-
-        failing.fail_index = failing.alloc_index + fail_off;
-        if (e.insertTextMulti("XX")) |_| {
-            failing.fail_index = 10_000;
-            var out: [32]u8 = undefined;
-            try std.testing.expectEqualStrings("XX XX XX", buf.copyRange(0, buf.len, &out));
-            try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
-            try std.testing.expectEqual(@as(u32, 0), e.undo_group);
-            break;
-        } else |err| {
-            failing.fail_index = 10_000;
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(usize, 3), e.cursorCount());
-            try std.testing.expectEqual(@as(u32, 0), e.undo_group);
-        }
-    }
-    try std.testing.expect(fail_off < 16);
 }

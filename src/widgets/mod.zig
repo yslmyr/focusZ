@@ -98,7 +98,7 @@ pub fn dispatch(a: *App, ev: input_mod.Event) bool {
                     return true;
                 },
                 .enter, .tab => {
-                    lsp.acceptCompletion(a, a.window.hwnd);
+                    @import("../lsp/actions.zig").acceptCompletion(a, a.window.hwnd);
                     return true;
                 },
                 .escape => {

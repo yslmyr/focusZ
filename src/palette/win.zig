@@ -5,22 +5,21 @@
 
 const std = @import("std");
 const num = @import("../num.zig");
-const pal = @import("../palette.zig");
-const Palette = pal.Palette;
+const types = @import("types.zig");
 const w = @import("../c.zig").w;
 const platform = @import("../platform/mod.zig");
 const input_mod = @import("../input/input.zig");
 const field = @import("../field.zig");
-const Mode = pal.Mode;
-const list_cap = Palette.list_cap;
-const shadow_margin = Palette.shadow_margin;
+const Mode = types.Mode;
+const list_cap = types.list_cap;
+const shadow_margin = types.shadow_margin;
 
 /// Client-pixel caret of the input row. The palette is its own top-level
 /// window, so this is the point the IME composition window / candidate list
 /// must be pinned to while the user composes there (the main window's
 /// anchor has nothing to do with this window's coordinates). Same geometry
 /// as paint(): content inset + pad + prompt width + text width.
-pub fn inputCaretPos(self: *Palette) platform.Point {
+pub fn inputCaretPos(self: anytype) platform.Point {
     const scale = self.renderer.dpi_scale;
     const inset = self.contentInset();
     const pad = 8.0 * scale;
@@ -38,7 +37,7 @@ pub fn inputCaretPos(self: *Palette) platform.Point {
 /// Pin the IME to this window's input row (and, on a composition start,
 /// match its font to the palette's). Same platform calls the main window
 /// uses - the palette just has its own coordinates and renderer.
-pub fn syncIme(self: *Palette) void {
+pub fn syncIme(self: anytype) void {
     if (self.hwnd == null) return;
     const win = platform.Window{ .handle = self.hwnd };
     const p = self.inputCaretPos();
@@ -46,7 +45,8 @@ pub fn syncIme(self: *Palette) void {
     platform.setImeCompositionFont(win, self.renderer.imeFamily(), self.renderer.imeFontHeight());
 }
 
-pub fn create(self: *Palette, host: *anyopaque, allocator: std.mem.Allocator, theme: @import("../theme.zig").Theme, parent: w.HWND) !void {
+pub fn create(self: anytype, host: *anyopaque, allocator: std.mem.Allocator, theme: @import("../theme.zig").Theme, parent: w.HWND) !void {
+    const P = @typeInfo(@TypeOf(self)).pointer.child;
     self.host = host;
     self.allocator = allocator;
     self.created = true;
@@ -55,7 +55,7 @@ pub fn create(self: *Palette, host: *anyopaque, allocator: std.mem.Allocator, th
     try self.renderer.makeResources(std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"), theme);
 
     var class_buf: [64:0]u16 = @splat(0);
-    try platform.registerToolWindowClass(&class_buf, "FocusedPalette", paletteProc);
+    try platform.registerToolWindowClass(&class_buf, "FocusedPalette", P.paletteProc);
 
     self.hwnd = platform.createWindowEx(
         // layered: per-pixel-alpha compositing (UpdateLayeredWindow) lets the
@@ -76,7 +76,7 @@ pub fn create(self: *Palette, host: *anyopaque, allocator: std.mem.Allocator, th
     ) orelse return error.Win32Failed;
 }
 
-fn resizeWindowToList(self: *Palette, show_activate: bool) void {
+fn resizeWindowToList(self: anytype, show_activate: bool) void {
     if (self.hwnd == null) return;
     var ow: w.RECT = undefined;
     _ = platform.getWindowRect(self.owner, &ow);
@@ -112,7 +112,7 @@ fn resizeWindowToList(self: *Palette, show_activate: bool) void {
 }
 
 /// Show the palette in a mode, positioned under the owner's title bar.
-pub fn open(self: *Palette, m: Mode) void {
+pub fn open(self: anytype, m: Mode) void {
     if (self.hwnd == null) return;
     self.mode = m;
     self.theme_committing = false;
@@ -139,7 +139,7 @@ pub fn open(self: *Palette, m: Mode) void {
 }
 
 /// Refresh an open `.files` palette when background indexing completes.
-pub fn onFilesUpdated(self: *Palette) void {
+pub fn onFilesUpdated(self: anytype) void {
     self.invalidateFilterCache();
     if (!self.visible or self.mode != .files or self.hwnd == null) return;
     const count = self.matchCount();
@@ -155,7 +155,7 @@ pub fn onFilesUpdated(self: *Palette) void {
     platform.updateWindowRaw(self.hwnd);
 }
 
-pub fn close(self: *Palette, focus_owner: bool) void {
+pub fn close(self: anytype, focus_owner: bool) void {
     self.visible = false;
     self.invalidateFilterCache();
     if (self.hwnd != null) platform.showWindowRaw(self.hwnd, w.SW_HIDE);
@@ -181,7 +181,7 @@ pub fn close(self: *Palette, focus_owner: bool) void {
 
 /// Drain this window's frame table through the palette key table. Returns
 /// true when something was consumed (the Alt fall-through needs to know).
-pub fn drainInput(self: *Palette) bool {
+pub fn drainInput(self: anytype) bool {
     var consumed = false;
     while (self.input.next()) |ev| {
         // Ctrl+V and character input are deliberately NOT in the table:
@@ -198,14 +198,14 @@ pub fn drainInput(self: *Palette) bool {
     return consumed;
 }
 
-pub fn invalidate(self: *Palette) void {
+pub fn invalidate(self: anytype) void {
     if (self.hwnd != null) platform.invalidateRect(self.hwnd);
 }
 
 /// The search-option toggles as a direct call (P4): the main window used to
 /// post a synthetic WM_SYSKEYDOWN to this window, which re-entered the
 /// message loop for what is a plain state change on the same thread.
-pub fn toggleSearchOption(self: *Palette, which: enum { case_sensitive, whole_word, regex }) void {
+pub fn toggleSearchOption(self: anytype, which: enum { case_sensitive, whole_word, regex }) void {
     switch (which) {
         .case_sensitive => {
             self.case_override = !self.effectiveCaseSensitive();
@@ -223,7 +223,7 @@ pub fn toggleSearchOption(self: *Palette, which: enum { case_sensitive, whole_wo
 }
 
 /// Client size in pixels (the popup draws in its own client space).
-pub fn clientSize(self: *Palette) ?struct { w: i32, h: i32 } {
+pub fn clientSize(self: anytype) ?struct { w: i32, h: i32 } {
     const r = platform.clientRectPx(self.hwnd) orelse return null;
     return .{ .w = r.right - r.left, .h = r.bottom - r.top };
 }
@@ -231,7 +231,7 @@ pub fn clientSize(self: *Palette) ?struct { w: i32, h: i32 } {
 /// Row index under client point (x, y), or null outside the list area.
 /// Mirrors self.paint(): client coords include the shadow margin around the
 /// content panel; the list starts below the input row.
-pub fn rowAt(self: *Palette, x: i32, y: i32) ?usize {
+pub fn rowAt(self: anytype, x: i32, y: i32) ?usize {
     if (self.hwnd == null) return null;
     const size = self.clientSize() orelse return null;
     const rect = struct { right: i32 }{ .right = size.w };
@@ -253,7 +253,7 @@ pub fn rowAt(self: *Palette, x: i32, y: i32) ?usize {
 
 /// Recompute the hovered row from the last known mouse position (also after
 /// the list scrolls under a stationary cursor).
-pub fn updateHoverFromY(self: *Palette) void {
+pub fn updateHoverFromY(self: anytype) void {
     // TrackMouseEvent is not needed for hover-within-window, only for leave;
     // WM_MOUSELEAVE is armed lazily here.
     if (!self.tracking_leave) {
@@ -273,7 +273,7 @@ pub fn updateHoverFromY(self: *Palette) void {
 }
 
 /// focus: wheel scrolls the list window (3 rows per notch), selection stays.
-pub fn wheelScroll(self: *Palette, delta: i16) void {
+pub fn wheelScroll(self: anytype, delta: i16) void {
     const count = self.matchCount();
     const max_scroll = if (count > list_cap) count - list_cap else 0;
     const notches: i32 = @divTrunc(@as(i32, delta), 40); // 120 per click -> 3 rows
@@ -286,21 +286,22 @@ pub fn wheelScroll(self: *Palette, delta: i16) void {
     if (self.hwnd != null) platform.invalidateRect(self.hwnd);
 }
 
-/// Winapi trampoline: recover the Palette from GWLP_USERDATA (stored during
-/// WM_NCCREATE from the CreateWindowExW lpParam), then dispatch to the
-/// method. Messages that arrive before NCCREATE have nothing to touch.
-pub fn paletteProc(h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(.winapi) w.LRESULT {
+/// Winapi trampoline body: recover the Palette from GWLP_USERDATA (stored during
+/// WM_NCCREATE from the CreateWindowExW lpParam), then dispatch to `self.proc`.
+/// Wrapped by `Palette.paletteProc` in `palette.zig` so `palette/win.zig` never
+/// imports `../palette.zig`.
+pub fn paletteProcImpl(comptime P: type, h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) w.LRESULT {
     if (msg == w.WM_NCCREATE) {
         const cs: *const w.CREATESTRUCTW = @ptrFromInt(@as(usize, @intCast(lparam)));
         platform.setWindowLongPtr(h, w.GWLP_USERDATA, @intCast(@intFromPtr(cs.lpCreateParams)));
     }
     const raw = platform.getWindowLongPtr(h, w.GWLP_USERDATA);
     if (raw == 0) return platform.defaultProc(h, msg, wparam, lparam);
-    const self: *Palette = @ptrFromInt(@as(usize, @intCast(raw)));
+    const self: *P = @ptrFromInt(@as(usize, @intCast(raw)));
     return self.proc(h, msg, wparam, lparam);
 }
 
-pub fn proc(self: *Palette, h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) w.LRESULT {
+pub fn proc(self: anytype, h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) w.LRESULT {
     switch (msg) {
         w.WM_ERASEBKGND => return 1,
         w.WM_KILLFOCUS => {
@@ -379,15 +380,7 @@ pub fn proc(self: *Palette, h: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPA
                 // text_len+4 precheck diverged at the edge and silently
                 // dropped).
                 if (s.len > 0 and field.insert(&self.text_buf, &self.text_len, s)) {
-                    self.invalidateFilterCache();
-                    self.select_idx = 0;
-                    self.scroll = 0;
-                    if (self.mode == .search) {
-                        self.rerunSearch(); // live
-                    } else {
-                        platform.invalidateRect(h);
-                        if (self.mode == .themes) self.previewSelected();
-                    }
+                    self.onInputChanged();
                 }
             }
             return 0;

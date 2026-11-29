@@ -4,7 +4,7 @@
 // surface. Backend-agnostic handles:
 pub const Brush = *anyopaque; // opaque solid-color brush handle
 pub const Strip = strips.Strip; // opaque pre-rendered line strip handle (render/strips.zig owns the cache)
-pub const Backend = enum { gdip, d2d };
+pub const Backend = d2d.Backend;
 
 const std = @import("std");
 
@@ -28,6 +28,7 @@ const token_kind_count = @typeInfo(highlight.TokenKind).@"enum".field_names.len;
 
 const text = @import("render/text.zig");
 const strips = @import("render/strips.zig");
+const d2d = @import("render/d2d.zig");
 
 // Shared D2D/DWrite COM interop helpers (defined in render/text.zig, the file
 // that owns the factories); aliased so the D2D device chain below keeps
@@ -47,9 +48,9 @@ pub const dwriteLayoutWidth = text.dwriteLayoutWidth;
 pub const utf16CodepointUnits = text.utf16CodepointUnits;
 pub const utf16CodepointBytes = text.utf16CodepointBytes;
 
-// winerror.h defines these via the _HRESULT_TYPEDEF_ macro, which cImport
-// cannot evaluate; the values are fixed by the SDK.
-pub const d2derr_recreate_target: c_long = @bitCast(@as(u32, 0x8899000C));
+// D2D constants / backend override live in src/render/d2d.zig so d2d.zig never
+// imports render.zig back; re-exported here for established call sites.
+pub const d2derr_recreate_target = d2d.d2derr_recreate_target;
 
 /// ARGB (0xAARRGGBB) -> D2D color.
 pub fn argbToColorF(argb: u32) gdip.D2D1_COLOR_F {
@@ -67,37 +68,58 @@ pub const desktopDpi = platform.desktopDpi;
 
 /// FOCUSZ_BACKEND=gdip|d2d pins the backend (parity checks and bisecting a
 /// rendering regression); unset/unknown means "try D2D, fall back to GDI+".
-pub fn forcedBackend() ?Backend {
-    var buf: [16]u16 = @splat(0);
-    const n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_BACKEND"), &buf);
-    if (n == 0 or n >= buf.len) return null;
-    if (std.mem.eql(u16, buf[0..n], std.unicode.utf8ToUtf16LeStringLiteral("gdip"))) return .gdip;
-    if (std.mem.eql(u16, buf[0..n], std.unicode.utf8ToUtf16LeStringLiteral("d2d"))) return .d2d;
-    return null;
-}
+pub const forcedBackend = d2d.forcedBackend;
 
 // Opt-in diagnostics live in platform; re-export render.trace as a facade.
 pub const trace = platform.trace;
 
 pub const Renderer = struct {
     // A6 split: the D2D device chain lives in render/d2d.zig as plain fns
-    // on Renderer, wired in as decl aliases (self.method() resolves
-    // identically).
-    pub const releaseComDeviceObjects = @import("render/d2d.zig").releaseComDeviceObjects;
-    pub const revertToGdip = @import("render/d2d.zig").revertToGdip;
-    pub const endFrameDraw = @import("render/d2d.zig").endFrameDraw;
-    pub const presentSwapchain = @import("render/d2d.zig").presentSwapchain;
-    pub const releaseDeviceChain = @import("render/d2d.zig").releaseDeviceChain;
-    pub const recoverDeviceLost = @import("render/d2d.zig").recoverDeviceLost;
-    pub const tryInitD2d = @import("render/d2d.zig").tryInitD2d;
-    pub const resizeFrameBitmap = @import("render/d2d.zig").resizeFrameBitmap;
-    pub const resizeSwapchain = @import("render/d2d.zig").resizeSwapchain;
-    pub const resizeDeviceBitmaps = @import("render/d2d.zig").resizeDeviceBitmaps;
-    pub const attachHwnd = @import("render/d2d.zig").attachHwnd;
-    pub const wpg = @import("render/d2d.zig").wpg;
-    pub const mapFramePixels = @import("render/d2d.zig").mapFramePixels;
-    pub const readbackPixelsD2d = @import("render/d2d.zig").readbackPixelsD2d;
-    pub const tryUpgradeToD2d = @import("render/d2d.zig").tryUpgradeToD2d;
+    // taking `self: anytype` (cycle-free); thin typed wrappers here keep
+    // value-receiver auto-ref (`r.method()`) identical across all callers.
+    pub fn releaseComDeviceObjects(self: *Renderer) void {
+        d2d.releaseComDeviceObjects(self);
+    }
+    pub fn revertToGdip(self: *Renderer) void {
+        d2d.revertToGdip(self);
+    }
+    pub fn endFrameDraw(self: *Renderer) void {
+        d2d.endFrameDraw(self);
+    }
+    pub fn presentSwapchain(self: *Renderer, animated: bool) bool {
+        return d2d.presentSwapchain(self, animated);
+    }
+    pub fn releaseDeviceChain(self: *Renderer) void {
+        d2d.releaseDeviceChain(self);
+    }
+    pub fn recoverDeviceLost(self: *Renderer) bool {
+        return d2d.recoverDeviceLost(self);
+    }
+    pub fn tryInitD2d(self: *Renderer) void {
+        d2d.tryInitD2d(self);
+    }
+    pub fn resizeFrameBitmap(self: *Renderer, bw: i32, bh: i32) bool {
+        return d2d.resizeFrameBitmap(self, bw, bh);
+    }
+    pub fn resizeSwapchain(self: *Renderer, bw: i32, bh: i32) bool {
+        return d2d.resizeSwapchain(self, bw, bh);
+    }
+    pub fn resizeDeviceBitmaps(self: *Renderer, bw: i32, bh: i32) bool {
+        return d2d.resizeDeviceBitmaps(self, bw, bh);
+    }
+    pub fn attachHwnd(self: *Renderer, hwnd: gdip.HWND) void {
+        d2d.attachHwnd(self, hwnd);
+    }
+    pub const wpg = d2d.wpg;
+    pub fn mapFramePixels(self: *Renderer, dst: []u32) !void {
+        return d2d.mapFramePixels(self, dst);
+    }
+    pub fn readbackPixelsD2d(self: *Renderer, alloc: std.mem.Allocator) ![]u32 {
+        return d2d.readbackPixelsD2d(self, alloc);
+    }
+    pub fn tryUpgradeToD2d(self: *Renderer) void {
+        d2d.tryUpgradeToD2d(self);
+    }
     token: usize = 0,
     backend: Backend = .gdip,
     graphics: ?*gdip.GpGraphics = null, // draw context (per-paint, memory DC)
@@ -660,16 +682,20 @@ pub const Renderer = struct {
         defer if (typo_fmt) |tf| {
             _ = gdip.GdipDeleteStringFormat(tf);
         };
-        // Clone it so we can add MeasureTrailingSpaces WITHOUT mutating the
-        // process-wide shared format. GDI+ ignores trailing whitespace when
-        // measuring by default, which misplaced the caret after spaces/tabs.
+        // Clone it so we can add MeasureTrailingSpaces + NoWrap WITHOUT mutating
+        // the process-wide shared format. GDI+ ignores trailing whitespace when
+        // measuring by default (which misplaced the caret after spaces/tabs), and
+        // without NoWrap wide lines past the layout box wrap onto extra rows (P2-29).
         var fmt: ?*gdip.GpStringFormat = null;
         if (gdip.GdipCloneStringFormat(typo_fmt, &fmt) != gdip.Ok)
             return error.GdiplusFailed;
         errdefer if (fmt) |f| {
             _ = gdip.GdipDeleteStringFormat(f);
         };
-        _ = gdip.GdipSetStringFormatFlags(fmt, gdip.StringFormatFlagsMeasureTrailingSpaces);
+        _ = gdip.GdipSetStringFormatFlags(
+            fmt,
+            gdip.StringFormatFlagsMeasureTrailingSpaces | gdip.StringFormatFlagsNoWrap,
+        );
 
         // Private collection with the embedded Fira Code TTF.
         var collection: ?*gdip.GpFontCollection = null;

@@ -1,13 +1,12 @@
 //! D2D device chain (A6 split of render.zig, architecture review A6:
 //! "render/d2d.zig 收设备链"): D2D factory/device-context ownership, the
 //! swapchain + frame bitmaps, D2D-side present/readback, device-lost
-//! recovery and the revert-to-GDI+ path. Plain fns on Renderer, wired into
-//! the Renderer struct as decl aliases by render.zig.
+//! recovery and the revert-to-GDI+ path. Plain fns taking `self: anytype`
+//! (no upward import of render.zig), wrapped by render.zig's Renderer methods.
 
 const std = @import("std");
-const render = @import("../render.zig");
-const Renderer = render.Renderer;
 const gdip = @import("../c.zig").w;
+const platform = @import("../platform/mod.zig");
 const text = @import("text.zig");
 const strips = @import("strips.zig");
 
@@ -16,12 +15,27 @@ const comRelease = text.comRelease;
 const asBase = text.asBase;
 const asBrush = text.asBrush;
 const asRenderTarget = text.asRenderTarget;
-const d2derr_recreate_target = render.d2derr_recreate_target;
-const forcedBackend = render.forcedBackend;
+
+pub const Backend = enum { gdip, d2d };
+
+// winerror.h defines these via the _HRESULT_TYPEDEF_ macro, which cImport
+// cannot evaluate; the values are fixed by the SDK.
+pub const d2derr_recreate_target: c_long = @bitCast(@as(u32, 0x8899000C));
+
+/// FOCUSZ_BACKEND=gdip|d2d pins the backend (parity checks and bisecting a
+/// rendering regression); unset/unknown means "try D2D, fall back to GDI+".
+pub fn forcedBackend() ?Backend {
+    var buf: [16]u16 = @splat(0);
+    const n = platform.readEnv(std.unicode.utf8ToUtf16LeStringLiteral("FOCUSZ_BACKEND"), &buf);
+    if (n == 0 or n >= buf.len) return null;
+    if (std.mem.eql(u16, buf[0..n], std.unicode.utf8ToUtf16LeStringLiteral("gdip"))) return .gdip;
+    if (std.mem.eql(u16, buf[0..n], std.unicode.utf8ToUtf16LeStringLiteral("d2d"))) return .d2d;
+    return null;
+}
 
 /// Release every D2D/D3D/DXGI device-chain COM object on `self`. Safe on
 /// partially initialized chains and regardless of `self.backend`.
-pub fn releaseComDeviceObjects(self: *Renderer) void {
+pub fn releaseComDeviceObjects(self: anytype) void {
     if (self.scratch_brush) |b| comRelease(b);
     self.scratch_brush = null;
     if (self.strip_bmp_d2d) |b| comRelease(b);
@@ -47,7 +61,7 @@ pub fn releaseComDeviceObjects(self: *Renderer) void {
 /// Drop the D2D device chain and go back to the GDI+ backend. Used when a
 /// renderer turns out to be needed for external-DC drawing (see
 /// createForHdc); the app's main renderer never takes this path.
-pub fn revertToGdip(self: *Renderer) void {
+pub fn revertToGdip(self: anytype) void {
     self.destroyBackBuffer();
     strips.releaseAll(self);
     releaseComDeviceObjects(self);
@@ -56,7 +70,7 @@ pub fn revertToGdip(self: *Renderer) void {
     self.backend = .gdip;
 }
 
-pub fn endFrameDraw(self: *Renderer) void {
+pub fn endFrameDraw(self: anytype) void {
     const ctx = self.dctx orelse {
         self.frame_draw_open = false;
         return;
@@ -67,7 +81,7 @@ pub fn endFrameDraw(self: *Renderer) void {
         // The device died (TDR, driver upgrade): everything drawn on it
         // must be rebuilt. present() runs the recovery.
         self.d2d_device_lost = true;
-        render.trace("endFrameDraw: D2DERR_RECREATE_TARGET", .{});
+        platform.trace("endFrameDraw: D2DERR_RECREATE_TARGET", .{});
     }
 }
 
@@ -76,7 +90,7 @@ pub fn endFrameDraw(self: *Renderer) void {
 /// desktops) succeed as occluded frames without triggering device-loss
 /// recovery; negative HRESULTs mean the device chain is gone and the caller
 /// rebuilds.
-pub fn presentSwapchain(self: *Renderer, animated: bool) bool {
+pub fn presentSwapchain(self: anytype, animated: bool) bool {
     _ = animated;
     const sc = self.swapchain orelse {
         self.last_present_occluded = false;
@@ -113,7 +127,7 @@ pub fn presentSwapchain(self: *Renderer, animated: bool) bool {
 /// Release every device-dependent resource (bitmap targets, brushes'
 /// device, strips, swapchain). Factory-level state (DWrite factory,
 /// font collection, fallback chain) survives.
-pub fn releaseDeviceChain(self: *Renderer) void {
+pub fn releaseDeviceChain(self: anytype) void {
     if (self.frame_draw_open) self.endFrameDraw();
     if (self.strip_bmp_d2d) |b| {
         if (self.strip_ctx) |sctx| _ = asRenderTarget(sctx).lpVtbl[0].EndDraw.?(asRenderTarget(sctx), null, null);
@@ -129,11 +143,11 @@ pub fn releaseDeviceChain(self: *Renderer) void {
 /// it can; three consecutive failures (or a persistent loss) drop the
 /// renderer to GDI+ for good. True when a usable surface exists after
 /// the attempt.
-pub fn recoverDeviceLost(self: *Renderer) bool {
+pub fn recoverDeviceLost(self: anytype) bool {
     self.d2d_device_lost = false;
     self.d2d_recover_failures += 1;
     const give_up = self.d2d_recover_failures >= 3;
-    render.trace("d2d device lost: rebuilding the device chain (attempt {d})", .{self.d2d_recover_failures});
+    platform.trace("d2d device lost: rebuilding the device chain (attempt {d})", .{self.d2d_recover_failures});
     self.releaseDeviceChain();
     self.releaseResources(); // brushes + format died with the device
     self.backend = .gdip;
@@ -147,16 +161,16 @@ pub fn recoverDeviceLost(self: *Renderer) bool {
         self.makeResources(self.last_family[0..].ptr, self.last_theme) catch return false;
     }
     const ok = self.hasBackBuffer();
-    if (!ok) render.trace("d2d recovery failed: renderer has no back buffer", .{});
+    if (!ok) platform.trace("d2d recovery failed: renderer has no back buffer", .{});
     self.last_present_occluded = (self.backend != .d2d or self.swapchain == null);
     return ok;
 }
 
 /// Try to bring up the D2D device chain. On any failure the renderer
 /// stays on the GDI+ backend (callers treat this as advisory).
-pub fn tryInitD2d(self: *Renderer) void {
+pub fn tryInitD2d(self: anytype) void {
     if (!text.ensureGraphicsGlobals()) {
-        render.trace("d2d unavailable: DWrite/D2D factories or the embedded font collection failed", .{});
+        platform.trace("d2d unavailable: DWrite/D2D factories or the embedded font collection failed", .{});
         return;
     }
 
@@ -236,7 +250,7 @@ pub fn tryInitD2d(self: *Renderer) void {
 /// presented through a flip-model swapchain (see resizeSwapchain);
 /// headless ones (tests) draw on a plain device bitmap presented by the
 /// CPU copy in present().
-pub fn resizeFrameBitmap(self: *Renderer, bw: i32, bh: i32) bool {
+pub fn resizeFrameBitmap(self: anytype, bw: i32, bh: i32) bool {
     const ctx = self.dctx orelse return false;
     if (self.frame_draw_open) self.endFrameDraw();
     ctx.lpVtbl[0].SetTarget.?(ctx, null);
@@ -246,6 +260,8 @@ pub fn resizeFrameBitmap(self: *Renderer, bw: i32, bh: i32) bool {
     self.aux_bmp = null;
     if (self.canvas_tex) |t| comRelease(t);
     self.canvas_tex = null;
+    self.back_w = 0;
+    self.back_h = 0;
 
     if (self.hwnd != null)
         return self.resizeSwapchain(bw, bh);
@@ -254,14 +270,14 @@ pub fn resizeFrameBitmap(self: *Renderer, bw: i32, bh: i32) bool {
 
 /// Windowed path: resize-or-create the swapchain, then wrap a fresh
 /// canvas texture as the D2D target bitmap.
-pub fn resizeSwapchain(self: *Renderer, bw: i32, bh: i32) bool {
+pub fn resizeSwapchain(self: anytype, bw: i32, bh: i32) bool {
     const ctx = self.dctx orelse return false;
     if (self.swapchain) |sc| {
         // All back-buffer references are released by now (present
         // fetches the back buffer transiently), so ResizeBuffers is
         // legal. DXGI_FORMAT_UNKNOWN keeps the original format.
         if (sc.lpVtbl[0].ResizeBuffers.?(sc, 0, @intCast(bw), @intCast(bh), gdip.DXGI_FORMAT_UNKNOWN, 0) != 0) {
-            render.trace("ResizeBuffers failed: recreating the swapchain", .{});
+            platform.trace("ResizeBuffers failed: recreating the swapchain", .{});
             comRelease(sc);
             self.swapchain = null;
         }
@@ -284,7 +300,7 @@ pub fn resizeSwapchain(self: *Renderer, bw: i32, bh: i32) bool {
         defer if (adapter) |ad| comRelease(ad);
         defer if (factory) |f| comRelease(f);
         const f2 = factory orelse {
-            render.trace("swapchain factory chain failed", .{});
+            platform.trace("swapchain factory chain failed", .{});
             return false;
         };
 
@@ -311,7 +327,7 @@ pub fn resizeSwapchain(self: *Renderer, bw: i32, bh: i32) bool {
             null,
             &sc,
         ) != 0) {
-            render.trace("CreateSwapChainForHwnd failed", .{});
+            platform.trace("CreateSwapChainForHwnd failed", .{});
             return false;
         }
         self.swapchain = sc;
@@ -334,13 +350,20 @@ pub fn resizeSwapchain(self: *Renderer, bw: i32, bh: i32) bool {
         .MiscFlags = 0,
     };
     var tex: ?*gdip.ID3D11Texture2D = null;
-    if (self.d3d_dev.?.lpVtbl[0].CreateTexture2D.?(self.d3d_dev.?, &texdesc, null, &tex) != 0) {
-        render.trace("canvas CreateTexture2D failed", .{});
+    if (self.d3d_dev.?.lpVtbl[0].CreateTexture2D.?(self.d3d_dev.?, &texdesc, null, &tex) != 0 or tex == null) {
+        platform.trace("canvas CreateTexture2D failed", .{});
         return false;
     }
     self.canvas_tex = tex;
+    var ok = false;
+    defer if (!ok) {
+        if (self.frame_bmp) |b| comRelease(b);
+        self.frame_bmp = null;
+        if (self.canvas_tex) |t| comRelease(t);
+        self.canvas_tex = null;
+    };
     const surface: ?*gdip.IDXGISurface = comQueryInterface(tex.?, &gdip.IID_IDXGISurface, gdip.IDXGISurface) orelse {
-        render.trace("canvas QI IDXGISurface failed", .{});
+        platform.trace("canvas QI IDXGISurface failed", .{});
         return false;
     };
     defer comRelease(surface);
@@ -360,17 +383,19 @@ pub fn resizeSwapchain(self: *Renderer, bw: i32, bh: i32) bool {
     };
     var bmp: ?*gdip.ID2D1Bitmap1 = null;
     const bhr = ctx.lpVtbl[0].CreateBitmapFromDxgiSurface.?(ctx, @ptrCast(surface), &props, &bmp);
-    if (bhr != 0) {
-        render.trace("CreateBitmapFromDxgiSurface failed: hr=0x{x:0>8}", .{@as(u32, @bitCast(bhr))});
+    if (bhr != 0 or bmp == null) {
+        platform.trace("CreateBitmapFromDxgiSurface failed: hr=0x{x:0>8}", .{@as(u32, @bitCast(bhr))});
         return false;
     }
     self.frame_bmp = bmp;
-    return self.resizeDeviceBitmaps(bw, bh); // creates aux, sets back_w/h
+    if (!self.resizeDeviceBitmaps(bw, bh)) return false; // creates aux, sets back_w/h
+    ok = true;
+    return true;
 }
 
 /// Headless path (tests): two plain device bitmaps, one target + one
 /// shift scratch. Also used by the swapchain path to allocate aux.
-pub fn resizeDeviceBitmaps(self: *Renderer, bw: i32, bh: i32) bool {
+pub fn resizeDeviceBitmaps(self: anytype, bw: i32, bh: i32) bool {
     const ctx = self.dctx orelse return false;
     const props = gdip.D2D1_BITMAP_PROPERTIES1{
         .pixelFormat = .{
@@ -389,8 +414,11 @@ pub fn resizeDeviceBitmaps(self: *Renderer, bw: i32, bh: i32) bool {
         self.frame_bmp = bmp;
     }
     var aux: ?*gdip.ID2D1Bitmap1 = null;
-    if (ctx.lpVtbl[0].CreateBitmap.?(ctx, .{ .width = @intCast(bw), .height = @intCast(bh) }, null, 0, &props, &aux) != 0)
+    if (ctx.lpVtbl[0].CreateBitmap.?(ctx, .{ .width = @intCast(bw), .height = @intCast(bh) }, null, 0, &props, &aux) != 0) {
+        if (self.frame_bmp) |b| comRelease(b);
+        self.frame_bmp = null;
         return false;
+    }
     self.aux_bmp = aux;
     self.back_w = bw;
     self.back_h = bh;
@@ -401,7 +429,7 @@ pub fn resizeDeviceBitmaps(self: *Renderer, bw: i32, bh: i32) bool {
 /// swapchain). Call before the first resizeBackBuffer; headless
 /// renderers never attach and keep the device-bitmap + CPU-copy
 /// present path.
-pub fn attachHwnd(self: *Renderer, hwnd: gdip.HWND) void {
+pub fn attachHwnd(self: anytype, hwnd: gdip.HWND) void {
     if (self.backend != .d2d) return; // GDI+ presents through the DC
     self.hwnd = hwnd;
     // A buffer created before attaching is a plain device bitmap; drop
@@ -417,7 +445,7 @@ pub fn wpg(v: i32) u32 {
 /// A CPU_READ staging bitmap is the only supported way back from a D2D
 /// target bitmap; it is created per call because it must match the target's
 /// size and pixel format.
-pub fn mapFramePixels(self: *Renderer, dst: []u32) !void {
+pub fn mapFramePixels(self: anytype, dst: []u32) !void {
     const ctx = self.dctx orelse return error.NoBackBuffer;
     const bmp = self.frame_bmp orelse return error.NoBackBuffer;
     const wpx: u32 = @intCast(self.back_w);
@@ -458,7 +486,7 @@ pub fn mapFramePixels(self: *Renderer, dst: []u32) !void {
 }
 
 /// CPU readback of the D2D frame bitmap via a CPU_READ staging bitmap.
-pub fn readbackPixelsD2d(self: *Renderer, alloc: std.mem.Allocator) ![]u32 {
+pub fn readbackPixelsD2d(self: anytype, alloc: std.mem.Allocator) ![]u32 {
     const ctx = self.dctx orelse return error.NoBackBuffer;
     const bmp = self.frame_bmp orelse return error.NoBackBuffer;
     const wpx = self.back_w;
@@ -507,11 +535,11 @@ pub fn readbackPixelsD2d(self: *Renderer, alloc: std.mem.Allocator) ![]u32 {
 /// the palette and notify windows draw into their own memory DCs through
 /// GDI+, which a D2D-backed renderer cannot do (it has no GDI+ Graphics), so
 /// upgrading them paints nothing at all.
-pub fn tryUpgradeToD2d(self: *Renderer) void {
+pub fn tryUpgradeToD2d(self: anytype) void {
     if (forcedBackend() == .gdip) {
-        render.trace("renderer up: backend=gdip (forced)", .{});
+        platform.trace("renderer up: backend=gdip (forced)", .{});
         return;
     }
     self.tryInitD2d();
-    render.trace("renderer up: backend={s}", .{@tagName(self.backend)});
+    platform.trace("renderer up: backend={s}", .{@tagName(self.backend)});
 }

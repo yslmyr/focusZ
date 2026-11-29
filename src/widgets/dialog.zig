@@ -24,12 +24,15 @@ pub const Result = confirm.Result;
 pub const Tone = confirm.Tone;
 pub const Button = confirm.Button;
 pub const GenericConfirmDialog = confirm.GenericConfirmDialog;
-pub const unsaved_buttons = confirm.unsaved_buttons;
+pub const unsavedButtons = confirm.unsavedButtons;
+pub const conflictButtons = confirm.conflictButtons;
 pub const answerForKey = confirm.answerForKey;
 pub const CloseDetails = confirm.CloseDetails;
 pub const CloseDialog = confirm.CloseDialog;
 pub const QuitDetails = confirm.QuitDetails;
 pub const QuitDialog = confirm.QuitDialog;
+pub const SaveConflictDetails = confirm.SaveConflictDetails;
+pub const SaveConflictDialog = confirm.SaveConflictDialog;
 pub const ActiveDialog = confirm.ActiveDialog;
 
 /// The dialog currently waiting for an answer, and its buttons.
@@ -171,7 +174,7 @@ pub const finalQuit = @import("../deferred.zig").finalQuit;
 /// tail of THIS frame's drainInputFrame (deferred.execute), preserving the
 /// synchronous-first-paint contract below.
 pub fn requestQuit(a: *App) void {
-    @import("../render.zig").trace("requestQuit: already_active={}", .{a.quit_confirm.isActive()});
+    platform.trace("requestQuit: already_active={}", .{a.quit_confirm.isActive()});
     @import("../deferred.zig").requestQuit(a);
 }
 

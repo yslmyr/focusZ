@@ -4,7 +4,6 @@ const std = @import("std");
 
 const num = @import("num.zig");
 const platform = @import("platform/mod.zig");
-const render = @import("render.zig");
 const file_io = @import("file_io.zig");
 const commands = @import("commands.zig");
 const wchar = @import("wchar.zig");
@@ -138,7 +137,7 @@ var frame_paint_seq: u64 = 0;
 /// (draw.jai:915 editor_is_active := ... && Input.input_application_has_focus).
 fn traceViewport(a: *App, tag: []const u8) void {
     const r = viewport.paneRect(a, a.layout.active_pane);
-    render.trace("viewport {s} scroll_line={d} scroll_px={d:.4} scroll_px_target={d:.4} yoff={d:.4} rows={d} lines={d} client={d}x{d} client_real={d}x{d} pane_y={d:.4} pane_h={d:.4} lh={d:.6}", .{
+    platform.trace("viewport {s} scroll_line={d} scroll_px={d:.4} scroll_px_target={d:.4} yoff={d:.4} rows={d} lines={d} client={d}x{d} client_real={d}x{d} pane_y={d:.4} pane_h={d:.4} lh={d:.6}", .{
         tag,
         a.workspace.editor.viewport.scroll_line,
         a.workspace.editor.viewport.scroll_px,
@@ -212,6 +211,13 @@ fn onSearchPickHost(h: *anyopaque, res: palette.SearchResult) void {
 fn freeSearchCacheHost(h: *anyopaque) void {
     search.freeSearchCache(@ptrCast(@alignCast(h)));
 }
+fn refreshSearchCacheHost(h: *anyopaque) void {
+    const a: *App = @ptrCast(@alignCast(h));
+    if (a.search.cache_stale) {
+        a.search.cache_stale = false;
+        search.buildSearchCache(a);
+    }
+}
 fn onProjectPickHost(h: *anyopaque, dir: []const u8) void {
     projects.switchToProject(@ptrCast(@alignCast(h)), dir, true);
 }
@@ -226,6 +232,35 @@ fn previewThemeFileHost(h: *anyopaque, path: []const u8) void {
 }
 fn cancelThemePreviewHost(h: *anyopaque) void {
     theme_manager.cancelThemePreview(@ptrCast(@alignCast(h)));
+}
+
+fn hasPendingModalEvents(a: *const App) bool {
+    return a.window.pending_modal_load_done or
+        a.window.pending_modal_build_done or
+        a.window.pending_modal_watch or
+        a.window.pending_modal_lsp;
+}
+
+/// P2-12: Drain background completions/notifications latched while a native
+/// Win32 modal dialog ran its nested message loop.
+pub fn flushPendingModalEvents(a: *App) void {
+    if (a.window.in_modal_dialog) return;
+    if (a.window.pending_modal_load_done) {
+        a.window.pending_modal_load_done = false;
+        editor_manager.finishAsyncLoad(a, a.window.hwnd);
+    }
+    if (a.window.pending_modal_build_done) {
+        a.window.pending_modal_build_done = false;
+        build_run.finishBuild(a, a.window.hwnd);
+    }
+    if (a.window.pending_modal_watch) {
+        a.window.pending_modal_watch = false;
+        editor_manager.checkAllDiskModifications(a);
+    }
+    if (a.window.pending_modal_lsp) {
+        a.window.pending_modal_lsp = false;
+        @import("lsp/actions.zig").onNotify(a);
+    }
 }
 
 fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(.winapi) w.LRESULT {
@@ -282,22 +317,34 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // first, and teardown always runs via DestroyWindow ->
             // WM_DESTROY (adversarial review r2, P0-6). Passing WM_CLOSE to
             // DefWindowProc here used to destroy the window without asking.
-            render.trace("wm_close arrived", .{});
+            platform.trace("wm_close arrived", .{});
             @import("widgets/dialog.zig").requestQuit(a);
             return 0;
         },
         platform.watch_notify_code => {
+            if (a.window.in_modal_dialog) {
+                a.window.pending_modal_watch = true;
+                return 0;
+            }
             // Directory-watcher ping (report step #6): some file in a
             // watched dir changed — re-check every open file's mtime.
             editor_manager.checkAllDiskModifications(a);
             return 0;
         },
         platform.lsp_notify_code => {
+            if (a.window.in_modal_dialog) {
+                a.window.pending_modal_lsp = true;
+                return 0;
+            }
             // LSP diagnostics/hover arrived: drain into paintable state.
-            @import("lsp/manager.zig").onNotify(a);
+            @import("lsp/actions.zig").onNotify(a);
             return 0;
         },
         app_mod.WM_APP_LOAD_DONE => {
+            if (a.window.in_modal_dialog) {
+                a.window.pending_modal_load_done = true;
+                return 0;
+            }
             editor_manager.finishAsyncLoad(a, hwnd);
             return 0;
         },
@@ -310,17 +357,22 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             return 0;
         },
         build.WM_APP_BUILD_DONE => {
+            if (a.window.in_modal_dialog) {
+                a.window.pending_modal_build_done = true;
+                return 0;
+            }
             build_run.finishBuild(a, hwnd);
             return 0;
         },
         w.WM_TIMER => {
             if (wparam == 1) {
+                if (a.window.in_modal_dialog) return 0;
                 editor_manager.checkDiskModification(
                     a,
                 );
                 // LSP housekeeping: lazy start, didChange debounce flush,
                 // diagnostics drain (the WM notify is the fast path).
-                @import("lsp/manager.zig").tick(a);
+                @import("lsp/actions.zig").tick(a);
                 // Crash safety net (report step #8, focus
                 // maybe_save_editor_state_into_session): the session is
                 // re-saved periodically while ANY buffer is dirty, not
@@ -354,7 +406,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
             // Opt-in diagnostics: the controlled driver needs the APP's client
             // size (it is DPI aware, the driver process is not, so GetClientRect
             // is virtualized there and cannot be used for click coordinates).
-            render.trace("client {d}x{d}", .{ a.window.client_w, a.window.client_h });
+            platform.trace("client {d}x{d}", .{ a.window.client_w, a.window.client_h });
             viewport.clampScroll(
                 a,
             );
@@ -403,21 +455,21 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // The message still reaches DefWindowProc (no interception).
         w.WM_KILLFOCUS => {
             onKillFocus(a);
-            render.trace("msg 0x{X} wp={d} lp={d}", .{ msg, wparam, lparam });
+            platform.trace("msg 0x{X} wp={d} lp={d}", .{ msg, wparam, lparam });
             traceViewport(a, "killfocus");
         },
         // Gaining the focus is traced for symmetry: the regression scenario
         // (tools/_regctl.ps1 -Scenario blur) compares the viewport state before
         // and after the whole blur/activate round trip.
         w.WM_SETFOCUS => {
-            render.trace("msg 0x{X} wp={d} lp={d}", .{ msg, wparam, lparam });
+            platform.trace("msg 0x{X} wp={d} lp={d}", .{ msg, wparam, lparam });
             traceViewport(a, "setfocus");
         },
         // Every other message class that can move the viewport or re-layout the
         // panes: the blur bug hunt needs to know whether Windows sent a WM_SIZE
         // (or a DPI/frame change) while the window was losing the focus.
         w.WM_ACTIVATE, w.WM_NCACTIVATE, w.WM_ACTIVATEAPP, w.WM_WINDOWPOSCHANGED, w.WM_SHOWWINDOW, w.WM_MOVE => {
-            render.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
+            platform.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
         },
         // P1-9: OS modal resize/move loops run inside DefWindowProcW without
         // returning to pumpMessagesNonBlocking(); leave the deferred paint fast
@@ -432,7 +484,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wparam: w.WPARAM, lparam: w.LPARAM) callconv(
         // P1-10: Per-Monitor V2 DPI change: update all 3 renderers' DPI scale,
         // rebuild fonts/metrics/brushes, apply OS suggested rect, and repaint.
         w.WM_DPICHANGED => {
-            render.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
+            platform.trace("msg 0x{X} wp={d} lp={d} client={d}x{d}", .{ msg, wparam, lparam, a.window.client_w, a.window.client_h });
             const new_dpi: u32 = @intCast(wparam & 0xFFFF);
             if (new_dpi > 0) {
                 a.window.dpi = new_dpi;
@@ -890,6 +942,7 @@ pub fn main() !void {
     a.palette.on_command = paletteCommandHost;
     a.palette.on_file = paletteOpenFileHost;
     a.palette.run_search = runSearchHost;
+    a.palette.refresh_search_cache = refreshSearchCacheHost;
     a.palette.on_theme = commitThemeFileHost;
     a.palette.on_theme_preview = previewThemeFileHost;
     a.palette.on_theme_cancel = cancelThemePreviewHost;
@@ -962,8 +1015,9 @@ pub fn main() !void {
     // minimized), and pace fallback/occluded paths via dwmFlush().
     a.window.redraw_requested = true;
     while (true) {
-        if ((!a.window.redraw_requested and !a.painter.invalidated and !viewport.isAnimating(a)) or
-            (!platform.testInputEnabled() and platform.isMinimized(.{ .handle = a.window.hwnd })))
+        if (!hasPendingModalEvents(a) and
+            ((!a.window.redraw_requested and !a.painter.invalidated and !viewport.isAnimating(a)) or
+                (!platform.testInputEnabled() and platform.isMinimized(.{ .handle = a.window.hwnd }))))
         {
             platform.waitMessage();
         }
@@ -973,6 +1027,7 @@ pub fn main() !void {
         const pump_ok = platform.pumpMessagesNonBlocking();
         a.window.in_main_pump = false;
         if (!pump_ok) break;
+        flushPendingModalEvents(a);
         viewport.advanceFrameClock(a);
         drainInputFrame(a);
         const step_paint = widgets.stepFrame(a);

@@ -986,14 +986,15 @@ test "utf16ToUtf8Alloc and sanitizeToUtf8 return exact allocations and survive O
     try std.testing.expectError(error.OutOfMemory, sanitizeToUtf8(failing.allocator(), raw));
 }
 
-fn toWBuf(utf8: []const u8, buf: *[512:0]u16) [*:0]const u16 {
-    _ = wchar.toUtf16Z(buf[0..], utf8) catch unreachable;
-    return @ptrCast(buf);
-}
-
 test "gitignore rules, reserved names, max_files, cancel, and clean paths" {
     const a = std.testing.allocator;
     const t = std.testing;
+    const toWBuf = struct {
+        fn f(utf8: []const u8, buf: *[512:0]u16) [*:0]const u16 {
+            _ = wchar.toUtf16Z(buf[0..], utf8) catch unreachable;
+            return @ptrCast(buf);
+        }
+    }.f;
 
     // Reserved Windows device names.
     try t.expect(isReservedWindowsName(&.{ 'n', 'u', 'l' }));
@@ -1143,6 +1144,12 @@ test "gitignore rules, reserved names, max_files, cancel, and clean paths" {
 test "P3-15: globSegment supports [...] character classes and walkDir flags truncation at depth == 0" {
     const a = std.testing.allocator;
     const t = std.testing;
+    const toWBuf = struct {
+        fn f(utf8: []const u8, buf: *[512:0]u16) [*:0]const u16 {
+            _ = wchar.toUtf16Z(buf[0..], utf8) catch unreachable;
+            return @ptrCast(buf);
+        }
+    }.f;
 
     // Character classes: sets, ranges (case-insensitive), negation [!...] / [^...], wildcards, edge cases.
     try t.expect(globSegment("file[0-9].log", "file7.LOG"));

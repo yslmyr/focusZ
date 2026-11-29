@@ -17,6 +17,7 @@ const SmallBuf = @import("small_buf.zig").SmallBuf;
 const num = @import("num.zig");
 
 pub const PaneRect = struct { x: f32, y: f32, w: f32, h: f32 };
+pub const Rect = PaneRect;
 
 pub const max_frame_dt_sec: f64 = 1.0 / 60.0;
 pub const quick_frame_dt_sec: f64 = 1.0 / 300.0;
@@ -766,6 +767,20 @@ pub fn buildPanelHeight(a: *App) f32 {
     return @as(f32, @floatFromInt(a.window.client_h)) * 0.25;
 }
 
+/// Client-space rect the build panel occupies: the bottom strip above the
+/// status bar (shared single source for paint/chrome.zig and widgets/build_panel.zig).
+pub fn buildPanelRect(a: *App) Rect {
+    const h = buildPanelHeight(a);
+    const status_h = statusBarHeight(a);
+    const client_h: f32 = @floatFromInt(a.window.client_h);
+    return .{
+        .x = 0,
+        .y = client_h - status_h - h,
+        .w = @floatFromInt(a.window.client_w),
+        .h = h,
+    };
+}
+
 pub fn visibleRows(a: *App) usize {
     const h = if (a.layout.draw_h > 0.0) a.layout.draw_h else paneRect(a, a.layout.active_pane).h;
     // Rows start at padTop inside the pane, so only the height below it fits
@@ -1357,7 +1372,7 @@ pub fn clampScrollPx(a: *App) void {
     if (clamped_px != px0 or !vp.scroll_anim_active) vp.scroll_frame_qpc = 0;
     const new_line = rowFromPx(a, vp.scroll_px);
     if (new_line < old_line and clamped_px < px0) {
-        render.trace("clamp scroll_line {d}->{d} rows={d} lines={d} client={d}x{d} pane_h={d:.1} lh={d:.2}", .{
+        platform.trace("clamp scroll_line {d}->{d} rows={d} lines={d} client={d}x{d} pane_h={d:.1} lh={d:.2}", .{
             old_line,
             new_line,
             visibleRows(a),
@@ -1382,7 +1397,7 @@ pub fn clampScroll(a: *App) void {
         // FOCUSZ_TRACE witness: every scroll_line reduction names its cause.
         // A window that merely LOSES FOCUS must never appear here (focus only
         // changes how the editor is drawn).
-        render.trace("clamp scroll_line {d}->{d} rows={d} lines={d} client={d}x{d} pane_h={d:.1} lh={d:.2}", .{
+        platform.trace("clamp scroll_line {d}->{d} rows={d} lines={d} client={d}x{d} pane_h={d:.1} lh={d:.2}", .{
             a.workspace.editor.viewport.scroll_line,
             max_scroll,
             rows,

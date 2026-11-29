@@ -8,7 +8,7 @@
   Hard check B (graphics API): a "gdip.<fn>(" call may only appear in src/c.zig,
     src/platform/**.zig, src/render*.zig and the whitelist. The GDI+/D2D/DWrite bindings
     ARE the renderer backend's implementation detail (plan s4.4 keeps them there).
-  Hard check C: files under src/{platform,input,widgets,render,palette,editor} and
+  Hard check C: files under src/{platform,input,widgets,render,paint,palette,editor} and
     top-level src/{render,buffer}.zig must not import upward; pure leaf files
     src/small_buf.zig and src/num.zig may only import "std".
   Hard check D: raw `extern "<dll>"` declarations are only allowed in $isCore
@@ -18,14 +18,15 @@
     explicit offscreen-bitmap GDI calls); enforced on src/test_render.zig too.
   Hard check F: COM `lpVtbl` references are only allowed in src/render*,
     src/platform/*, src/c.zig, and src/test_render.zig.
+  Hard check G: file-level @import graph must be a strict DAG (0 SCC cycles).
 
   Whitelist: EMPTY from the end of P4 on - palette.zig and notify.zig now call the
              platform layer like everything else, so nothing may hide behind it.
   Test scaffold (P5): src/test_render.zig builds its own offscreen DCs and reads the
              pixels back, so it is exempt in hard-A, hard-B, and hard-F, while
              hard-D and hard-E are enforced on it.
-  Metrics:   per-file physical and non-empty line counts, key module totals,
-             whitelist hits, and informational file-level @import SCC cycles.
+  Metrics:   per-file physical and non-empty line counts, key module totals, and
+             whitelist hits.
 
   Usage:
     .\tools\check_layers.ps1              # strict: exit 1 when a hard check fails
@@ -145,7 +146,8 @@ $upRules['platform']   = @('app.zig','paint.zig','paint/','draw.zig','widgets/',
 $upRules['input']      = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
 $upRules['render']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig')
 $upRules['widgets']    = @('main.zig','config.zig','theme_manager.zig','file_io.zig','search.zig')
-$upRules['palette']    = @('paint.zig','paint/','widgets/','overlay.zig','editor_manager.zig','actions.zig','main.zig','deferred.zig','build_run.zig','history.zig','theme_manager.zig','config.zig')
+$upRules['paint']      = @('widgets/','main.zig','actions.zig')
+$upRules['palette']    = @('app.zig','search.zig','paint.zig','paint/','widgets/','overlay.zig','editor_manager.zig','actions.zig','main.zig','deferred.zig','build_run.zig','history.zig','theme_manager.zig','config.zig')
 $upRules['editor']     = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','keymap.zig','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
 $upRules['render.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','overlay.zig','palette.zig','palette/','notify.zig','actions.zig','editor_manager.zig','main.zig','input/','editor.zig','editor/','buffer.zig')
 $upRules['buffer.zig'] = @('app.zig','paint.zig','paint/','draw.zig','widgets/','input/','render.zig','render/','overlay.zig','palette.zig','palette/','notify.zig','editor.zig','editor/','editor_manager.zig','actions.zig','platform/','c.zig','main.zig')
@@ -248,7 +250,7 @@ if ($null -eq $totalNe) { $totalNe = 0 }
 Write-Output ("  key: main.zig=$mainPhys/$mainNe  render.zig=$renderPhys/$renderNe  buffer.zig=$bufPhys/$bufNe  palette/=$palPhys/$palNe  editor/=$edPhys/$edNe")
 Write-Output ("  totals: files=$($files.Count)  physical=$totalPhys  non_empty=$totalNe")
 
-# Informational file-level @import SCC computation (Tarjan, iterative).
+# Hard check G: file-level @import SCC computation (Tarjan, iterative; strict DAG).
 $relByFullLower = @{}
 $sccNodes = New-Object 'System.Collections.Generic.List[string]'
 foreach ($f in $files) {
@@ -331,8 +333,8 @@ foreach ($start in $sccNodes) {
     }
   }
 }
-Write-Output '[info-scc] file-level @import SCCs (informational; cycles only)'
-Write-Output ('  count: ' + $sccList.Count)
+Write-Output '[hard-G] file-level @import SCCs (strict DAG)'
+Write-Output ('  violations: ' + $sccList.Count + ' cycle(s)')
 if ($sccList.Count -gt 0) {
   $sccSorted = @($sccList | Sort-Object @{ Expression = { $_.Count }; Descending = $true }, @{ Expression = { $_.First }; Ascending = $true })
   $sccNum = 0
@@ -342,7 +344,7 @@ if ($sccList.Count -gt 0) {
   }
 }
 
-$hardFail = ($violA.Count -gt 0) -or ($violB.Count -gt 0) -or ($upViolations.Count -gt 0) -or ($leafViolations.Count -gt 0) -or ($violD.Count -gt 0) -or ($violE.Count -gt 0) -or ($violF.Count -gt 0)
+$hardFail = ($violA.Count -gt 0) -or ($violB.Count -gt 0) -or ($upViolations.Count -gt 0) -or ($leafViolations.Count -gt 0) -or ($violD.Count -gt 0) -or ($violE.Count -gt 0) -or ($violF.Count -gt 0) -or ($sccList.Count -gt 0)
 if ($hardFail -and -not $Baseline) { Write-Output 'RESULT: FAIL (see above)'; exit 1 }
 if ($hardFail) { Write-Output 'RESULT: baseline recorded (violations expected until P4)' } else { Write-Output 'RESULT: PASS' }
 exit 0

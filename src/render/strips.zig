@@ -241,8 +241,14 @@ pub fn storeStrip(self: anytype, key: u64, w: i32, h: i32) void {
     if (self.backend == .d2d) {
         const bmp = self.strip_bmp_d2d orelse return;
         const sctx = self.strip_ctx orelse return;
-        _ = asRenderTarget(sctx).lpVtbl[0].EndDraw.?(asRenderTarget(sctx), null, null); // flush the strip
+        const end_hr = asRenderTarget(sctx).lpVtbl[0].EndDraw.?(asRenderTarget(sctx), null, null); // flush the strip
         sctx.lpVtbl[0].SetTarget.?(sctx, null); // detach before caching
+        if (end_hr < 0) {
+            self.d2d_device_lost = true;
+            comRelease(bmp);
+            self.strip_bmp_d2d = null;
+            return;
+        }
         if (self.strip_cache.len == 0) {
             const buf = self.cache_alloc.alloc(StripEntry, strip_cache_size) catch {
                 // OOM: dispose the finished scratch strip cleanly and return without caching.
