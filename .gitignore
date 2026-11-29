@@ -10,19 +10,22 @@ focusZ.exe
 focused.session
 _t.txt
 
-# regression tooling output (tools/_reg.ps1 & friends)
+# regression tooling output (tools/_regctl.ps1 & friends)
 tools/r_*.png
 tools/trace.txt
+tools/focused.session
 # controlled driver runtime frame dump (FOCUSZ_FRAME_DUMP)
 tools/frame.raw
 tools/frame.raw.size
 
-# A6 baseline screenshots stay local (~6 MB); the text records are tracked
+# A6 baseline screenshots & local trace/stats outputs stay local
 tools/baseline/*.png
+tools/baseline/*.log
 tools/baseline/_recheck/
-# A6 runs of the IME batches (frames only; the pairs lists are tracked)
 tools/baseline/_ime_*/
 
-# local machine state (absolute paths / last-opened theme) — never track
+# local machine state (absolute paths / last-opened theme / language / projects) — never track
 focused.theme
+focused.lang
+focused.projects
 installer/*.exe

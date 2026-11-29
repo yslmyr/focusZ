@@ -1,9 +1,0 @@
-renderer up: backend=d2d
-client 2000x1400
-client 2374x1529
-text_input cp=0x4F60 bytes=3 cursor=0
-text_input cp=0x597D bytes=3 cursor=3
-text_input cp=0xFF0C bytes=3 cursor=6
-text_input cp=0x4E16 bytes=3 cursor=9
-text_input cp=0x754C bytes=3 cursor=12
-text_input cp=0x1F600 bytes=4 cursor=15
